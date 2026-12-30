@@ -24,6 +24,46 @@ POE_NINJA_OVERVIEW = "https://poe.ninja/poe2/api/economy/exchange/current/overvi
 # This is the identifying user-agent already used successfully by the local poe2brain tool.
 USER_AGENT = "poe2brain/0.10.0 (+https://github.com/lifan-builds/poe2brain; contact: lifan.builds@gmail.com)"
 
+# Direct fallback used when the system proxy configured at launch has gone away
+# (for example the local VPN was closed but Windows still routes HTTPS through it).
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _open_url(req: urllib.request.Request, timeout: float) -> Any:
+    """Open a URL with fresh system proxy settings and a direct-connection fallback.
+
+    ``urllib.request.urlopen()`` keeps one process-wide opener.  That opener reads
+    the Windows proxy only once, so a VPN/proxy that later stops leaves all
+    requests talking to a dead local port (WinError 10061).  Build it fresh for
+    every request; if a configured proxy still fails at connect time, retry the
+    same request directly.  HTTP errors (400/429/5xx) are real responses and are
+    never retried through the fallback.
+    """
+    proxies = urllib.request.getproxies()
+    url = req.full_url
+    data = req.data
+    headers = dict(req.header_items())
+    method = req.get_method()
+    scheme = urllib.parse.urlsplit(url).scheme
+    try:
+        return urllib.request.build_opener().open(req, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError) as via_system:
+        if not (proxies.get(scheme) or proxies.get("all")):
+            raise
+        # ProxyHandler mutates a Request in place (host -> proxy), so retry a
+        # fresh Request built from the original URL/data/headers instead.
+        direct_req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            return _DIRECT_OPENER.open(direct_req, timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as direct:
+            raise urllib.error.URLError(
+                f"系统网络失败：{via_system}；直连也失败：{direct}") from direct
+
+
 # Observed by the client in response header X-Rate-Limit-Ip: max_hits : window_seconds.
 # (The third number in that header is the penalty; it is not needed for pacing.)
 RATE_WINDOWS: tuple[tuple[int, float], ...] = ((5, 10.0), (15, 60.0), (30, 300.0), (300, 21600.0))
@@ -349,7 +389,7 @@ class Trade2Http:
                 headers["Content-Type"] = "application/json"
             req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                with _open_url(req, 30) as resp:
                     self.last_headers = {k.lower(): v for k, v in resp.headers.items()}
                     body = resp.read().decode("utf-8")
                     return json.loads(body)
@@ -373,7 +413,7 @@ class Trade2Http:
                     raise TradeApiError(f"Trade2 拒绝了查询 (400): {body[:200]}") from exc
                 raise TradeApiError(f"Trade2 HTTP {status}: {body[:200]}") from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                raise TradeApiError(f"无法连接 Trade2: {exc}") from exc
+                raise TradeApiError(f"无法连接 Trade2（请检查网络/代理后按 F8 重试）: {exc}") from exc
             except json.JSONDecodeError as exc:
                 raise TradeApiError("Trade2 返回不是 JSON（可能被 Cloudflare 验证挡住）") from exc
 
@@ -408,7 +448,7 @@ class CurrencyRates:
                 POE_NINJA_OVERVIEW + "?" + params,
                 headers={"Accept": "application/json", "User-Agent": USER_AGENT},
             )
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with _open_url(req, 20) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             rates: dict[str, float] = {}
             for line in data.get("lines", []):

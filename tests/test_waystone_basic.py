@@ -3,10 +3,81 @@ from __future__ import annotations
 
 import sys
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import waystone_api as wa  # noqa: E402
+
+
+class NetworkRouteTests(unittest.TestCase):
+    def test_stale_system_proxy_falls_back_to_direct(self) -> None:
+        req = urllib.request.Request("https://example.invalid/api")
+        sentinel = object()
+
+        class FailingSystemOpener:
+            def open(self, request, timeout=None):
+                request.set_proxy("127.0.0.1:9", "https")  # what ProxyHandler does in place
+                raise urllib.error.URLError(ConnectionRefusedError(10061, "refused"))
+
+        class DirectOpener:
+            def __init__(self) -> None:
+                self.urls: list[str] = []
+                self.hosts: list[str] = []
+
+            def open(self, request, timeout=None):
+                self.urls.append(request.full_url)
+                self.hosts.append(request.host)
+                return sentinel
+
+        direct = DirectOpener()
+        with mock.patch.object(wa.urllib.request, "getproxies",
+                               return_value={"https": "http://127.0.0.1:18081"}), \
+                mock.patch.object(wa.urllib.request, "build_opener",
+                                  return_value=FailingSystemOpener()) as build, \
+                mock.patch.object(wa, "_DIRECT_OPENER", direct):
+            self.assertIs(wa._open_url(req, 3), sentinel)
+        build.assert_called_once_with()
+        self.assertEqual(direct.urls, ["https://example.invalid/api"])
+        self.assertEqual(direct.hosts, ["example.invalid"])
+
+    def test_no_proxy_configured_does_not_retry_direct(self) -> None:
+        req = urllib.request.Request("https://example.invalid/api")
+
+        class FailingSystemOpener:
+            def open(self, *args, **kwargs):
+                raise urllib.error.URLError(ConnectionRefusedError(10061, "refused"))
+
+        class NeverUsedDirect:
+            def open(self, *args, **kwargs):
+                raise AssertionError("direct fallback should not run without a proxy")
+
+        with mock.patch.object(wa.urllib.request, "getproxies", return_value={}), \
+                mock.patch.object(wa.urllib.request, "build_opener",
+                                  return_value=FailingSystemOpener()), \
+                mock.patch.object(wa, "_DIRECT_OPENER", NeverUsedDirect()):
+            with self.assertRaises(urllib.error.URLError):
+                wa._open_url(req, 3)
+
+    def test_http_error_is_not_retried_direct(self) -> None:
+        req = urllib.request.Request("https://example.invalid/api")
+
+        class Throttled:
+            def open(self, request, timeout=None):
+                raise urllib.error.HTTPError(request.full_url, 429, "Too Many Requests", {}, None)
+
+        class NeverUsedDirect:
+            def open(self, *args, **kwargs):
+                raise AssertionError("HTTPError is a real server response and must not fall back")
+
+        with mock.patch.object(wa.urllib.request, "getproxies",
+                               return_value={"https": "http://127.0.0.1:18081"}), \
+                mock.patch.object(wa.urllib.request, "build_opener", return_value=Throttled()), \
+                mock.patch.object(wa, "_DIRECT_OPENER", NeverUsedDirect()):
+            with self.assertRaises(urllib.error.HTTPError):
+                wa._open_url(req, 3)
 
 
 class WaystoneParserTests(unittest.TestCase):

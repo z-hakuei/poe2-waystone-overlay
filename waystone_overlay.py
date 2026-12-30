@@ -31,7 +31,7 @@ import waystone_api as wa
 import waystone_input as winput
 import waystone_ui as wui
 
-APP_VERSION = "v0.4.3"
+APP_VERSION = "v0.4.4"
 APP_TITLE = f"换界石悬浮查价 {APP_VERSION}"
 CACHE_TTL = 300.0
 POLL_MS = 160
@@ -347,11 +347,12 @@ class CompactMarker:
         self.label = self.canvas  # compatibility alias for code inspecting the badge
         self._scale = max(1.0, float(getattr(app, "_ui_scale", 1.0)))
         self._price_font = tkfont.Font(root=self.win, family=wui.FONT_DISPLAY,
-                                       size=11, weight="bold")
+                                       size=12, weight="bold")
+        # The currency unit is a full-height capital C, not a small subscript.
         self._unit_font = tkfont.Font(root=self.win, family=wui.FONT_DISPLAY,
-                                      size=8, weight="bold")
+                                      size=12, weight="bold")
         self._state_font = tkfont.Font(root=self.win, family=wui.FONT_UI,
-                                       size=10, weight="bold")
+                                       size=11, weight="bold")
         self._text = ""
         self._unit = ""
         self._fg = wui.GOLD
@@ -380,7 +381,7 @@ class CompactMarker:
         if not self.alive:
             return
         self._text = text
-        self._unit = unit
+        self._unit = unit.upper()
         self._fg = fg
         self._draw()
         self.win.update_idletasks()
@@ -390,11 +391,11 @@ class CompactMarker:
         c = self.canvas
         c.delete("all")
         s = self._scale
-        outline = max(1, int(round(s)))
+        outline = max(1, int(round(1.5 * s)))   # stronger halo, still text-only
         font = self._price_font if self._unit else self._state_font
         main_w = font.measure(self._text)
         unit_w = self._unit_font.measure(self._unit) if self._unit else 0
-        gap = max(1, int(round(1.5 * s))) if self._unit else 0
+        gap = max(2, int(round(2.0 * s))) if self._unit else 0
         pad_x = max(1, int(round(1.5 * s)))
         pad_y = max(0, int(round(0.5 * s)))
         width = max(1, 2 * (outline + pad_x) + main_w + gap + unit_w)
@@ -1098,7 +1099,16 @@ class WaystoneOverlayApp:
         _log(f"parsed {stats.as_dict()}")
         self._show_stats(stats)
 
-        marker = self._marker_for(anchor, stats)
+        # Ctrl+Alt+C while hovering a previously scanned cell refreshes that
+        # cell's compact badge in place; only fall back to the old single-item
+        # card when the cursor is not over a grid badge.
+        compact = self._compact_marker_at(anchor)
+        if compact is not None:
+            compact.set_pending()
+            marker: Any = compact
+            _log(f"refresh compact marker anchor={anchor} center={compact.cell_center}")
+        else:
+            marker = self._marker_for(anchor, stats)
         self._submit_or_cached(stats, marker, force=force, source=source)
 
     def _show_stats(self, st: wa.WaystoneStats) -> None:
@@ -1427,6 +1437,27 @@ class WaystoneOverlayApp:
         m = Marker(self, anchor, stats)
         self.markers.append(m)
         return m
+
+    def _compact_marker_at(self, anchor: tuple[int, int]) -> CompactMarker | None:
+        """Return the live grid badge whose cell contains the cursor, else None.
+
+        Each badge is centred on its inventory cell, so half a grid pitch on
+        both axes is the cell's actual boundary.  This lets Ctrl+Alt+C update
+        the existing number on the current cell instead of spawning an opaque
+        old-style single-item card over the grid.
+        """
+        best: CompactMarker | None = None
+        best_dist = float("inf")
+        for m in self.scan_markers:
+            if not m.alive:
+                continue
+            dx = anchor[0] - m.cell_center[0]
+            dy = anchor[1] - m.cell_center[1]
+            if abs(dx) <= m.pitch * 0.5 and abs(dy) <= m.pitch * 0.5:
+                dist = dx * dx + dy * dy
+                if dist < best_dist:
+                    best, best_dist = m, dist
+        return best
 
     def _drain_results(self) -> None:
         try:

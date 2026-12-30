@@ -76,7 +76,7 @@ class RedesignedUiTests(unittest.TestCase):
 
     def test_redesigned_ui_flow(self) -> None:
         root, app = self.root, self.app
-        self.assertEqual(root.title(), "换界石悬浮查价 v0.4.3")
+        self.assertEqual(root.title(), "换界石悬浮查价 v0.4.4")
         self.assertFalse(hasattr(app, "_scan_expanded"))
         self.assertFalse(hasattr(app, "scan_toggle_btn"))
         self.assertEqual(app.scan_details.winfo_manager(), "pack")
@@ -224,6 +224,7 @@ class RedesignedUiTests(unittest.TestCase):
 
         # The grid badge is transparent, text-only and shows number + small unit.
         marker = wo.CompactMarker(app, (120, 120), stats, 106.0)
+        app.scan_markers.append(marker)
         root.update()
         self.assertEqual(marker.win.attributes("-transparentcolor"), wo.TRANSPARENT_KEY)
         self.assertEqual(marker.canvas.cget("bg"), wo.TRANSPARENT_KEY)
@@ -247,7 +248,20 @@ class RedesignedUiTests(unittest.TestCase):
                          unit_y + marker._unit_font.metrics("ascent"))
         self.assertGreaterEqual(int(marker._price_font.cget("size")), 11)
         self.assertLessEqual(int(marker.canvas.cget("width")), 60)
-        self.assertLessEqual(int(marker.canvas.cget("height")), 22)
+        self.assertLessEqual(int(marker.canvas.cget("height")), 26)
+
+        # Ctrl+Alt+C over a scanned cell refreshes THAT compact badge in place.
+        self.assertIs(app._compact_marker_at((120, 120)), marker)
+        self.assertIsNone(app._compact_marker_at((500, 500)))
+        normal_markers_before = len(app.markers)
+        sample_text = (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8")
+        with mock.patch.object(app, "_submit_or_cached") as submit:
+            app._start_lookup(sample_text, (140, 140), source="Ctrl+Alt+C")
+            submit.assert_called_once()
+            self.assertIs(submit.call_args.args[1], marker)
+        self.assertEqual(marker._text, "…")  # pending while the cell's value refreshes
+        self.assertEqual(len(app.markers), normal_markers_before)  # no old-style card spawned
+        app.scan_markers.remove(marker)
         marker.destroy()
 
 
