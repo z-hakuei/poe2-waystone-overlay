@@ -1,0 +1,573 @@
+"""Parse copied PoE2 Waystone item text and look up its price on the official Trade2 API.
+
+This module uses only the Python standard library so it can be bundled with PyInstaller.
+It never touches game memory or sends synthetic input: the user copies item text and
+the app reads the clipboard on a manual trigger / after the user's own Ctrl+C.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from dataclasses import dataclass, field
+from statistics import median
+from typing import Any
+
+LEAGUE = "Conquerors of Wraeclast"
+TRADE_API = "https://www.pathofexile.com/api/trade2"
+POE_NINJA_OVERVIEW = "https://poe.ninja/poe2/api/economy/exchange/current/overview"
+# This is the identifying user-agent already used successfully by the local poe2brain tool.
+USER_AGENT = "poe2brain/0.10.0 (+https://github.com/lifan-builds/poe2brain; contact: lifan.builds@gmail.com)"
+
+# Observed by the client in response header X-Rate-Limit-Ip: max_hits : window_seconds.
+# (The third number in that header is the penalty; it is not needed for pacing.)
+RATE_WINDOWS: tuple[tuple[int, float], ...] = ((5, 10.0), (15, 60.0), (30, 300.0), (300, 21600.0))
+
+
+class WaystoneParseError(ValueError):
+    pass
+
+
+class TradeApiError(RuntimeError):
+    pass
+
+
+@dataclass
+class WaystoneStats:
+    tier: int
+    mod_count: int | None
+    pack_size: float | None
+    monster_effectiveness: float | None
+    item_rarity: float | None
+    drop_chance: float | None
+    monster_rarity: float | None = None
+    revives: float | None = None
+    mod_count_is_exact: bool = False
+    name: str | None = None
+    raw_text: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "tier": self.tier,
+            "mod_count": self.mod_count,
+            "pack_size": self.pack_size,
+            "monster_effectiveness": self.monster_effectiveness,
+            "item_rarity": self.item_rarity,
+            "drop_chance": self.drop_chance,
+            "monster_rarity": self.monster_rarity,
+            "revives": self.revives,
+            "mod_count_is_exact": self.mod_count_is_exact,
+            "name": self.name,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Clipboard text parser
+# ---------------------------------------------------------------------------
+
+_LABEL_PATTERNS: dict[str, tuple[str, ...]] = {
+    "pack_size": ("Pack Size", "怪群大小", "怪物群大小", "怪物群规模", "怪物群規模"),
+    "monster_effectiveness": ("Monster Effectiveness", "怪物效能", "怪物效果"),
+    "item_rarity": ("Item Rarity", "物品稀有度"),
+    "monster_rarity": ("Monster Rarity", "怪物稀有度"),
+    "drop_chance": (
+        "Waystone Drop Chance", "换界石掉落率", "換界石掉落率",
+        "换界石掉落几率", "換界石掉落機率", "换界石掉落概率",
+    ),
+}
+
+_REVIVES_LABELS = (
+    "Revives Available", "Waystone Revives", "可复活次数", "可用复活次数",
+    "剩余复活次数", "剩餘復活次數", "剩余復活次數", "复活次数", "復活次數",
+    "可用的復活數", "可用復活數", "可用复活数",
+)
+
+
+def looks_like_waystone(text: str) -> bool:
+    low = (text or "").lower()
+    if "waystone" in low and ("tier" in low or "waystone drop chance" in low):
+        return True
+    if ("换界石" in text or "換界石" in text) and ("阶级" in text or "階級" in text or "掉落" in text):
+        return True
+    return False
+
+
+def _find_tier(lines: list[str]) -> int | None:
+    text = "\n".join(lines)
+    pats = [
+        r"Waystone\s*\(\s*Tier\s*(\d+)\s*\)",
+        r"Waystone\s+Tier\s*[:：]\s*(\d+)",
+        r"(?:换界石|換界石)\s*[（(]\s*(?:阶级|階級)\s*(\d+)\s*[)）]",
+        r"(?:换界石|換界石)\s*(?:阶级|階級)\s*[:：]?\s*(\d+)",
+        r"地图等级\s*[:：]\s*(\d+)",
+        r"地圖等級\s*[:：]\s*(\d+)",
+    ]
+    for pat in pats:
+        m = re.search(pat, text, re.IGNORECASE | re.MULTILINE)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _find_percent(lines: list[str], labels: tuple[str, ...]) -> float | None:
+    for line in lines:
+        s = line.strip()
+        for label in labels:
+            # label must start the numeric property line; tolerate bullets/whitespace
+            pat = r"^[\s·•\-]*" + re.escape(label) + r"\s*[:：]\s*[+＋]?\s*(\d+(?:\.\d+)?)\s*%"
+            m = re.search(pat, s, re.IGNORECASE)
+            if m:
+                return float(m.group(1))
+    return None
+
+
+def _find_number(lines: list[str], labels: tuple[str, ...]) -> float | None:
+    """For numeric properties that do not have a percent sign (Revives Available)."""
+    for line in lines:
+        s = line.strip()
+        for label in labels:
+            pat = r"^[\s·•\-]*" + re.escape(label) + r"\s*[:：]\s*[+＋]?\s*(\d+(?:\.\d+)?)"
+            m = re.search(pat, s, re.IGNORECASE)
+            if m:
+                return float(m.group(1))
+    return None
+
+
+def _keyword_fallback(lines: list[str], *, kind: str) -> float | None:
+    """Fallback for localized names we did not enumerate: classify by key words."""
+    for line in lines:
+        m = re.match(r"^[\s·•\-]*(.+?)\s*[:：]\s*[+＋]?\s*(\d+(?:\.\d+)?)\s*%?", line.strip())
+        if not m:
+            continue
+        label, val = m.group(1), float(m.group(2))
+        low = label.casefold().replace(" ", "")
+        if kind == "monster_rarity" and ("稀有" in label and ("怪物" in label or "怪" in label)) and "物品" not in label:
+            return val
+        if kind == "revives" and ("复活" in label or "復活" in label or "revive" in low):
+            return val
+        if kind == "item_rarity" and ("物品稀有" in label or low == "itemrarity"):
+            return val
+        if kind == "pack_size" and ("群大小" in label or "群规模" in label or "群規模" in label or "packsize" in low):
+            return val
+        if kind == "monster_effectiveness" and ("效能" in label or "效果" in label or "effectiveness" in low):
+            return val
+        if kind == "drop_chance" and ("掉落" in label and ("界石" in label or "waystone" in low)):
+            return val
+    return None
+
+
+def _is_affix_header(line: str) -> bool:
+    s = line.strip()
+    if not s.startswith("{"):
+        return False
+    low = s.lower()
+    if "implicit" in low or "enchant" in low:
+        return False
+    if any(k in s for k in ("前缀", "后缀", "前綴", "後綴")):
+        return True
+    return "prefix" in low or "suffix" in low
+
+
+def _count_modifiers(text: str, lines: list[str]) -> tuple[int | None, bool]:
+    """Return (modifier count, exact-from-advanced-copy).
+
+    Ctrl+Alt+C (advanced descriptions) includes a line for each real prefix/suffix,
+    e.g. ``{ Prefix Modifier "Tough" (Tier: 1) }``.  Plain Ctrl+C only lists stat
+    lines, so the line count can over-count a hybrid modifier.  We still use it as
+    a best effort and tell the caller it is not the exact affix count.
+    """
+    headers = sum(1 for line in lines if _is_affix_header(line))
+    if headers:
+        return headers, True
+
+    # Fallback: count explicit stat lines in the section after the Item Level line.
+    # This works for ordinary Ctrl+C copies without advanced group headings.
+    start = None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if re.match(r"^(?:Item Level|物品等级|物品等級)\s*[:：]", s, re.IGNORECASE):
+            start = i + 1
+            break
+    if start is None:
+        return None, False
+    count = 0
+    for line in lines[start:]:
+        s = line.strip()
+        if not s or re.fullmatch(r"-{3,}", s):
+            continue
+        if re.match(r"^(?:Can be used in a Map Device|Waystones can only be used once)", s, re.IGNORECASE):
+            break
+        if s in ("Corrupted", "腐化", "腐化物品") or "waystone" in s.lower() and "used once" in s.lower():
+            break
+        if s.startswith("{") and ("implicit" in s.lower() or "enchant" in s.lower()):
+            continue
+        # Stop at the description block if it is separated without '--------'.
+        if s.startswith("Can be used in a Map Device"):
+            break
+        count += 1
+    return (count if count > 0 else 0), False
+
+
+def parse_waystone_text(text: str) -> WaystoneStats:
+    if not text or not text.strip():
+        raise WaystoneParseError("剪贴板是空的。请在游戏里把鼠标悬停在换界石上按 Ctrl+C。")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not looks_like_waystone(text):
+        raise WaystoneParseError("剪贴板文字看起来不是换界石（没有 Waystone / 换界石 信息）。")
+    lines = text.split("\n")
+
+    tier = _find_tier(lines)
+    if tier is None:
+        raise WaystoneParseError("找不到地图等级 / Waystone Tier。")
+
+    values: dict[str, float | None] = {}
+    for key, labels in _LABEL_PATTERNS.items():
+        v = _find_percent(lines, labels)
+        if v is None:
+            v = _keyword_fallback(lines, kind=key)
+        # A property that is absent from the copied text stays None and is
+        # omitted from the Trade2 query.  Do NOT turn a missing line into 0.
+        values[key] = v
+    revives = _find_number(lines, _REVIVES_LABELS)
+    if revives is None:
+        revives = _keyword_fallback(lines, kind="revives")
+
+    mod_count, exact = _count_modifiers(text, lines)
+    if mod_count is None:
+        # There is no meaningful count; let the query omit the pseudo-stat filter.
+        mod_count = None
+
+    # Optional display name: the line immediately before the "Waystone (Tier N)" line.
+    name = None
+    for i, line in enumerate(lines):
+        if re.search(r"Waystone\s*\(\s*Tier|(?:换界石|換界石).*?(?:阶级|階級)", line, re.IGNORECASE):
+            if i >= 2:
+                name = lines[i - 1].strip()
+            break
+
+    return WaystoneStats(
+        tier=tier,
+        mod_count=mod_count,
+        pack_size=values["pack_size"],
+        monster_effectiveness=values["monster_effectiveness"],
+        item_rarity=values["item_rarity"],
+        drop_chance=values["drop_chance"],
+        monster_rarity=values["monster_rarity"],
+        revives=revives,
+        mod_count_is_exact=exact,
+        name=name,
+        raw_text=text,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Trade2 query + price summary
+# ---------------------------------------------------------------------------
+
+def build_search_payload(stats: WaystoneStats) -> dict[str, Any]:
+    """Build the official Trade2 search payload using ONLY the requested numeric fields.
+
+    Per user request, every numeric filter gets a **minimum only** (no max /
+    equality constraint).  Filters: tier, mod count, pack size, Monster Rarity,
+    Monster Effectiveness, Item Rarity and Waystone Drop Chance.
+
+    * ``map_revives`` (可用的復活數) is intentionally NOT queried any more.
+    * A property missing from the copied item text is None and its filter is
+      omitted entirely -- it is never replaced with a 0 minimum.
+    """
+    map_filters: dict[str, dict[str, int]] = {"map_tier": {"min": stats.tier}}
+    optional_filters = (
+        ("map_packsize", stats.pack_size),
+        ("map_magic_monsters", stats.monster_effectiveness),
+        ("map_iir", stats.item_rarity),
+        ("map_bonus", stats.drop_chance),
+        ("map_rare_monsters", stats.monster_rarity),
+    )
+    for filter_id, value in optional_filters:
+        if value is not None:
+            map_filters[filter_id] = {"min": int(value)}
+    stat_filters: list[dict[str, Any]] = []
+    if stats.mod_count is not None:
+        stat_filters.append({
+            "id": "pseudo.pseudo_number_of_affix_mods",
+            "value": {"min": stats.mod_count},
+        })
+    return {
+        "query": {
+            "status": {"option": "securable"},
+            "filters": {
+                "type_filters": {"filters": {"category": {"option": "map.waystone"}}},
+                "map_filters": {"filters": map_filters},
+            },
+            "stats": [{"type": "and", "filters": stat_filters}],
+        },
+        "sort": {"price": "asc"},
+    }
+
+
+class RateLimiter:
+    """Client-side sliding window limiter for GGG's Trade API (5/10s, 15/60s, 30/300s, 300/6h)."""
+
+    def __init__(self, windows: tuple[tuple[int, float], ...] = RATE_WINDOWS) -> None:
+        self.windows = windows
+        self.times: deque[float] = deque()
+
+    def wait(self) -> float:
+        total_slept = 0.0
+        while True:
+            now = time.monotonic()
+            self.times = deque(t for t in self.times if now - t < 21600.0)
+            delay = 0.0
+            for limit, window in self.windows:
+                recent = [t for t in self.times if now - t < window]
+                if len(recent) >= limit:
+                    delay = max(delay, recent[-limit] + window - now + 0.15)
+            if delay <= 0:
+                self.times.append(time.monotonic())
+                return total_slept
+            time.sleep(delay)
+            total_slept += delay
+
+
+class Trade2Http:
+    def __init__(self, league: str = LEAGUE, limiter: RateLimiter | None = None) -> None:
+        self.league = league
+        self.limiter = limiter or RateLimiter()
+        self.last_headers: dict[str, str] = {}
+
+    def _request(self, url: str, *, data: bytes | None = None) -> Any:
+        retries = 0
+        while True:
+            self.limiter.wait()
+            headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    self.last_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    body = resp.read().decode("utf-8")
+                    return json.loads(body)
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                body = ""
+                try:
+                    body = exc.read().decode("utf-8", "replace")[:500]
+                except Exception:
+                    pass
+                if status == 429 and retries < 2:
+                    ra = exc.headers.get("Retry-After") if exc.headers else None
+                    try:
+                        wait_s = float(ra) if ra else 10.0
+                    except Exception:
+                        wait_s = 10.0
+                    time.sleep(max(2.0, min(wait_s, 90.0)))
+                    retries += 1
+                    continue
+                if status == 400:
+                    raise TradeApiError(f"Trade2 拒绝了查询 (400): {body[:200]}") from exc
+                raise TradeApiError(f"Trade2 HTTP {status}: {body[:200]}") from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise TradeApiError(f"无法连接 Trade2: {exc}") from exc
+            except json.JSONDecodeError as exc:
+                raise TradeApiError("Trade2 返回不是 JSON（可能被 Cloudflare 验证挡住）") from exc
+
+    def search(self, payload: dict[str, Any]) -> dict[str, Any]:
+        url = f"{TRADE_API}/search/poe2/{urllib.parse.quote(self.league, safe='')}"
+        return self._request(url, data=json.dumps(payload).encode("utf-8"))
+
+    def fetch(self, ids: list[str], query_id: str) -> list[dict[str, Any]]:
+        if not ids:
+            return []
+        url = f"{TRADE_API}/fetch/{','.join(ids)}?realm=poe2&query={urllib.parse.quote(query_id, safe='')}"
+        data = self._request(url)
+        return [row for row in (data.get("result") or []) if isinstance(row, dict)]
+
+
+# ---------------------------------------------------------------------------
+# Currency conversion (poe.ninja bulk exchange overview, cached in memory)
+# ---------------------------------------------------------------------------
+
+class CurrencyRates:
+    def __init__(self, league: str = LEAGUE) -> None:
+        self.league = league
+        self.fetched_at = 0.0
+        self.primary_per_unit: dict[str, float] = {}  # Divine per currency unit
+
+    def ensure(self, max_age: float = 600.0) -> None:
+        if self.primary_per_unit and time.time() - self.fetched_at < max_age:
+            return
+        try:
+            params = urllib.parse.urlencode({"league": self.league, "type": "Currency"})
+            req = urllib.request.Request(
+                POE_NINJA_OVERVIEW + "?" + params,
+                headers={"Accept": "application/json", "User-Agent": USER_AGENT},
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            rates: dict[str, float] = {}
+            for line in data.get("lines", []):
+                cid = line.get("id")
+                pv = line.get("primaryValue")
+                if cid and isinstance(pv, (int, float)) and pv > 0:
+                    rates[str(cid)] = float(pv)
+            # core.rates is an alternative simple mapping (primary per currency)
+            core = data.get("core") or {}
+            for cid, val in (core.get("rates") or {}).items():
+                if cid not in rates and isinstance(val, (int, float)) and val > 0:
+                    rates[str(cid)] = 1.0 / float(val)
+            if rates.get("chaos"):
+                self.primary_per_unit = rates
+                self.fetched_at = time.time()
+        except Exception:
+            # conversion is optional; the UI will show the raw listing currency
+            return
+
+    def to_chaos(self, amount: float, currency: str) -> float | None:
+        self.ensure()
+        chaos = self.primary_per_unit.get("chaos")
+        rate = self.primary_per_unit.get(currency)
+        if not chaos or not rate:
+            return None
+        return amount * rate / chaos
+
+
+def compact_number(x: float) -> str:
+    if x >= 1000:
+        return f"{x:,.0f}"
+    if x >= 100:
+        return f"{x:.0f}"
+    if x >= 10:
+        return f"{x:.1f}".rstrip("0").rstrip(".")
+    if x >= 1:
+        return f"{x:.2f}".rstrip("0").rstrip(".")
+    return f"{x:.3f}".rstrip("0").rstrip(".")
+
+
+def price_text(amount: float, currency: str) -> str:
+    symbol = {
+        "chaos": "C", "exalted": "ex", "divine": "D", "mirror": "mirror",
+        "alch": "alch", "vaal": "vaal", "regal": "regal", "chance": "chance",
+        "transmute": "transmute", "aug": "aug", "annul": "annul",
+    }.get(currency, currency)
+    return f"{compact_number(amount)} {symbol}"
+
+
+def summarize_listings(entries: list[dict[str, Any]], rates: CurrencyRates) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for row in entries:
+        listing = row.get("listing") or {}
+        price = listing.get("price") or {}
+        try:
+            amount = float(price.get("amount") or 0)
+        except (TypeError, ValueError):
+            continue
+        currency = str(price.get("currency") or "")
+        if amount <= 0 or not currency:
+            continue
+        c = rates.to_chaos(amount, currency)
+        out.append({
+            "amount": amount,
+            "currency": currency,
+            "chaos": c,
+            "label": price_text(amount, currency),
+            "chaos_label": (f"{compact_number(c)} C" if c is not None else None),
+        })
+    return out
+
+
+@dataclass
+class PriceLookupResult:
+    stats: WaystoneStats
+    mode: str  # "min" (minimum-only filters) or "none"
+    total: int
+    sample_size: int
+    median_chaos: float | None
+    min_chaos: float | None
+    min_label: str | None
+    listings: list[dict[str, Any]] = field(default_factory=list)
+    trade_url: str | None = None
+    note: str = ""
+
+
+def lookup_waystone(
+    stats: WaystoneStats,
+    *,
+    league: str = LEAGUE,
+    rates: CurrencyRates | None = None,
+    http: Trade2Http | None = None,
+    max_summary: int = 10,
+) -> PriceLookupResult:
+    """Search with minimum-only numeric filters (no equality / no relaxation pass)."""
+    http = http or Trade2Http(league=league)
+    rates = rates or CurrencyRates(league=league)
+
+    payload = build_search_payload(stats)
+    resp = http.search(payload)
+    total = int(resp.get("total") or 0)
+    qid = str(resp.get("id") or "")
+    ids = [str(x) for x in (resp.get("result") or [])][:max_summary]
+    rows = http.fetch(ids, qid) if ids else []
+    url = f"https://www.pathofexile.com/trade2/search/poe2/{urllib.parse.quote(league, safe='')}/{qid}" if qid else None
+    if total == 0:
+        return PriceLookupResult(stats=stats, mode="none", total=0, sample_size=0,
+                                 median_chaos=None, min_chaos=None, min_label=None,
+                                 listings=[], trade_url=url)
+
+    listings = summarize_listings(rows, rates)
+    chaos_vals = sorted(x["chaos"] for x in listings if x.get("chaos") is not None)
+    med = median(chaos_vals) if chaos_vals else None
+    mn = chaos_vals[0] if chaos_vals else None
+    min_label = listings[0]["label"] if listings else None
+    return PriceLookupResult(stats=stats, mode="min", total=total, sample_size=len(listings),
+                             median_chaos=med, min_chaos=mn, min_label=min_label,
+                             listings=listings, trade_url=url)
+
+
+if __name__ == "__main__":
+    # tiny self-test using a real 1.0 copied waystone text from GitHub issue #1109
+    sample = """Item Class: Waystones
+Rarity: Rare
+Abandoned Bearings
+Waystone (Tier 15)
+--------
+Monster Level: 79
+Revives Available: 0 (augmented)
+Item Rarity: +37% (augmented)
+Pack Size: +9% (augmented)
+Monster Rarity: +23% (augmented)
+Monster Effectiveness: +44% (augmented)
+Waystone Drop Chance: +125% (augmented)
+--------
+Item Level: 80
+--------
+{ Prefix Modifier "Tough" (Tier: 1) }
+25(20-25)% more Monster Life
+{ Prefix Modifier "Impacting" (Tier: 1) }
+Monsters have 98(90-100)% increased Stun Buildup
+{ Prefix Modifier "Fleeting" (Tier: 1) }
+Monsters have 10(10-15)% increased Attack, Cast and Movement Speed
+{ Prefix Modifier "Infernal" (Tier: 1) }
+Monsters deal 17(15-19)% of Damage as Extra Fire
+{ Suffix Modifier "of Overpowering" (Tier: 1) }
+Monster have 111(100-119)% increased Elemental Ailment Application
+{ Suffix Modifier "of the Prism" (Tier: 1) }
++32(30-35)% Monster Elemental Resistances
+{ Suffix Modifier "of Flames" (Tier: 1) }
+Area has patches of Ignited Ground
+{ Suffix Modifier "of Fatigue" (Tier: 1) }
+Players have 25(30-25)% less Cooldown Recovery Rate
+--------
+Can be used in a Map Device, allowing you to enter a Map. Waystones can only be used once.
+--------
+Corrupted"""
+    st = parse_waystone_text(sample)
+    print(st.as_dict())
+    assert st.tier == 15 and st.mod_count == 8 and st.mod_count_is_exact
+    assert (st.pack_size, st.monster_effectiveness, st.item_rarity, st.drop_chance) == (9.0, 44.0, 37.0, 125.0)
+    print("parser OK")

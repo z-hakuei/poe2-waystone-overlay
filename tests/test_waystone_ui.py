@@ -1,0 +1,255 @@
+"""Offline checks for the v0.4 Fluent-inspired Tk interface.
+
+These tests run without a game or network: they instantiate the real window,
+exercise the drawn controls with Tk events and verify layout/state feedback.
+"""
+from __future__ import annotations
+
+import sys
+import tkinter as tk
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import hotkeys  # noqa: E402
+import waystone_api as wa  # noqa: E402
+import waystone_overlay as wo  # noqa: E402
+import waystone_ui as wui  # noqa: E402
+
+
+def _contrast(a: str, b: str) -> float:
+    def lum(color: str) -> float:
+        h = color.lstrip("#")
+        rgb = [int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+        vals = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+        return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
+    lo, hi = sorted((lum(a), lum(b)))
+    return (hi + 0.05) / (lo + 0.05)
+
+
+class PaletteContrastTests(unittest.TestCase):
+    def test_text_and_control_contrast_tokens(self) -> None:
+        pairs = [
+            (wui.TEXT, wui.BG), (wui.TEXT, wui.SURFACE), (wui.TEXT_SOFT, wui.HERO),
+            (wui.MUTED, wui.BG), (wui.MUTED, wui.SURFACE), (wui.MUTED, wui.HERO),
+            (wui.FAINT, wui.SURFACE), (wui.FAINT, wui.SURFACE_ALT),
+            (wui.GOLD, wui.HERO), (wui.BLUE, wui.HERO), (wui.RED, wui.HERO),
+            (wui.WARNING_TEXT, wui.WARNING_BG),
+            ("#FFFFFF", wui.PRIMARY), ("#FFFFFF", wui.PRIMARY_HOVER), ("#FFFFFF", wui.PRIMARY_PRESSED),
+        ]
+        for foreground, background in pairs:
+            with self.subTest(fg=foreground, bg=background):
+                self.assertGreaterEqual(_contrast(foreground, background), 4.5)
+        # The focus ring and large functional colors are non-text UI cues (>=3:1).
+        self.assertGreaterEqual(_contrast(wui.FOCUS, wui.BG), 3.0)
+        self.assertGreaterEqual(_contrast(wui.FOCUS, wui.SURFACE), 3.0)
+        self.assertGreaterEqual(_contrast(wui.GOLD, wui.HERO), 3.0)
+
+
+class RedesignedUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.patch = mock.patch.object(hotkeys.GlobalHotkey, "start", autospec=True,
+                                      return_value=True)
+        cls.patch.start()
+        wo.enable_dpi_awareness()
+        cls.root = tk.Tk()
+        # Exercise the 100% DPI layout (logical == pixel) independent of host DPI.
+        cls.root.tk.call("tk", "scaling", 96 / 72)
+        cls.app = wo.WaystoneOverlayApp(cls.root)
+        cls.root.update()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            cls.app.close()
+        finally:
+            cls.patch.stop()
+
+    @staticmethod
+    def click(widget: tk.Canvas) -> None:
+        widget.event_generate("<ButtonPress-1>", x=5, y=5)
+        widget.event_generate("<ButtonRelease-1>", x=5, y=5)
+        # process the queued Tk events without relying on a private method
+        tk._default_root.update()
+
+    def test_redesigned_ui_flow(self) -> None:
+        root, app = self.root, self.app
+        self.assertEqual(root.title(), "换界石悬浮查价 v0.4.3")
+        self.assertFalse(hasattr(app, "_scan_expanded"))
+        self.assertFalse(hasattr(app, "scan_toggle_btn"))
+        self.assertEqual(app.scan_details.winfo_manager(), "pack")
+        self.assertTrue(app.scan_details.winfo_ismapped())
+        self.assertEqual(app.footer.winfo_manager(), "pack")
+        self.assertEqual(app.header_subtitle.winfo_manager(), "pack")
+        self.assertLessEqual(root.winfo_width(), 490)
+        self.assertLessEqual(root.winfo_reqheight(), 800)
+
+        # Empty hero state guides the next action and uses calm text, not alarm colors.
+        self.assertEqual(app.result_var.get(), "等待查价")
+        self.assertEqual(app.result_state_lbl.cget("text"), "准备就绪")
+        self.assertEqual(app.result_label.cget("fg"), wui.TEXT_SOFT)
+        self.assertEqual(app.status_label.cget("fg"), wui.GREEN)
+
+        # The header switch is a real keyboard-focusable Tk control.
+        self.assertEqual(app.auto_var.get(), True)
+        self.assertEqual(str(app.auto_switch.cget("takefocus")), "1")
+        self.click(app.auto_switch)
+        self.assertFalse(app.auto_var.get())
+        self.assertIn("已暂停自动监听", app.status_var.get())
+        self.click(app.auto_switch)
+        self.assertTrue(app.auto_var.get())
+
+        # Pin is a quiet secondary command; its text changes in place.
+        self.click(app.topmost_btn)
+        self.assertTrue(app._pinned)
+        self.assertEqual(app.topmost_btn._text, "取消置顶")
+        self.click(app.topmost_btn)
+        self.assertFalse(app._pinned)
+        self.assertEqual(app.topmost_btn._text, "窗口置顶")
+
+        # Every command button shares the same filled-blue "重查" style.
+        buttons = (app.lookup_btn, app.clear_btn, app.topmost_btn, app.trade_btn,
+                   app.scan_start_btn, app.scan_stop_btn)
+        for widget in buttons:
+            self.assertEqual(widget._kind, "primary")
+            self.assertEqual(widget._main_font.cget("weight"), "bold")
+
+        # The scan workflow is fully visible from the start; there is no toggle.
+        self.assertEqual(app.scan_details.winfo_manager(), "pack")
+        self.assertLessEqual(root.winfo_reqheight(), 800)
+
+        # Risk stays explicit and requires an active opt-in; the CTA keeps the uniform blue style.
+        self.assertFalse(app.scan_confirm_var.get())
+        self.click(app.scan_confirm_cb)
+        self.assertTrue(app.scan_confirm_var.get())
+        self.assertEqual(app.scan_start_btn._kind, "primary")  # uniform style
+        app._set_scan_point("start", (10, 20))
+        app._set_scan_point("first_end", (10, 120))
+        app._set_scan_point("last_end", (210, 120))
+        root.update()
+        self.assertEqual(app.scan_start_var.get(), "(10, 20)")
+        self.assertEqual(app.scan_end_var.get(), "(10, 120)")
+        self.assertEqual(app.scan_last_end_var.get(), "(210, 120)")
+        self.assertEqual(app.scan_shape_var.get(), "将扫 3 列 × 2 行 = 6 格")
+        # F7 on the top row shortens ONLY the last column (2 rows in first columns, 1 last).
+        app._set_scan_point("last_end", (210, 20))
+        root.update()
+        self.assertEqual(app.scan_shape_var.get(),
+                         "将扫 3 列 = 5 格（前 2 列 2 行，最后列 1 行）")
+        app._set_scan_point("last_end", (210, 120))
+        root.update()
+        self.assertEqual(app.scan_badge._text, "已标定 3/3")
+        self.assertEqual(app.scan_badge._kind, "success")
+        self.assertEqual(app.scan_start_btn._kind, "primary")
+
+        # A running scan swaps the primary emphasis to progress/stop, with text feedback too.
+        app.scan_active = True
+        app.scan_progress_var.set("2/6")
+        app.scan_status_var.set("扫描中 2/6：移动鼠标 + Ctrl+Alt+C 复制…")
+        app._set_scan_badge("扫描中", "accent")
+        app._sync_scan_controls()
+        app._sync_progress()
+        root.update()
+        self.assertEqual(app.scan_start_btn._kind, "primary")
+        self.assertEqual(app.scan_start_btn._text, "扫描中…")
+        self.assertEqual(app.scan_progress_badge.winfo_manager(), "pack")
+        self.assertEqual(app.scan_progress_badge._text, "2/6")
+        self.assertEqual(app.scan_status_label.cget("fg"), wui.BLUE)
+
+        app.scan_active = False
+        app.scan_progress_var.set("3/6")
+        app.scan_status_var.set("扫描完成：6 格中识别 3 张换界石，跳过 3 格。查价会继续排队，价格牌陆续更新。")
+        app._set_scan_badge("已完成", "success")
+        app._sync_scan_controls()
+        app._sync_progress()
+        root.update()
+        self.assertEqual(app.scan_badge._text, "已完成")
+        self.assertEqual(app.scan_progress_badge._kind, "success")
+        self.assertEqual(app.scan_status_label.cget("fg"), wui.GREEN)
+        self.assertEqual(app.scan_start_btn._kind, "primary")
+
+        # Keyboard Enter on the focused Clear button is wired, and focus stays visible.
+        app.clear_btn.focus_force()
+        root.update()
+        self.assertTrue(app.clear_btn._focused)
+        app.clear_btn.event_generate("<KeyPress-Return>")
+        root.update()
+        self.assertTrue(app.clear_btn._focused)
+        self.assertEqual(app.status_var.get(), "已清除全部悬浮标记。")
+        self.assertEqual(app.scan_badge._text, "未开始")
+        self.assertEqual(app.scan_details.winfo_manager(), "pack")
+
+        # Typed stats populate in place and empty placeholders become primary text.
+        stats = wa.parse_waystone_text(
+            (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8"))
+        app._show_stats(stats)
+        self.assertEqual(app.field_vars["tier"].get(), "15")
+        self.assertEqual(app.field_vars["mod_count"].get(), "8")
+        self.assertEqual(app.field_vars["effectiveness"].get(), "31%")
+        self.assertEqual(app.field_vars["pack_size"].get(), "16%")
+        self.assertEqual(app.field_vars["rarity"].get(), "38%")
+        self.assertEqual(app.field_vars["drop_chance"].get(), "130%")
+        self.assertEqual(app.field_vars["monster_rarity"].get(), "23%")
+        self.assertEqual(app.metric_value_labels["tier"].cget("fg"), wui.TEXT)
+
+        # Result hero tones: loading blue, success gold, no match blue, error red.
+        app.result_var.set("查价中…")
+        self.assertEqual(app.result_label.cget("fg"), wui.BLUE)
+        self.assertIn("正在查询", app.result_state_lbl.cget("text"))
+
+        app._show_result(wa.PriceLookupResult(
+            stats=stats, mode="min", total=27, sample_size=10, median_chaos=13.3,
+            min_chaos=8.0, min_label="8 C", listings=[], trade_url="https://example.invalid/"))
+        self.assertEqual(app.result_var.get(), "≈ 13.3 C")
+        self.assertEqual(app.result_label.cget("fg"), wui.GOLD)
+        self.assertEqual(app.result_state_lbl.cget("text"), "参考价 · 混沌石等值")
+        self.assertIn("最低 8 C", app.result_detail_var.get())
+        self.assertIn("共 27 笔", app.result_detail_var.get())
+
+        app._show_result(wa.PriceLookupResult(
+            stats=stats, mode="min", total=0, sample_size=0, median_chaos=None,
+            min_chaos=None, min_label=None, listings=[], trade_url=None))
+        self.assertEqual(app.result_label.cget("fg"), wui.BLUE)
+        self.assertEqual(app.result_state_lbl.cget("text"), "暂无结果")
+
+        app.result_var.set("查价失败")
+        app.result_detail_var.set("Trade2 请求超时；" + "很长的错误说明 " * 30)
+        root.update()
+        self.assertEqual(app.result_label.cget("fg"), wui.RED)
+        self.assertEqual(app.result_state_lbl.cget("text"), "查询失败")
+        # Wrapped errors must never widen the fixed-width window.
+        self.assertLessEqual(root.winfo_width(), 492)
+
+        # The grid badge is transparent, text-only and shows number + small unit.
+        marker = wo.CompactMarker(app, (120, 120), stats, 106.0)
+        root.update()
+        self.assertEqual(marker.win.attributes("-transparentcolor"), wo.TRANSPARENT_KEY)
+        self.assertEqual(marker.canvas.cget("bg"), wo.TRANSPARENT_KEY)
+        self.assertEqual(marker._text, "…")
+        marker.set_result(wa.PriceLookupResult(
+            stats=stats, mode="min", total=27, sample_size=10, median_chaos=13.3,
+            min_chaos=8.0, min_label="8 C", listings=[]))
+        root.update()
+        self.assertEqual(marker._text, "13.3")
+        self.assertEqual(marker._unit, "C")
+        self.assertNotIn("≈", marker._text)
+        items = marker.canvas.find_all()
+        self.assertGreater(len(items), 2)
+        self.assertEqual({marker.canvas.type(item) for item in items}, {"text"})
+        self.assertEqual(marker.canvas.itemcget(items[-2], "text"), "13.3")
+        self.assertEqual(marker.canvas.itemcget(items[-1], "text"), "C")
+        # Different font sizes must share one baseline (not each own vertical centre).
+        main_y = marker.canvas.coords(items[-2])[1]
+        unit_y = marker.canvas.coords(items[-1])[1]
+        self.assertEqual(main_y + marker._price_font.metrics("ascent"),
+                         unit_y + marker._unit_font.metrics("ascent"))
+        self.assertGreaterEqual(int(marker._price_font.cget("size")), 11)
+        self.assertLessEqual(int(marker.canvas.cget("width")), 60)
+        self.assertLessEqual(int(marker.canvas.cget("height")), 22)
+        marker.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()

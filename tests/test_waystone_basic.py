@@ -1,0 +1,181 @@
+"""Offline checks for the waystone clipboard parser and Trade2 payload builder."""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import waystone_api as wa  # noqa: E402
+
+
+class WaystoneParserTests(unittest.TestCase):
+    def test_english_advanced_copy(self) -> None:
+        text = (Path(__file__).parent / "sample_waystone.txt").read_text(encoding="utf-8")
+        st = wa.parse_waystone_text(text)
+        self.assertEqual(st.tier, 15)
+        self.assertEqual(st.mod_count, 8)
+        self.assertTrue(st.mod_count_is_exact)
+        self.assertEqual(st.pack_size, 9.0)
+        self.assertEqual(st.monster_effectiveness, 44.0)
+        self.assertEqual(st.item_rarity, 37.0)
+        self.assertEqual(st.drop_chance, 125.0)
+        self.assertEqual(st.monster_rarity, 23.0)
+        self.assertEqual(st.revives, 0.0)
+        self.assertEqual(st.name, "Abandoned Bearings")
+
+    def test_chinese_labels(self) -> None:
+        text = """Item Class: 换界石
+Rarity: 稀有
+测试换界石
+换界石（阶级 15）
+--------
+物品稀有度: +37%
+怪物群大小: +9%
+怪物稀有度: +23%
+怪物效能: +44%
+换界石掉落率: +125%
+复活次数: 0
+--------
+物品等级: 80
+--------
+{ 前缀词缀 "坚韧" (阶级: 1) }
+测试词条
+{ 后缀词缀 "之焰" (阶级: 1) }
+测试词条
+--------
+Corrupted"""
+        st = wa.parse_waystone_text(text)
+        self.assertEqual(st.tier, 15)
+        self.assertEqual(st.mod_count, 2)
+        self.assertTrue(st.mod_count_is_exact)
+        self.assertEqual(st.pack_size, 9.0)
+        self.assertEqual(st.monster_effectiveness, 44.0)
+        self.assertEqual(st.item_rarity, 37.0)
+        self.assertEqual(st.drop_chance, 125.0)
+        self.assertEqual(st.monster_rarity, 23.0)
+        self.assertEqual(st.revives, 0.0)
+
+    def test_chinese_traditional_full_sample(self) -> None:
+        text = (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8")
+        st = wa.parse_waystone_text(text)
+        self.assertEqual(st.tier, 15)
+        self.assertEqual(st.mod_count, 8)
+        self.assertTrue(st.mod_count_is_exact)
+        self.assertEqual(st.pack_size, 16.0)                 # 怪群大小
+        self.assertEqual(st.monster_effectiveness, 31.0)     # 怪物效能
+        self.assertEqual(st.item_rarity, 38.0)               # 物品稀有度
+        self.assertEqual(st.drop_chance, 130.0)              # 換界石掉落機率
+        self.assertEqual(st.monster_rarity, 23.0)            # 怪物稀有度
+        self.assertEqual(st.revives, 0.0)                    # 可用的復活數
+        self.assertEqual(st.name, "腐朽能量球")
+
+    def test_plain_copy_fallback_counts_lines(self) -> None:
+        text = """Item Class: Waystones
+Rarity: Rare
+Sample
+Waystone (Tier 15)
+--------
+Monster Level: 79
+Item Rarity: +37% (augmented)
+Pack Size: +9% (augmented)
+Monster Effectiveness: +44% (augmented)
+Waystone Drop Chance: +125% (augmented)
+--------
+Item Level: 80
+--------
+Monsters have 10% increased Attack Speed
+Monsters have 20% increased Life
+--------
+Can be used in a Map Device, allowing you to enter a Map. Waystones can only be used once."""
+        st = wa.parse_waystone_text(text)
+        self.assertEqual(st.mod_count, 2)
+        self.assertFalse(st.mod_count_is_exact)
+
+    def test_missing_properties_are_none_and_omitted_from_query(self) -> None:
+        text = "Item Class: Waystones\nRarity: Rare\nX\nWaystone (Tier 15)\nItem Level: 80\n"
+        st = wa.parse_waystone_text(text)
+        self.assertIsNone(st.pack_size)
+        self.assertIsNone(st.monster_effectiveness)
+        self.assertIsNone(st.item_rarity)
+        self.assertIsNone(st.drop_chance)
+        self.assertIsNone(st.monster_rarity)
+        mf = wa.build_search_payload(st)["query"]["filters"]["map_filters"]["filters"]
+        self.assertEqual(set(mf), {"map_tier"})
+        self.assertNotIn("map_revives", mf)
+
+    def test_non_waystone_rejected(self) -> None:
+        with self.assertRaises(wa.WaystoneParseError):
+            wa.parse_waystone_text("Item Class: Body Armours\nRarity: Rare\nfoo\n")
+
+    def test_payload_uses_seven_numbers_min_only(self) -> None:
+        st = wa.WaystoneStats(tier=15, mod_count=8, pack_size=9,
+                              monster_effectiveness=44, item_rarity=37,
+                              drop_chance=125, monster_rarity=23, revives=0,
+                              mod_count_is_exact=True)
+        q = wa.build_search_payload(st)["query"]
+        mf = q["filters"]["map_filters"]["filters"]
+        self.assertEqual(mf["map_tier"], {"min": 15})
+        self.assertEqual(mf["map_packsize"], {"min": 9})
+        self.assertEqual(mf["map_magic_monsters"], {"min": 44})
+        self.assertEqual(mf["map_iir"], {"min": 37})
+        self.assertEqual(mf["map_bonus"], {"min": 125})
+        self.assertEqual(mf["map_rare_monsters"], {"min": 23})
+        # Revives is no longer a Trade2 query field (even though the sample has 0).
+        self.assertNotIn("map_revives", mf)
+        for field in mf.values():
+            self.assertNotIn("max", field)
+        self.assertEqual(q["filters"]["type_filters"]["filters"]["category"], {"option": "map.waystone"})
+        self.assertEqual(q["stats"][0]["filters"][0]["id"], "pseudo.pseudo_number_of_affix_mods")
+        self.assertEqual(q["stats"][0]["filters"][0]["value"], {"min": 8})
+        # Only price-bearing category/waystone fields; no affix text stat filters.
+        self.assertEqual(len(q["stats"][0]["filters"]), 1)
+
+    def test_batch_cell_order_is_top_to_bottom_then_left_to_right(self) -> None:
+        from waystone_input import enumerate_cells
+        # start = top-left, end of first column = bottom-left, end of last column = bottom-right
+        cells, cols, rows = enumerate_cells((100, 100), (100, 200), (300, 200), 100)
+        self.assertEqual((cols, rows), (3, 2))
+        self.assertEqual(cells, [
+            (100, 100), (100, 200),
+            (200, 100), (200, 200),
+            (300, 100), (300, 200),
+        ])
+
+    def test_three_point_same_row_is_one_row_across_all_columns(self) -> None:
+        from waystone_input import enumerate_cells
+        cells, cols, rows = enumerate_cells((100, 100), (100, 100), (300, 100), 100)
+        self.assertEqual((cols, rows), (3, 1))
+        self.assertEqual(cells, [(100, 100), (200, 100), (300, 100)])
+
+    def test_last_column_stops_at_its_endpoint_not_first_column_height(self) -> None:
+        from waystone_input import enumerate_cells
+        # First column is 3 rows tall; last-column endpoint is on the TOP row.
+        # Only the last column is shortened (to that 1 row); earlier columns stay 3 rows.
+        cells, cols, rows = enumerate_cells((100, 100), (100, 300), (300, 100), 100)
+        self.assertEqual((cols, rows), (3, 3))
+        self.assertEqual(cells, [
+            (100, 100), (100, 200), (100, 300),
+            (200, 100), (200, 200), (200, 300),
+            (300, 100),
+        ])
+
+    def test_last_column_may_stop_on_a_middle_row(self) -> None:
+        from waystone_input import enumerate_cells
+        cells, cols, rows = enumerate_cells((100, 100), (100, 300), (300, 200), 100)
+        self.assertEqual((cols, rows), (3, 3))
+        self.assertEqual(cells, [
+            (100, 100), (100, 200), (100, 300),
+            (200, 100), (200, 200), (200, 300),
+            (300, 100), (300, 200),
+        ])
+
+    def test_single_column_height_uses_its_last_endpoint(self) -> None:
+        from waystone_input import enumerate_cells
+        cells, cols, rows = enumerate_cells((100, 100), (100, 300), (100, 200), 100)
+        self.assertEqual((cols, rows), (1, 2))
+        self.assertEqual(cells, [(100, 100), (100, 200)])
+
+
+if __name__ == "__main__":
+    unittest.main()

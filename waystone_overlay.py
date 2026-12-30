@@ -1,0 +1,1608 @@
+"""Waystone Overlay - PoE2 换界石悬浮查价（独立 Windows 桌面悬浮工具）。
+
+Workflow:
+  1. 单图：鼠标指着一颗换界石按 Ctrl+C → 剪贴板变化 → 查价 → 价格牌。
+  2. 批量：F5=起点(左上)，F6=第一列终点(左下)，F7=最后列终点(右下)，F11 开始扫描；
+     自动按 上→下、左→右(列优先) 移动鼠标并发送 Ctrl+Alt+C 复制每格，
+     查价后把小额价格牌标在每个格子中心偏下。
+
+只有批量扫描会发送合成鼠标/键盘输入（高风险，需自行勾选确认）。
+它不读游戏内存、不截图。按 F8 可手动重查单图剪贴板，F10 停止/清除标记。
+"""
+from __future__ import annotations
+
+import ctypes
+import datetime
+import os
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+import traceback
+import webbrowser
+from ctypes import wintypes
+from pathlib import Path
+from typing import Any
+
+import hotkeys
+import waystone_api as wa
+import waystone_input as winput
+import waystone_ui as wui
+
+APP_VERSION = "v0.4.3"
+APP_TITLE = f"换界石悬浮查价 {APP_VERSION}"
+CACHE_TTL = 300.0
+POLL_MS = 160
+
+
+def _log(message: str) -> None:
+    """Tiny local diagnostic log (never includes clipboard text or account data)."""
+    try:
+        override = os.environ.get("WAYSTONE_OVERLAY_LOG_DIR")
+        base = Path(override) if override else (
+            Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WaystoneOverlay"
+        )
+        base.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(base / "overlay.log", "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} {message}\n")
+    except Exception:
+        pass
+
+# Windows extended window style constants
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+
+# Palette (shared with the Fluent-inspired main-window widgets)
+BG_MAIN = wui.BG
+BG_PANEL = wui.SURFACE
+BG_BLOCK = wui.SURFACE_ALT
+FG = wui.TEXT
+FG_DIM = wui.MUTED
+GOLD = wui.GOLD
+GREEN = wui.GREEN
+RED = wui.RED
+BLUE = wui.BLUE
+TRANSPARENT_KEY = "#010203"   # chroma key for -transparentcolor (not used by any design color)
+
+
+# ---------------------------------------------------------------------------
+# Small Win32 helpers (stdlib ctypes only)
+# ---------------------------------------------------------------------------
+
+def enable_dpi_awareness() -> None:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def get_cursor_pos() -> tuple[int, int]:
+    pt = wintypes.POINT()
+    try:
+        ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+        return int(pt.x), int(pt.y)
+    except Exception:
+        return 0, 0
+
+
+def clipboard_sequence() -> int:
+    try:
+        fn = ctypes.windll.user32.GetClipboardSequenceNumber
+        fn.restype = wintypes.DWORD
+        return int(fn())
+    except Exception:
+        return 0
+
+
+def read_clipboard_text() -> str | None:
+    """Read CF_UNICODETEXT via Win32 directly (works when the game owns clipboard)."""
+    dbg = bool(os.environ.get("WAYSTONE_OVERLAY_DEBUG_POLL"))
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+
+    opened = False
+    for _ in range(8):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.02)
+    if not opened:
+        if dbg:
+            _log("readclip: OpenClipboard failed")
+        return None
+    try:
+        if dbg:
+            _log("readclip: opened")
+        handle = user32.GetClipboardData(13)  # CF_UNICODETEXT
+        if not handle:
+            if dbg:
+                _log("readclip: no handle")
+            return None
+        if dbg:
+            _log(f"readclip: handle={int(handle)}")
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            if dbg:
+                _log("readclip: GlobalLock failed")
+            return None
+        try:
+            if dbg:
+                _log(f"readclip: locked ptr={ptr}")
+            text = ctypes.wstring_at(ptr)
+            if dbg:
+                _log(f"readclip: got len={len(text)}")
+            return text
+        finally:
+            kernel32.GlobalUnlock(handle)
+    except Exception:
+        return None
+    finally:
+        user32.CloseClipboard()
+
+
+def screen_metrics() -> tuple[int, int, int, int]:
+    """Virtual desktop (x, y, width, height)."""
+    try:
+        u = ctypes.windll.user32
+        return (int(u.GetSystemMetrics(76)), int(u.GetSystemMetrics(77)),
+                int(u.GetSystemMetrics(78)), int(u.GetSystemMetrics(79)))
+    except Exception:
+        return 0, 0, 1920, 1080
+
+
+def set_clickthrough(window: tk.Toplevel) -> None:
+    """Make the marker non-focusable and transparent to mouse input."""
+    try:
+        child_hwnd = window.winfo_id()
+        user32 = ctypes.windll.user32
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        # Tk's winfo_id() for a Toplevel is the inner TkChild window; the real
+        # top-level wrapper (TkTopLevel) is its parent. Applying WS_EX_LAYERED to
+        # the TkChild turns the whole card into an unpainted black rectangle.
+        hwnd = user32.GetParent(child_hwnd) or child_hwnd
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        user32.SetWindowLongW.restype = ctypes.c_long
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+        # Make sure the style is applied without activating the window.
+        # Importantly, use HWND_TOPMOST (-1), not HWND_TOP (0): the latter can demote
+        # the marker below other topmost windows (e.g. our own results window / chat).
+        user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x0002, 0x0001, 0x0010, 0x0020
+        user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        window.attributes("-topmost", True)
+    except Exception:
+        pass
+
+
+def compact_pct(v: float | int | None) -> str:
+    if v is None:
+        return "—"
+    f = float(v)
+    return f"{f:.1f}".rstrip("0").rstrip(".") + "%"
+
+
+# ---------------------------------------------------------------------------
+# Floating marker
+# ---------------------------------------------------------------------------
+
+class Marker:
+    """A topmost, click-through price tag tied to a screen coordinate."""
+
+    def __init__(self, app: "WaystoneOverlayApp", anchor: tuple[int, int], stats: wa.WaystoneStats) -> None:
+        self.app = app
+        self.anchor = anchor
+        self.alive = True
+        self.win = tk.Toplevel(app.root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        # Tk needs an explicit layered-window alpha once WS_EX_LAYERED is applied,
+        # otherwise text widgets may paint as an all-black box on Windows.
+        self.win.attributes("-alpha", 0.97)
+        self.win.configure(bg=wui.HERO)
+        scale = float(getattr(app, "_ui_scale", 1.0))
+        px = lambda value: max(1, int(round(value * scale)))  # noqa: E731
+        marker_bg = wui.HERO
+        marker_border = "#3E5873"
+        self.card = tk.Frame(self.win, bg=marker_bg, highlightbackground=marker_border,
+                             highlightcolor=marker_border, highlightthickness=px(1))
+        self.card.pack(padx=0, pady=0)
+        self.head = tk.Label(self.card, text="", bg=marker_bg, fg=FG_DIM,
+                             font=(wui.FONT_UI, 9), anchor="w", justify="left")
+        self.head.pack(anchor="w", padx=px(11), pady=(px(7), 0))
+        self.price = tk.Label(self.card, text="查价中…", bg=marker_bg, fg=GOLD,
+                              font=(wui.FONT_UI, 17, "bold"), anchor="w", justify="left")
+        self.price.pack(anchor="w", padx=px(11), pady=(0, px(1)))
+        self.detail = tk.Label(self.card, text="", bg=marker_bg, fg=FG_DIM,
+                               font=(wui.FONT_UI, 9), anchor="w", justify="left")
+        self.detail.pack(anchor="w", padx=px(11), pady=(0, px(7)))
+        self.set_pending(stats)
+        self.win.update_idletasks()
+        self.win.deiconify()
+        self._place()
+        self.win.update_idletasks()
+        set_clickthrough(self.win)
+
+    def _set_text(self, *, head: str, price: str, detail: str, price_fg: str = GOLD) -> None:
+        if not self.alive:
+            return
+        self.head.configure(text=head)
+        self.price.configure(text=price, fg=price_fg)
+        self.detail.configure(text=detail)
+        self.win.update_idletasks()
+        self._place()
+
+    def _place(self) -> None:
+        if not self.alive:
+            return
+        x, y = self.anchor
+        w = max(1, self.win.winfo_reqwidth())
+        h = max(1, self.win.winfo_reqheight())
+        vx, vy, vw, vh = screen_metrics()
+        # Put the tag just up-right of the cursor; flip/clamp if there is no room.
+        mx = x + 20
+        if mx + w > vx + vw:
+            mx = x - w - 20
+        my = y - 40
+        if my < vy:
+            my = y + 24
+        mx = max(vx, min(mx, vx + vw - w - 4))
+        my = max(vy, min(my, vy + vh - h - 4))
+        self.win.geometry(f"+{int(mx)}+{int(my)}")
+
+    def _head(self, stats: wa.WaystoneStats) -> str:
+        mods = "?" if stats.mod_count is None else str(stats.mod_count)
+        return f"T{stats.tier} · {mods} 词缀 · 效能 {compact_pct(stats.monster_effectiveness)}"
+
+    def set_pending(self, stats: wa.WaystoneStats) -> None:
+        self._set_text(head=self._head(stats), price="查价中…", detail="正在查询 Trade2")
+
+    def set_error(self, message: str) -> None:
+        self._set_text(head=self.head.cget("text"), price="查价失败", detail=message[:70], price_fg=RED)
+
+    def set_no_result(self, stats: wa.WaystoneStats) -> None:
+        self._set_text(head=self._head(stats), price="无匹配挂单", detail="没有符合条件的挂单", price_fg=BLUE)
+
+    def set_result(self, res: wa.PriceLookupResult) -> None:
+        stats = res.stats
+        if res.total <= 0:
+            self.set_no_result(stats)
+            return
+        if res.median_chaos is not None:
+            price = f"≈ {wa.compact_number(res.median_chaos)} C"
+        elif res.listings:
+            price = f"≈ {res.listings[len(res.listings)//2]['label']}"
+        else:
+            price = "价格未知"
+        bits = []
+        if res.min_chaos is not None:
+            bits.append(f"最低 {wa.compact_number(res.min_chaos)} C")
+        elif res.min_label:
+            bits.append(f"最低 {res.min_label}")
+        bits.append(f"{res.total} 笔")
+        detail = " · ".join(bits)
+        self._set_text(head=self._head(stats), price=price, detail=detail, price_fg=GOLD)
+
+    def destroy(self) -> None:
+        self.alive = False
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
+class CompactMarker:
+    """Transparent, text-only price badge for a scanned inventory cell.
+
+    The badge is deliberately one typographic unit: a display-face number with
+    a smaller currency sign, a dark outline for contrast on any item art, and
+    no chrome.  It is centred on the cell and sits 22% of a pitch below it.
+    """
+
+    _OUTLINE = ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0),
+                (-1, 1), (0, 1), (1, 1))
+
+    def __init__(self, app: "WaystoneOverlayApp", cell_center: tuple[int, int],
+                 stats: wa.WaystoneStats, pitch: float) -> None:
+        self.app = app
+        self.cell_center = cell_center
+        self.pitch = pitch
+        self.alive = True
+        self.win = tk.Toplevel(app.root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg=TRANSPARENT_KEY)
+        # Chroma-key transparency: only the glyph pixels stay visible, so the
+        # inventory behind the number shows through (no box / border / fill).
+        self.win.attributes("-transparentcolor", TRANSPARENT_KEY)
+        self.canvas = tk.Canvas(self.win, bg=TRANSPARENT_KEY, highlightthickness=0,
+                                bd=0, relief="flat")
+        self.canvas.pack()
+        self.label = self.canvas  # compatibility alias for code inspecting the badge
+        self._scale = max(1.0, float(getattr(app, "_ui_scale", 1.0)))
+        self._price_font = tkfont.Font(root=self.win, family=wui.FONT_DISPLAY,
+                                       size=11, weight="bold")
+        self._unit_font = tkfont.Font(root=self.win, family=wui.FONT_DISPLAY,
+                                      size=8, weight="bold")
+        self._state_font = tkfont.Font(root=self.win, family=wui.FONT_UI,
+                                       size=10, weight="bold")
+        self._text = ""
+        self._unit = ""
+        self._fg = wui.GOLD
+        self.set_pending()
+        self.win.update_idletasks()
+        self.win.deiconify()
+        self._place()
+        self.win.update_idletasks()
+        set_clickthrough(self.win)
+
+    def _place(self) -> None:
+        if not self.alive:
+            return
+        cx, cy = self.cell_center
+        w = max(1, self.win.winfo_reqwidth())
+        h = max(1, self.win.winfo_reqheight())
+        vx, vy, vw, vh = screen_metrics()
+        # Centre-x = cell centre; centre-y = centre偏低（格子下方约 22% 格距处）
+        mx = round(cx - w / 2)
+        my = round(cy + self.pitch * 0.22 - h / 2)
+        mx = max(vx, min(mx, vx + vw - w - 2))
+        my = max(vy, min(my, vy + vh - h - 2))
+        self.win.geometry(f"+{mx}+{my}")
+
+    def _set(self, text: str, fg: str = GOLD, *, unit: str = "") -> None:
+        if not self.alive:
+            return
+        self._text = text
+        self._unit = unit
+        self._fg = fg
+        self._draw()
+        self.win.update_idletasks()
+        self._place()
+
+    def _draw(self) -> None:
+        c = self.canvas
+        c.delete("all")
+        s = self._scale
+        outline = max(1, int(round(s)))
+        font = self._price_font if self._unit else self._state_font
+        main_w = font.measure(self._text)
+        unit_w = self._unit_font.measure(self._unit) if self._unit else 0
+        gap = max(1, int(round(1.5 * s))) if self._unit else 0
+        pad_x = max(1, int(round(1.5 * s)))
+        pad_y = max(0, int(round(0.5 * s)))
+        width = max(1, 2 * (outline + pad_x) + main_w + gap + unit_w)
+        height = font.metrics("linespace") + 2 * (outline + pad_y)
+        c.configure(width=width, height=height)
+        x = outline + pad_x
+        top = outline + pad_y
+        baseline = top + font.metrics("ascent")
+        unit_top = baseline - self._unit_font.metrics("ascent") if self._unit else top
+        # Dark 8-way text outline: keeps warm-gold digits crisp over both bright
+        # and dark inventory art while leaving every background pixel transparent.
+        for dx, dy in self._OUTLINE:
+            c.create_text(x + dx * outline, top + dy * outline, text=self._text,
+                          anchor="nw", fill=wui.BG, font=font)
+            if self._unit:
+                c.create_text(x + main_w + gap + dx * outline, unit_top + dy * outline,
+                              text=self._unit, anchor="nw", fill=wui.BG,
+                              font=self._unit_font)
+        # Align both fonts by their true baseline (anchor='w' centred each font's
+        # own box, making the smaller C look vertically offset).
+        c.create_text(x, top, text=self._text, anchor="nw", fill=self._fg, font=font)
+        if self._unit:
+            c.create_text(x + main_w + gap, unit_top, text=self._unit, anchor="nw",
+                          fill=self._fg, font=self._unit_font)
+
+    def set_pending(self) -> None:
+        self._set("…", FG_DIM)
+
+    def set_result(self, res: wa.PriceLookupResult) -> None:
+        if res.total <= 0:
+            self._set("无匹配", BLUE)
+        elif res.median_chaos is not None:
+            self._set(wa.compact_number(res.median_chaos), GOLD, unit="C")
+        elif res.listings:
+            self._set(res.listings[len(res.listings) // 2]["label"], GOLD)
+        elif res.min_label:
+            self._set(res.min_label, GOLD)
+        else:
+            self._set("价格未知", BLUE)
+
+    def set_error(self, message: str) -> None:
+        self._set("查价失败", RED)
+
+    def destroy(self) -> None:
+        self.alive = False
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Background lookups
+# ---------------------------------------------------------------------------
+
+class LookupWorker:
+    def __init__(self) -> None:
+        self.jobs: queue.Queue = queue.Queue()
+        self.results: queue.Queue = queue.Queue()
+        self.thread = threading.Thread(target=self._run, name="WaystoneLookupWorker", daemon=True)
+        self.thread.start()
+
+    def submit(self, rid: int, stats: wa.WaystoneStats) -> None:
+        self.jobs.put((rid, stats))
+
+    def _run(self) -> None:
+        rates = wa.CurrencyRates(wa.LEAGUE)
+        http = wa.Trade2Http(league=wa.LEAGUE)
+        while True:
+            rid, stats = self.jobs.get()
+            try:
+                res = wa.lookup_waystone(stats, league=wa.LEAGUE, rates=rates, http=http)
+                self.results.put(("ok", rid, res))
+            except Exception as exc:
+                self.results.put(("err", rid, str(exc)))
+
+
+# ---------------------------------------------------------------------------
+# Control window + app
+# ---------------------------------------------------------------------------
+
+def make_label(parent: tk.Widget, text: str = "", **kw: Any) -> tk.Label:
+    kw.setdefault("bg", BG_MAIN)
+    kw.setdefault("fg", FG)
+    return tk.Label(parent, text=text, **kw)
+
+
+class WaystoneOverlayApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.markers: list[Marker] = []
+        self.cache: dict[tuple, tuple[float, wa.PriceLookupResult]] = {}
+        self.active_lookups: dict[int, Marker] = {}
+        self.next_rid = 0
+        self.last_result: wa.PriceLookupResult | None = None
+        self.last_clip_seq = clipboard_sequence()
+        self.last_stats: wa.WaystoneStats | None = None
+
+        # Batch scan state
+        self.scan_markers: list[CompactMarker] = []
+        self.scan_point_start: tuple[int, int] | None = None
+        self.scan_point_first_end: tuple[int, int] | None = None
+        self.scan_point_last_end: tuple[int, int] | None = None
+        self.scan_active = False
+        self.scan_thread: threading.Thread | None = None
+        self.scan_stop = threading.Event()
+        self.scan_events: queue.Queue = queue.Queue()
+        self.scan_run_id = 0
+        self._ui_serial = 0
+        # Measured on the user's PoE2 inventory at 3840x2160: ~105.5 px.
+        # Scale by screen height as the default for other resolutions.
+        vh = screen_metrics()[3] or 2160
+        self.scan_default_pitch = max(24, int(round(vh * 105.5 / 2160.0)))
+        self.scan_pitch_var = tk.StringVar(value=str(self.scan_default_pitch))
+        self.scan_start_var = tk.StringVar(value="—")
+        self.scan_end_var = tk.StringVar(value="—")
+        self.scan_last_end_var = tk.StringVar(value="—")
+        self.scan_shape_var = tk.StringVar(value="等待三点标定")
+        self.scan_status_var = tk.StringVar(value="批量扫描未开始。")
+        self.scan_progress_var = tk.StringVar(value="")
+        self.scan_confirm_var = tk.BooleanVar(value=False)
+        self._pinned = False
+
+        self.worker = LookupWorker()
+        self._build_ui()
+        self._start_hotkeys()
+        self.root.report_callback_exception = self._tk_callback_exception
+
+        _log(f"app started; hwnd={self.root.winfo_id()} title={self.root.title()!r}")
+
+        self.root.after(120, self._drain_results)
+        self.root.after(120, self._poll_hotkeys)
+        self.root.after(100, self._poll_scan_events)
+        self.root.after(POLL_MS, self._poll_clipboard)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+
+    def _tk_callback_exception(self, exc_type: Any, exc_value: Any, exc_tb: Any) -> None:
+        text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        _log("TK CALLBACK EXCEPTION: " + text.replace("\n", " | ")[:2000])
+        try:
+            self.status_var.set(f"界面回调错误：{exc_value}")
+        except Exception:
+            pass
+
+    # ---- UI ----------------------------------------------------------------
+    def _build_ui(self) -> None:
+        """Build the calm, Fluent-inspired control surface.
+
+        Every section (lookup, parsed attributes and the batch-scan workflow)
+        is visible from the start; all command buttons share the primary style.
+        """
+        r = self.root
+        wui.resolve_fonts(r)
+        s = max(1.0, float(r.winfo_fpixels("1i")) / 96.0)
+        self._ui_scale = s
+        self._window_width_logical = 486
+        outer = 20
+        content_w = self._window_width_logical - 2 * outer
+        self._content_width_logical = content_w
+        self._min_window_width_px = int(round(self._window_width_logical * s))
+
+        def px(value: float) -> int:
+            return int(round(value * s))
+
+        r.title(APP_TITLE)
+        r.configure(bg=wui.BG)
+        r.resizable(False, False)
+        r.geometry("+40+40")
+        r.option_add("*Font", (wui.FONT_UI, 10))
+
+        # ---- Header: waystone mark, title, live-listener switch -------------
+        header = tk.Frame(r, bg=wui.BG)
+        header.pack(fill="x", padx=px(outer), pady=(px(12), 0))
+        wui.WaystoneMark(header, scale=s, size=34).pack(side="left")
+        title_block = tk.Frame(header, bg=wui.BG)
+        title_block.pack(side="left", padx=(px(12), 0))
+        title_row = tk.Frame(title_block, bg=wui.BG)
+        title_row.pack(anchor="w")
+        tk.Label(title_row, text="换界石悬浮查价", bg=wui.BG, fg=wui.TEXT,
+                 font=(wui.FONT_UI, 15, "bold")).pack(side="left")
+        wui.PillLabel(title_row, APP_VERSION, scale=s, kind="neutral", height=21,
+                      pad_x=8, font_size=8, bold=True).pack(
+                          side="left", padx=(px(8), 0), pady=(px(2), 0))
+        self.header_subtitle = tk.Label(
+            title_block, text="自动识别换界石词条 · 价格为挂单参考", bg=wui.BG,
+            fg=wui.MUTED, font=(wui.FONT_UI, 9))
+        self._subtitle_pady = (px(1), 0)
+        self.header_subtitle.pack(anchor="w", pady=self._subtitle_pady)
+        self.auto_var = tk.BooleanVar(value=True)
+        self.auto_switch = wui.ToggleSwitch(header, self.auto_var, self._toggle_auto,
+                                             label="自动监听", scale=s, font_size=10)
+        self.auto_switch.pack(side="right", anchor="e")
+
+        # ---- Result hero: the one dominant visual anchor ---------------------
+        hero = wui.RoundedPanel(r, width=content_w, scale=s, radius=16, fill=wui.HERO,
+                                border=wui.HERO_BORDER, pad_x=18, pad_y=9)
+        hero.pack(fill="x", padx=px(outer), pady=(px(12), 0))
+        hb = hero.body
+        self.result_state_lbl = tk.Label(hb, text="准备就绪", bg=wui.HERO, fg=wui.MUTED,
+                                         font=(wui.FONT_UI, 9), anchor="w")
+        self.result_state_lbl.pack(anchor="w")
+        self.result_var = tk.StringVar(value="等待查价")
+        self.result_detail_var = tk.StringVar(value="指向换界石，在游戏里按 Ctrl+C")
+        # Fixed height keeps the hero stable while state typography changes.
+        value_wrap = tk.Frame(hb, bg=wui.HERO, height=px(42))
+        value_wrap.pack(fill="x", pady=(px(1), 0))
+        value_wrap.pack_propagate(False)
+        self.result_label = tk.Label(value_wrap, textvariable=self.result_var, bg=wui.HERO,
+                                     fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 24, "bold"),
+                                     anchor="w", justify="left")
+        self.result_label.place(x=0, rely=0.5, anchor="w")
+        self.result_detail_label = tk.Label(hb, textvariable=self.result_detail_var,
+                                            bg=wui.HERO, fg=wui.MUTED, anchor="w",
+                                            justify="left", font=(wui.FONT_UI, 10),
+                                            wraplength=int(round((content_w - 36) * s)))
+        self.result_detail_label.pack(anchor="w", pady=(px(2), 0))
+        hero.refresh_height()
+
+        # ---- Command row: one filled primary, quiet alternatives ------------
+        actions = tk.Frame(r, bg=wui.BG)
+        actions.pack(fill="x", padx=px(outer), pady=(px(8), 0))
+        self.lookup_btn = wui.RoundedButton(actions, "重查", self.manual_lookup, scale=s,
+                                             kind="primary", hint="F8", height=32,
+                                             pad_x=15, bold=True)
+        self.lookup_btn.pack(side="left")
+        self.clear_btn = wui.RoundedButton(actions, "清除", self.clear_markers, scale=s,
+                                            kind="primary", hint="F10", height=32,
+                                            pad_x=15, bold=True)
+        self.clear_btn.pack(side="left", padx=(px(4), 0))
+        self.topmost_btn = wui.RoundedButton(actions, "窗口置顶", self._toggle_topmost,
+                                              scale=s, kind="primary", height=32,
+                                              pad_x=15, bold=True)
+        self.topmost_btn.pack(side="left", padx=(px(4), 0))
+        self.trade_btn = wui.RoundedButton(actions, "打开 Trade2", self.open_trade_url,
+                                            scale=s, kind="primary", height=32,
+                                            pad_x=15, bold=True)
+        self.trade_btn.pack(side="right")
+
+        # ---- Parsed attributes: one quiet surface, compact typographic grid --
+        stats = wui.RoundedPanel(r, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
+                                 border=wui.BORDER, pad_x=16, pad_y=9)
+        stats.pack(fill="x", padx=px(outer), pady=(px(8), 0))
+        sb = stats.body
+        stats_head = tk.Frame(sb, bg=wui.SURFACE)
+        stats_head.pack(fill="x")
+        tk.Label(stats_head, text="换界石属性", bg=wui.SURFACE, fg=wui.TEXT_SOFT,
+                 font=(wui.FONT_UI, 10, "bold")).pack(side="left")
+        self.mod_note = tk.StringVar(value="")
+        self.mod_note_label = tk.Label(stats_head, textvariable=self.mod_note,
+                                       bg=wui.SURFACE, fg=wui.WARNING,
+                                       font=(wui.FONT_UI, 8))
+        self.mod_note_label.pack(side="right")
+        wui.hairline(sb, wui.BORDER, s).pack(fill="x", pady=(px(4), px(6)))
+        metrics = tk.Frame(sb, bg=wui.SURFACE)
+        metrics.pack(fill="x")
+        for col in range(4):
+            metrics.columnconfigure(col, weight=1, uniform="metric")
+        self.field_vars: dict[str, tk.StringVar] = {}
+        self.metric_value_labels: dict[str, tk.Label] = {}
+        rows = [
+            ("tier", "地图等级"), ("mod_count", "词条数"),
+            ("effectiveness", "怪物效能"), ("pack_size", "怪群大小"),
+            ("rarity", "物品稀有度"), ("drop_chance", "換界石掉落機率"),
+            ("monster_rarity", "怪物稀有度"),
+        ]
+        for i, (key, label) in enumerate(rows):
+            row, col = divmod(i, 4)
+            cell = tk.Frame(metrics, bg=wui.SURFACE)
+            cell.grid(row=row, column=col, sticky="nsew",
+                      padx=(0, px(8) if col < 3 else 0),
+                      pady=(0, px(6) if row == 0 else 0))
+            tk.Label(cell, text=label, bg=wui.SURFACE, fg=wui.MUTED, anchor="w",
+                     font=(wui.FONT_UI, 9)).pack(anchor="w")
+            v = tk.StringVar(value="—")
+            self.field_vars[key] = v
+            value_lbl = tk.Label(cell, textvariable=v, bg=wui.SURFACE, fg=wui.FAINT,
+                                 anchor="w", font=(wui.FONT_UI, 12, "bold"))
+            value_lbl.pack(anchor="w", pady=(px(1), 0))
+            self.metric_value_labels[key] = value_lbl
+        stats.refresh_height()
+
+        # ---- Bulk scan: always visible ---------------------------------------
+        scan_panel = wui.RoundedPanel(r, width=content_w, scale=s, radius=14,
+                                      fill=wui.SURFACE, border=wui.BORDER,
+                                      pad_x=16, pad_y=9)
+        scan_panel.pack(fill="x", padx=px(outer), pady=(px(8), 0))
+        self.scan_panel = scan_panel
+        scan_body = scan_panel.body
+        scan_head = tk.Frame(scan_body, bg=wui.SURFACE)
+        scan_head.pack(fill="x")
+        scan_title = tk.Frame(scan_head, bg=wui.SURFACE)
+        scan_title.pack(side="left", anchor="w")
+        tk.Label(scan_title, text="背包批量扫描", bg=wui.SURFACE, fg=wui.TEXT_SOFT,
+                 font=(wui.FONT_UI, 11, "bold")).pack(anchor="w")
+        tk.Label(scan_title, text="F5 / F6 / F7 标定三点 · F11 开始", bg=wui.SURFACE,
+                 fg=wui.MUTED, font=(wui.FONT_UI, 9)).pack(anchor="w", pady=(px(2), 0))
+        self.scan_badge = wui.PillLabel(scan_head, "未开始", scale=s, kind="neutral",
+                                        height=22, pad_x=8, font_size=8)
+        self.scan_badge.pack(side="right", anchor="e", padx=(0, px(6)))
+
+        self.scan_details = tk.Frame(scan_body, bg=wui.SURFACE)
+        details = self.scan_details
+        details.pack(fill="x", pady=(px(8), 0))
+        wui.hairline(details, wui.BORDER, s).pack(fill="x", pady=(0, px(6)))
+
+        inner_w = content_w - 32
+        points_row = tk.Frame(details, bg=wui.SURFACE)
+        points_row.pack(fill="x")
+        point_gap = 8
+        point_w = (inner_w - 2 * point_gap) / 3.0
+        self.scan_point_labels: dict[str, tk.Label] = {}
+        point_defs = [
+            ("start", "F5", "起点", self.scan_start_var),
+            ("first_end", "F6", "第一列终点", self.scan_end_var),
+            ("last_end", "F7", "最后列终点", self.scan_last_end_var),
+        ]
+        for index, (which, key_hint, title_text, variable) in enumerate(point_defs):
+            card = wui.RoundedPanel(points_row, width=point_w, scale=s, radius=10,
+                                    fill=wui.SURFACE_ALT, border="#283A50",
+                                    pad_x=10, pad_y=6)
+            if index:
+                card.pack(side="left", padx=(px(point_gap), 0))
+            else:
+                card.pack(side="left")
+            cb = card.body
+            top = tk.Frame(cb, bg=wui.SURFACE_ALT)
+            top.pack(fill="x")
+            tk.Label(top, text=title_text, bg=wui.SURFACE_ALT, fg=wui.TEXT_SOFT,
+                     font=(wui.FONT_UI, 9, "bold")).pack(side="left")
+            wui.PillLabel(top, key_hint, scale=s, kind="key", height=20, pad_x=6,
+                          font_size=8, bold=True).pack(side="right")
+            value_lbl = tk.Label(cb, textvariable=variable, bg=wui.SURFACE_ALT,
+                                 fg=wui.FAINT, anchor="w",
+                                 font=(wui.FONT_MONO, 10, "bold"))
+            value_lbl.pack(anchor="w", pady=(px(2), 0))
+            self.scan_point_labels[which] = value_lbl
+            card.refresh_height()
+
+        settings = tk.Frame(details, bg=wui.SURFACE)
+        settings.pack(fill="x", pady=(px(6), 0))
+        tk.Label(settings, text="格子间距", bg=wui.SURFACE, fg=wui.MUTED,
+                 font=(wui.FONT_UI, 9)).pack(side="left")
+        self.pitch_entry = tk.Entry(
+            settings, textvariable=self.scan_pitch_var, width=4, justify="center",
+            bg="#0F1925", fg=wui.TEXT, insertbackground=wui.TEXT, relief="flat",
+            bd=0, highlightthickness=max(1, px(1)), highlightbackground="#354B62",
+            highlightcolor=wui.FOCUS, font=(wui.FONT_MONO, 10, "bold"))
+        self.pitch_entry.pack(side="left", padx=(px(8), px(5)), ipady=px(3))
+        tk.Label(settings, text="px", bg=wui.SURFACE, fg=wui.MUTED,
+                 font=(wui.FONT_UI, 9)).pack(side="left")
+        self.pitch_entry.bind("<KeyRelease>", lambda _e: self._update_scan_shape())
+        self.pitch_entry.bind("<FocusOut>", lambda _e: self._update_scan_shape())
+        self.scan_shape_label = tk.Label(settings, textvariable=self.scan_shape_var,
+                                         bg=wui.SURFACE, fg=wui.MUTED, anchor="e",
+                                         justify="right", font=(wui.FONT_UI, 9))
+        self.scan_shape_label.pack(side="right", fill="x", expand=True)
+
+        risk = wui.RoundedPanel(details, width=inner_w, scale=s, radius=10,
+                                fill=wui.WARNING_BG, border=wui.WARNING_BORDER,
+                                pad_x=12, pad_y=6)
+        risk.pack(fill="x", pady=(px(6), 0))
+        rb = risk.body
+        self.scan_confirm_cb = wui.CheckRow(
+            rb, self.scan_confirm_var,
+            "高风险操作 · 自动移动鼠标并发送 Ctrl+Alt+C。\n"
+            "可能导致封号；勾选表示我已知晓并同意承担风险。",
+            command=self._on_scan_confirm_changed, scale=s, font_size=9,
+            fg=wui.WARNING_TEXT, accent=wui.WARNING, check_fg="#25190F")
+        self.scan_confirm_cb.pack(anchor="w")
+        risk.refresh_height()
+
+        scan_actions = tk.Frame(details, bg=wui.SURFACE)
+        scan_actions.pack(fill="x", pady=(px(6), 0))
+        self.scan_start_btn = wui.RoundedButton(
+            scan_actions, "开始扫描", self._start_scan_from_button, scale=s,
+            kind="primary", hint="F11", height=32, pad_x=15, bold=True)
+        self.scan_start_btn.pack(side="left")
+        self.scan_stop_btn = wui.RoundedButton(
+            scan_actions, "停止", self.stop_scan, scale=s, kind="primary",
+            height=32, pad_x=15, bold=True)
+        self.scan_stop_btn.pack(side="left", padx=(px(6), 0))
+        self.scan_progress_badge = wui.PillLabel(
+            scan_actions, "", scale=s, kind="accent", height=22, pad_x=8,
+            font_size=8, bold=True)
+        self.scan_status_label = tk.Label(
+            details, textvariable=self.scan_status_var, bg=wui.SURFACE, fg=wui.MUTED,
+            anchor="w", justify="left", font=(wui.FONT_UI, 9),
+            wraplength=int(round(inner_w * s)))
+        self.scan_status_label.pack(fill="x", pady=(px(4), 0))
+        scan_panel.refresh_height()
+
+        # ---- Status footer ---------------------------------------------------
+        self.status_var = tk.StringVar(value="就绪")
+        footer = tk.Frame(r, bg=wui.BG)
+        self.footer = footer
+        self._footer_padx = px(outer)
+        self._footer_pady = (px(8), px(10))
+        footer.pack(fill="x", padx=self._footer_padx, pady=self._footer_pady)
+        dot_size = px(10)
+        self.status_dot = tk.Canvas(footer, width=dot_size, height=dot_size, bg=wui.BG,
+                                    highlightthickness=0, bd=0)
+        self.status_dot.pack(side="left", anchor="n", padx=(px(2), px(6)), pady=(px(5), 0))
+        self.status_label = tk.Label(
+            footer, textvariable=self.status_var, bg=wui.BG, fg=wui.MUTED, anchor="w",
+            justify="left", font=(wui.FONT_UI, 9),
+            wraplength=int(round((content_w - 22) * s)))
+        self.status_label.pack(side="left", fill="x", expand=True)
+
+        # Style/state reactions are traces so every existing setter stays valid.
+        self.result_var.trace_add("write", self._sync_result_style)
+        self.status_var.trace_add("write", self._sync_status_style)
+        self.scan_status_var.trace_add("write", self._sync_scan_status_style)
+        self.scan_shape_var.trace_add("write", self._sync_scan_shape_style)
+        self.mod_note.trace_add("write", self._sync_mod_note_style)
+        for var in self.field_vars.values():
+            var.trace_add("write", self._sync_metric_colors)
+        for var in (self.scan_start_var, self.scan_end_var, self.scan_last_end_var):
+            var.trace_add("write", self._sync_scan_points)
+        self.scan_progress_var.trace_add("write", self._sync_progress)
+
+        self._sync_result_style()
+        self._sync_status_style()
+        self._sync_scan_status_style()
+        self._sync_scan_shape_style()
+        self._sync_mod_note_style()
+        self._sync_metric_colors()
+        self._sync_scan_points()
+        self._sync_progress()
+        self._sync_scan_controls()
+        r.update_idletasks()
+        self._fit_window_to_content(allow_shrink=True)
+        _log(f"ui requested {r.winfo_width()}x{r.winfo_height()} scale={s:.2f}")
+        self._install_window_fit_traces()
+
+    def _install_window_fit_traces(self) -> None:
+        """Dynamic messages wrap or grow: re-fit the window instead of clipping text."""
+        watched = [self.status_var, self.scan_status_var, self.scan_shape_var,
+                   self.scan_progress_var, self.scan_start_var, self.scan_end_var,
+                   self.scan_last_end_var, self.result_var, self.result_detail_var,
+                   self.mod_note, *self.field_vars.values()]
+        for var in watched:
+            var.trace_add("write", self._schedule_window_fit)
+
+    def _schedule_window_fit(self, *_args: Any) -> None:
+        if getattr(self, "_fit_scheduled", False):
+            return
+        self._fit_scheduled = True
+        self.root.after_idle(self._fit_window_to_content)
+
+    def _fit_window_to_content(self, allow_shrink: bool = False) -> None:
+        self._fit_scheduled = False
+        try:
+            self.root.update_idletasks()
+            w = max(self._min_window_width_px, self.root.winfo_reqwidth())
+            h = self.root.winfo_reqheight()
+            # Grow only: message length changes during a scan must not make the
+            # window jump between heights (and never clip a wrapped line).
+            cur_w = max(self.root.winfo_width(), 1)
+            cur_h = max(self.root.winfo_height(), 1)
+            if allow_shrink:
+                new_w, new_h = w, h
+            else:
+                new_w, new_h = max(cur_w, w), max(cur_h, h)
+            if (new_w, new_h) != (cur_w, cur_h):
+                self.root.geometry(f"{new_w}x{new_h}")
+        except tk.TclError:
+            pass
+
+    # ---- UI state sync (every setter keeps working; these only style it) ---
+    def _sync_result_style(self, *_args: Any) -> None:
+        try:
+            text = self.result_var.get()
+            if "查价中" in text:
+                eyebrow, eyebrow_fg = "正在查询 · 官方 Trade2", wui.BLUE
+                big_fg, big_font, detail_fg = wui.BLUE, (wui.FONT_UI, 24, "bold"), wui.MUTED
+            elif "失败" in text:
+                eyebrow, eyebrow_fg = "查询失败", wui.RED
+                big_fg, big_font, detail_fg = wui.RED, (wui.FONT_UI, 24, "bold"), "#F3BBBB"
+            elif any(word in text for word in ("没有匹配", "无匹配", "价格未知")):
+                eyebrow, eyebrow_fg = "暂无结果", wui.BLUE
+                big_fg, big_font, detail_fg = wui.BLUE, (wui.FONT_UI, 22, "bold"), wui.MUTED
+            elif text in ("", "等待查价", "还没有查价结果"):
+                eyebrow, eyebrow_fg = "准备就绪", wui.MUTED
+                big_fg, big_font, detail_fg = wui.TEXT_SOFT, (wui.FONT_UI, 24, "bold"), wui.MUTED
+            else:
+                eyebrow, eyebrow_fg = "参考价 · 混沌石等值", wui.GOLD
+                big_fg = wui.GOLD
+                big_font = (wui.FONT_DISPLAY, 32, "bold")
+                detail_fg = wui.TEXT_SOFT
+            self.result_state_lbl.configure(text=eyebrow, fg=eyebrow_fg)
+            self.result_label.configure(fg=big_fg, font=big_font)
+            self.result_detail_label.configure(fg=detail_fg)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _sync_status_style(self, *_args: Any) -> None:
+        try:
+            text = self.status_var.get()
+            error_words = ("失败", "出错", "错误", "无效", "被占用", "无法")
+            warning_words = ("请先", "先按", "还没有可打开", "不是换界石", "没有文本",
+                             "请切回", "未切回", "正在停止", "不在前台", "已暂停", "未检测到")
+            success_words = ("完成", "就绪", "已记录", "已清除")
+            if any(word in text for word in error_words):
+                color, dot = wui.RED, wui.RED
+            elif any(word in text for word in warning_words):
+                color, dot = wui.WARNING, wui.WARNING
+            elif any(word in text for word in success_words):
+                color, dot = wui.GREEN, wui.GREEN
+            else:
+                color, dot = wui.MUTED, wui.BLUE
+            self.status_label.configure(fg=color)
+            self.status_dot.delete("all")
+            d = max(2, int(round(3 * self._ui_scale)))
+            center = max(5, int(round(5 * self._ui_scale)))
+            self.status_dot.create_oval(center - d, center - d, center + d, center + d,
+                                        fill=dot, outline="")
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _sync_scan_status_style(self, *_args: Any) -> None:
+        try:
+            text = self.scan_status_var.get()
+            error_words = ("出错", "错误", "失败", "中止", "范围错误")
+            warning_words = ("请先", "无效", "不在前台", "正在停止", "未切回", "已停止", "取消开始")
+            progress_words = ("扫描中", "正在停止")
+            if any(word in text for word in error_words):
+                color = wui.RED
+            elif any(word in text for word in warning_words):
+                color = wui.WARNING
+            elif any(word in text for word in progress_words):
+                color = wui.BLUE
+            elif "扫描完成" in text:
+                color = wui.GREEN
+            else:
+                color = wui.MUTED
+            self.scan_status_label.configure(fg=color)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _sync_scan_shape_style(self, *_args: Any) -> None:
+        try:
+            text = self.scan_shape_var.get()
+            if text.startswith("将扫"):
+                color = wui.BLUE
+            elif any(word in text for word in ("错误", "无效")):
+                color = wui.RED
+            else:
+                color = wui.MUTED
+            self.scan_shape_label.configure(fg=color)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _sync_mod_note_style(self, *_args: Any) -> None:
+        try:
+            note = self.mod_note.get()
+            color = wui.WARNING if any(word in note for word in ("估算", "未识别")) else wui.MUTED
+            self.mod_note_label.configure(fg=color)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _sync_metric_colors(self, *_args: Any) -> None:
+        try:
+            for key, variable in self.field_vars.items():
+                value = variable.get()
+                self.metric_value_labels[key].configure(
+                    fg=wui.TEXT if value not in ("", "—") else wui.FAINT)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _sync_scan_points(self, *_args: Any) -> None:
+        try:
+            for which, variable in (("start", self.scan_start_var),
+                                     ("first_end", self.scan_end_var),
+                                     ("last_end", self.scan_last_end_var)):
+                value = variable.get()
+                self.scan_point_labels[which].configure(
+                    fg=wui.TEXT_SOFT if value not in ("", "—") else wui.FAINT)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _sync_progress(self, *_args: Any) -> None:
+        try:
+            text = self.scan_progress_var.get().strip()
+            if text:
+                self.scan_progress_badge.set(
+                    text, "accent" if self.scan_active else "success")
+                if not self.scan_progress_badge.winfo_manager():
+                    self.scan_progress_badge.pack(side="right", padx=(int(round(4 * self._ui_scale)), 0))
+            else:
+                self.scan_progress_badge.pack_forget()
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _sync_scan_controls(self, *_args: Any) -> None:
+        try:
+            active = self.scan_active
+            if active:
+                self.scan_start_btn.set_text("扫描中…", hint="")
+            else:
+                self.scan_start_btn.set_text("开始扫描", hint="F11")
+            # All commands share the same blue primary style as "重查".
+            self.scan_start_btn.set_kind("primary")
+            self.scan_stop_btn.set_kind("primary")
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _on_scan_confirm_changed(self) -> None:
+        self._sync_scan_controls()
+        self._sync_status_style()
+
+    def _set_scan_badge(self, text: str, kind: str) -> None:
+        try:
+            self.scan_badge.set(text, kind)
+        except (AttributeError, tk.TclError):
+            pass
+
+    # ---- clipboard ---------------------------------------------------------
+    def _toggle_auto(self) -> None:
+        self.last_clip_seq = clipboard_sequence()
+        self.status_var.set("已开启自动监听复制。" if self.auto_var.get() else "已暂停自动监听；仍可按 F8 手动查。")
+
+    def _poll_clipboard(self) -> None:
+        try:
+            if os.environ.get("WAYSTONE_OVERLAY_DEBUG_POLL"):
+                _log(f"poll seq={clipboard_sequence()} last={self.last_clip_seq} "
+                     f"auto={self.auto_var.get()} scan={self.scan_active}")
+            if self.scan_active:
+                # 批量扫描自己会复制每格；不要让自动监听把同一份剪贴板再查一次。
+                self.last_clip_seq = clipboard_sequence()
+            elif self.auto_var.get():
+                seq = clipboard_sequence()
+                if seq and seq != self.last_clip_seq:
+                    self.last_clip_seq = seq
+                    text = read_clipboard_text()
+                    _log(f"clipboard changed seq={seq} len={len(text) if text else 0} waystone={wa.looks_like_waystone(text or '')}")
+                    if text:
+                        if wa.looks_like_waystone(text):
+                            self._start_lookup(text, get_cursor_pos(), source="Ctrl+C")
+                        else:
+                            self.status_var.set("剪贴板变了，但不是换界石文本，已忽略。")
+        except Exception as exc:  # never kill the polling loop
+            _log(f"clipboard poll error: {exc!r}")
+            self.status_var.set(f"读取剪贴板出错：{exc}")
+        finally:
+            self.root.after(POLL_MS, self._poll_clipboard)
+
+    def manual_lookup(self) -> None:
+        if self.scan_active:
+            self.status_var.set("批量扫描进行中。先按 F10 / 停止扫描，再按 F8 单图重查。")
+            return
+        text = read_clipboard_text()
+        self.last_clip_seq = clipboard_sequence()
+        if not text:
+            self.status_var.set("剪贴板里没有文本。先在游戏里按 Ctrl+C 复制换界石。")
+            return
+        if not wa.looks_like_waystone(text):
+            self.status_var.set("剪贴板内容不是换界石（要有 Waystone / 换界石 的信息）。")
+            return
+        self._start_lookup(text, get_cursor_pos(), source="F8", force=True)
+
+    # ---- lookup orchestration ---------------------------------------------
+    @staticmethod
+    def _stats_key(st: wa.WaystoneStats) -> tuple:
+        def r(v: float | None) -> float | None:
+            return None if v is None else round(v, 2)
+        # revives is not part of the Trade2 query, so it is not part of the cache key.
+        return (st.tier, st.mod_count, r(st.pack_size),
+                r(st.monster_effectiveness), r(st.item_rarity),
+                r(st.drop_chance), r(st.monster_rarity))
+
+    def _submit_or_cached(self, stats: wa.WaystoneStats, marker: Any, *,
+                          force: bool = False, source: str = "") -> None:
+        key = self._stats_key(stats)
+        now = time.time()
+        cached = self.cache.get(key)
+        if not force and cached is not None and now - cached[0] < CACHE_TTL:
+            res = cached[1]
+            marker.set_result(res)
+            self._show_result(res)
+            self.status_var.set(f"{source}：使用 {int(now - cached[0])} 秒前的缓存结果。")
+            return
+        self.result_var.set("查价中…")
+        self.result_detail_var.set("最小值筛选 · 正在搜索官方 Trade2（按价格升序）")
+        self.status_var.set(f"{source}：正在查价…")
+        self.next_rid += 1
+        rid = self.next_rid
+        self.active_lookups[rid] = marker
+        _log(f"lookup submitted rid={rid} source={source!r} "
+             f"tier={stats.tier} mods={stats.mod_count} pack={stats.pack_size} "
+             f"eff={stats.monster_effectiveness} iir={stats.item_rarity} "
+             f"bonus={stats.drop_chance} mrarity={stats.monster_rarity} revives={stats.revives}")
+        self.worker.submit(rid, stats)
+
+    def _start_lookup(self, text: str, anchor: tuple[int, int], *, source: str, force: bool = False) -> None:
+        try:
+            stats = wa.parse_waystone_text(text)
+        except wa.WaystoneParseError as exc:
+            self.status_var.set(f"解析失败：{exc}")
+            return
+        self.last_stats = stats
+        _log(f"parsed {stats.as_dict()}")
+        self._show_stats(stats)
+
+        marker = self._marker_for(anchor, stats)
+        self._submit_or_cached(stats, marker, force=force, source=source)
+
+    def _show_stats(self, st: wa.WaystoneStats) -> None:
+        self.field_vars["tier"].set(str(st.tier))
+        if st.mod_count is None:
+            self.field_vars["mod_count"].set("—")
+            self.mod_note.set("词条数未识别，不参与筛选。")
+        elif st.mod_count_is_exact:
+            self.field_vars["mod_count"].set(str(st.mod_count))
+            self.mod_note.set("")
+        else:
+            self.field_vars["mod_count"].set(str(st.mod_count))
+            self.mod_note.set("词条数为估算值。")
+        self.field_vars["effectiveness"].set(compact_pct(st.monster_effectiveness))
+        self.field_vars["pack_size"].set(compact_pct(st.pack_size))
+        self.field_vars["rarity"].set(compact_pct(st.item_rarity))
+        self.field_vars["drop_chance"].set(compact_pct(st.drop_chance))
+        self.field_vars["monster_rarity"].set(compact_pct(st.monster_rarity))
+
+    # ---- backpack batch scanning -------------------------------------------
+    def _get_scan_pitch(self) -> float | None:
+        try:
+            p = float(self.scan_pitch_var.get().strip())
+        except Exception:
+            return None
+        return p if 5.0 < p < 500.0 else None
+
+    def _update_scan_shape(self) -> None:
+        if (self.scan_point_start is None or self.scan_point_first_end is None
+                or self.scan_point_last_end is None):
+            self.scan_shape_var.set("等待三点标定")
+            return
+        p = self._get_scan_pitch()
+        if p is None:
+            self.scan_shape_var.set("格子间距无效（5–500 px）")
+            return
+        try:
+            cells, cols, rows = winput.enumerate_cells(
+                self.scan_point_start, self.scan_point_first_end,
+                self.scan_point_last_end, p)
+            total = len(cells)
+            last_rows = total - (cols - 1) * rows
+            if last_rows == rows:
+                self.scan_shape_var.set(f"将扫 {cols} 列 × {rows} 行 = {total} 格")
+            else:
+                self.scan_shape_var.set(
+                    f"将扫 {cols} 列 = {total} 格（前 {cols - 1} 列 {rows} 行，最后列 {last_rows} 行）")
+        except Exception as exc:
+            self.scan_shape_var.set(f"范围错误：{exc}")
+
+    @staticmethod
+    def _point_label(which: str) -> str:
+        return {"start": "起点", "first_end": "第一列终点", "last_end": "最后列终点"}.get(which, which)
+
+    def _capture_start_hotkey(self) -> None:
+        self._ui_serial += 1
+        self._set_scan_point("start", get_cursor_pos())
+
+    def _capture_first_end_hotkey(self) -> None:
+        self._ui_serial += 1
+        self._set_scan_point("first_end", get_cursor_pos())
+
+    def _capture_last_end_hotkey(self) -> None:
+        self._ui_serial += 1
+        self._set_scan_point("last_end", get_cursor_pos())
+
+    def _set_scan_point(self, which: str, point: tuple[int, int]) -> None:
+        x, y = int(point[0]), int(point[1])
+        if which == "start":
+            self.scan_point_start = (x, y)
+            self.scan_start_var.set(f"({x}, {y})")
+        elif which == "first_end":
+            self.scan_point_first_end = (x, y)
+            self.scan_end_var.set(f"({x}, {y})")
+        elif which == "last_end":
+            self.scan_point_last_end = (x, y)
+            self.scan_last_end_var.set(f"({x}, {y})")
+        else:
+            return
+        self._update_scan_shape()
+        count = sum(p is not None for p in (self.scan_point_start, self.scan_point_first_end,
+                                            self.scan_point_last_end))
+        if not self.scan_active:
+            self._set_scan_badge(f"已标定 {count}/3", "success" if count == 3 else "accent")
+        self._sync_scan_controls()
+        self.scan_status_var.set(f"{self._point_label(which)}已记录：({x},{y})")
+        try:
+            self.root.bell()
+        except Exception:
+            pass
+        _log(f"scan point {which}=({x},{y})")
+
+    def _start_scan_from_button(self) -> None:
+        """Button: wait until the game is foreground, then start (no timed capture)."""
+        if self.scan_active:
+            return
+        if not self.scan_confirm_var.get():
+            self.scan_status_var.set("请先勾选风险确认。")
+            return
+        if (self.scan_point_start is None or self.scan_point_first_end is None
+                or self.scan_point_last_end is None):
+            self.scan_status_var.set("请先按 F5 / F6 / F7 设置三个点。")
+            return
+        self._ui_serial += 1
+        token = self._ui_serial
+        deadline = time.monotonic() + 10.0
+        self.scan_status_var.set("请切回游戏窗口；游戏进入前台后自动开始。")
+
+        def wait_for_game() -> None:
+            if token != self._ui_serial:
+                return
+            if winput.is_game_foreground():
+                self.start_scan_now()
+                return
+            if time.monotonic() >= deadline:
+                self.scan_status_var.set("未切回游戏窗口，已取消开始。")
+                return
+            self.root.after(100, wait_for_game)
+
+        self.root.after(100, wait_for_game)
+
+    def _toggle_scan_hotkey(self) -> None:
+        # F11 in game: start immediately, or stop if already scanning.
+        if self.scan_active:
+            self.stop_scan()
+        else:
+            self.start_scan_now()
+
+    def start_scan_now(self) -> None:
+        if self.scan_active:
+            return
+        if not self.scan_confirm_var.get():
+            self.scan_status_var.set("请先勾选风险确认（自动移动鼠标并发送 Ctrl+Alt+C）。")
+            return
+        if (self.scan_point_start is None or self.scan_point_first_end is None
+                or self.scan_point_last_end is None):
+            self.scan_status_var.set(
+                "请先记录三个点：F5 起点(左上)、F6 第一列终点(左下)、F7 最后列终点(右下)，都点在格子中心。")
+            return
+        pitch = self._get_scan_pitch()
+        if pitch is None:
+            self.scan_status_var.set("格子间距无效（5–500 px）。")
+            return
+        try:
+            cells, cols, rows = winput.enumerate_cells(
+                self.scan_point_start, self.scan_point_first_end,
+                self.scan_point_last_end, pitch)
+        except Exception as exc:
+            self.scan_status_var.set(f"范围错误：{exc}")
+            return
+        if not winput.is_game_foreground():
+            self.scan_status_var.set("游戏窗口不在前台。请在游戏内按 F11，或点「开始扫描」后切回游戏。")
+            return
+
+        # A new scan replaces the previous batch's labels.
+        for m in self.scan_markers:
+            m.destroy()
+        self.scan_markers.clear()
+        self.scan_stop.clear()
+        self.scan_active = True
+        self._set_scan_badge("扫描中", "accent")
+        self._sync_scan_controls()
+        self._sync_progress()
+        # Consume whatever is on the clipboard right now; do not let the auto
+        # clipboard watcher treat the scanner's last copy as a manual Ctrl+C.
+        self.last_clip_seq = clipboard_sequence()
+        self._ui_serial += 1
+        self.scan_run_id += 1
+        scan_id = self.scan_run_id
+        self.scan_progress_var.set(f"0/{len(cells)}")
+        self.scan_status_var.set(f"扫描中 0/{len(cells)}：自动移动鼠标 + Ctrl+Alt+C，不要动鼠标…")
+        _log(f"scan start id={scan_id} cells={len(cells)} cols={cols} rows={rows} pitch={pitch}")
+        self.scan_thread = threading.Thread(
+            target=self._scan_worker, args=(scan_id, cells, pitch),
+            name="WaystoneBatchScanner", daemon=True)
+        self.scan_thread.start()
+
+    def stop_scan(self) -> None:
+        if self.scan_active:
+            self.scan_stop.set()
+            self._set_scan_badge("正在停止", "warning")
+            self.scan_status_var.set("正在停止扫描…")
+
+    def _scan_worker(self, scan_id: int, cells: list[tuple[int, int]], pitch: float) -> None:
+        """Background thread: move cursor -> Ctrl+Alt+C -> wait for clipboard change -> parse.
+
+        It never touches Tk; it sends events to the main thread through scan_events.
+        """
+        original = get_cursor_pos()
+        identified = 0
+        skipped = 0
+        status = "finished"
+        error = ""
+        try:
+            for i, (cx, cy) in enumerate(cells):
+                if self.scan_stop.is_set():
+                    status = "stopped"
+                    break
+                self.scan_events.put(("progress", scan_id, i, len(cells)))
+                if not winput.is_game_foreground():
+                    status = "foreground_lost"
+                    break
+                if not winput.move_cursor(cx, cy):
+                    status = "error"
+                    error = "SetCursorPos 失败"
+                    break
+                time.sleep(0.20)
+                if self.scan_stop.is_set():
+                    status = "stopped"
+                    break
+                if not winput.is_game_foreground():
+                    status = "foreground_lost"
+                    break
+                before = clipboard_sequence()
+                winput.send_copy_advanced()
+                changed = False
+                deadline = time.monotonic() + 1.2
+                while time.monotonic() < deadline:
+                    if clipboard_sequence() != before:
+                        changed = True
+                        break
+                    if self.scan_stop.is_set():
+                        break
+                    time.sleep(0.02)
+                if self.scan_stop.is_set():
+                    status = "stopped"
+                    break
+                if not changed:
+                    skipped += 1
+                    self.scan_events.put(("skip", scan_id, i, cx, cy, "未检测到 Ctrl+Alt+C 复制"))
+                    time.sleep(0.05)
+                    continue
+                text = read_clipboard_text()
+                if not text or not wa.looks_like_waystone(text):
+                    skipped += 1
+                    self.scan_events.put(("skip", scan_id, i, cx, cy, "不是换界石（空格或别的物品）"))
+                    time.sleep(0.05)
+                    continue
+                try:
+                    stats = wa.parse_waystone_text(text)
+                except Exception as exc:
+                    skipped += 1
+                    self.scan_events.put(("skip", scan_id, i, cx, cy, f"解析失败：{exc}"))
+                    time.sleep(0.05)
+                    continue
+                identified += 1
+                self.scan_events.put(("item", scan_id, i, cx, cy, stats, pitch))
+                time.sleep(0.06)
+        except Exception as exc:
+            status = "error"
+            error = str(exc)
+        finally:
+            try:
+                winput.move_cursor(*original)
+            except Exception:
+                pass
+            self.scan_events.put(("done", scan_id, status, identified, skipped, len(cells), error))
+            _log(f"scan worker done id={scan_id} status={status} identified={identified} skipped={skipped} err={error!r}")
+
+    def _poll_scan_events(self) -> None:
+        try:
+            while True:
+                ev = self.scan_events.get_nowait()
+                kind = ev[0]
+                if kind == "progress":
+                    _, scan_id, i, total = ev
+                    if scan_id != self.scan_run_id:
+                        continue
+                    self.scan_progress_var.set(f"{i + 1}/{total}")
+                    self.scan_status_var.set(f"扫描中 {i + 1}/{total}：移动鼠标 + Ctrl+Alt+C 复制…")
+                elif kind == "skip":
+                    _, scan_id, i, cx, cy, reason = ev
+                    if scan_id != self.scan_run_id:
+                        continue
+                    self.scan_status_var.set(f"第 {i + 1} 格跳过：{reason}")
+                elif kind == "item":
+                    _, scan_id, i, cx, cy, stats, pitch = ev
+                    if scan_id != self.scan_run_id:
+                        continue
+                    self.last_stats = stats
+                    self._show_stats(stats)
+                    marker = CompactMarker(self, (cx, cy), stats, pitch)
+                    self.scan_markers.append(marker)
+                    self._submit_or_cached(stats, marker, source=f"扫描第 {i + 1} 格")
+                elif kind == "done":
+                    _, scan_id, status, identified, skipped, total, error = ev
+                    if scan_id != self.scan_run_id:
+                        continue
+                    self.scan_active = False
+                    self.scan_thread = None
+                    self.last_clip_seq = clipboard_sequence()
+                    self.scan_progress_var.set(f"{identified}/{total}")
+                    if status == "finished":
+                        self.scan_status_var.set(
+                            f"扫描完成：{total} 格中识别 {identified} 张换界石，跳过 {skipped} 格。"
+                            "查价会继续排队，价格牌陆续更新。")
+                    elif status == "stopped":
+                        self.scan_status_var.set("扫描已停止；已识别的换界石仍会完成查价。")
+                    elif status == "foreground_lost":
+                        self.scan_status_var.set("扫描中止：游戏窗口不在前台（请保持游戏在前台、不要切换窗口）。")
+                    else:
+                        self.scan_status_var.set(f"扫描出错：{error[:160]}")
+                    if status == "finished":
+                        self._set_scan_badge("已完成", "success")
+                    elif status == "stopped":
+                        self._set_scan_badge("已停止", "warning")
+                    elif status == "foreground_lost":
+                        self._set_scan_badge("已中止", "danger")
+                    else:
+                        self._set_scan_badge("出错", "danger")
+                    self._sync_scan_controls()
+                    self._sync_progress()
+        except queue.Empty:
+            pass
+        except Exception as exc:
+            self.scan_status_var.set(f"处理扫描事件出错：{exc}")
+        finally:
+            self.root.after(100, self._poll_scan_events)
+
+    def _marker_for(self, anchor: tuple[int, int], stats: wa.WaystoneStats) -> Marker:
+        # Reuse the label already near this point (same item) instead of stacking duplicates.
+        for m in self.markers:
+            if m.alive and abs(m.anchor[0] - anchor[0]) <= 18 and abs(m.anchor[1] - anchor[1]) <= 22:
+                m.set_pending(stats)
+                return m
+        m = Marker(self, anchor, stats)
+        self.markers.append(m)
+        return m
+
+    def _drain_results(self) -> None:
+        try:
+            while True:
+                kind, rid, payload = self.worker.results.get_nowait()
+                marker = self.active_lookups.pop(rid, None)
+                if kind == "ok":
+                    res: wa.PriceLookupResult = payload
+                    _log(f"lookup done rid={rid} mode={res.mode} total={res.total} median={res.median_chaos} n={res.sample_size}")
+                    self.last_result = res
+                    if marker is not None and marker.alive:
+                        marker.set_result(res)
+                    self.cache[self._stats_key(res.stats)] = (time.time(), res)
+                    self._show_result(res)
+                    if res.total == 0:
+                        self.status_var.set("没有符合条件的挂单。")
+                    else:
+                        self.status_var.set("查价完成。")
+                else:
+                    msg = str(payload)
+                    _log(f"lookup error rid={rid}: {msg}")
+                    if marker is not None and marker.alive:
+                        marker.set_error(msg)
+                    self.result_var.set("查价失败")
+                    self.result_detail_var.set(msg[:200])
+                    self.status_var.set("查价失败：" + msg[:160])
+        except queue.Empty:
+            pass
+        except Exception as exc:
+            self.status_var.set(f"处理结果出错：{exc}")
+        finally:
+            self.root.after(120, self._drain_results)
+
+    def _show_result(self, res: wa.PriceLookupResult) -> None:
+        if res.total <= 0:
+            self.result_var.set("没有匹配的挂单")
+            self.result_detail_var.set("没有符合条件的挂单")
+            return
+        if res.median_chaos is not None:
+            self.result_var.set(f"≈ {wa.compact_number(res.median_chaos)} C")
+            detail = f"最低 {wa.compact_number(res.min_chaos)} C" if res.min_chaos is not None else ""
+            if detail:
+                detail += "  ·  "
+            detail += f"共 {res.total} 笔"
+        else:
+            self.result_var.set(f"≈ {res.listings[0]['label']}" if res.listings else "价格未知")
+            detail = f"共 {res.total} 笔"
+        if res.stats.mod_count is not None and not res.stats.mod_count_is_exact:
+            detail += "  ·  词条数为估算"
+        self.result_detail_var.set(detail)
+
+    def open_trade_url(self) -> None:
+        if self.last_result and self.last_result.trade_url:
+            webbrowser.open(self.last_result.trade_url)
+        else:
+            self.status_var.set("还没有可打开的查价结果。")
+
+    def _toggle_topmost(self) -> None:
+        self._pinned = not self._pinned
+        try:
+            self.root.attributes("-topmost", self._pinned)
+            self.topmost_btn.set_text("取消置顶" if self._pinned else "窗口置顶")
+            self.status_var.set("主窗口已置顶（会盖在游戏上）。" if self._pinned else "已取消主窗口置顶。")
+        except Exception as exc:
+            self._pinned = False
+            self.status_var.set(f"置顶切换失败：{exc}")
+
+    def clear_markers(self) -> None:
+        was_scanning = self.scan_active
+        _log(f"clear_markers source callback; was_scanning={was_scanning} markers={len(self.markers)} scan_markers={len(self.scan_markers)}")
+        if was_scanning:
+            self.scan_stop.set()
+            t = self.scan_thread
+            if t is not None and t.is_alive():
+                t.join(timeout=2.5)
+            self.scan_active = False
+            # Ignore any scan_events already queued from the stopped run.
+            self.scan_run_id += 1
+            self._ui_serial += 1
+            self.scan_thread = None
+            self.last_clip_seq = clipboard_sequence()
+        for m in self.markers:
+            m.destroy()
+        self.markers.clear()
+        for m in self.scan_markers:
+            m.destroy()
+        self.scan_markers.clear()
+        self.active_lookups.clear()
+        self.scan_progress_var.set("")
+        if was_scanning:
+            self.scan_status_var.set("扫描已停止，全部悬浮标记已清除。")
+        self.status_var.set("已清除全部悬浮标记。")
+        self._set_scan_badge("已停止" if was_scanning else "未开始",
+                             "warning" if was_scanning else "neutral")
+        self._sync_scan_controls()
+        self._sync_progress()
+
+    # ---- hotkeys -----------------------------------------------------------
+    def _start_hotkeys(self) -> None:
+        self.hk_query = hotkeys.GlobalHotkey(0x77, "F8")   # VK_F8
+        self.hk_clear = hotkeys.GlobalHotkey(0x79, "F10")   # VK_F10
+        self.hk_start = hotkeys.GlobalHotkey(0x74, "F5")     # VK_F5 - record start point
+        self.hk_first_end = hotkeys.GlobalHotkey(0x75, "F6")  # VK_F6 - first-column end
+        self.hk_last_end = hotkeys.GlobalHotkey(0x76, "F7")   # VK_F7 - last-column end
+        self.hk_scan = hotkeys.GlobalHotkey(0x7A, "F11")     # VK_F11 - start/stop batch scan
+        self.hk_clear.HOTKEY_ID = 0x51A8
+        self.hk_start.HOTKEY_ID = 0x51A9
+        self.hk_first_end.HOTKEY_ID = 0x51AA
+        self.hk_scan.HOTKEY_ID = 0x51AB
+        self.hk_last_end.HOTKEY_ID = 0x51AC
+        ok_q = self.hk_query.start(1.0)
+        ok_c = self.hk_clear.start(1.0)
+        ok_s = self.hk_start.start(1.0)
+        ok_fe = self.hk_first_end.start(1.0)
+        ok_le = self.hk_last_end.start(1.0)
+        ok_b = self.hk_scan.start(1.0)
+        _log(f"hotkeys F8={ok_q} F10={ok_c} F5={ok_s} F6={ok_fe} F7={ok_le} F11={ok_b} "
+             f"err8={self.hk_query.error!r} err10={self.hk_clear.error!r} "
+             f"err5={self.hk_start.error!r} err6={self.hk_first_end.error!r} "
+             f"err7={self.hk_last_end.error!r} err11={self.hk_scan.error!r}")
+        parts = []
+        if not ok_q:
+            parts.append("F8 被占用（可点「重查」按钮）")
+        if not ok_c:
+            parts.append("F10 被占用（可点「清除」按钮）")
+        if not ok_s or not ok_fe or not ok_le:
+            parts.append("F5/F6/F7 被占用（三个点只能按热键，请关闭占用程序后重开）")
+        if not ok_b:
+            parts.append("F11 被占用（仍可点「开始扫描」按钮）")
+        if parts:
+            self.status_var.set("；".join(parts))
+
+    def _poll_hotkeys(self) -> None:
+        pairs = (
+            (self.hk_query, self.manual_lookup), (self.hk_clear, self.clear_markers),
+            (self.hk_start, self._capture_start_hotkey),
+            (self.hk_first_end, self._capture_first_end_hotkey),
+            (self.hk_last_end, self._capture_last_end_hotkey),
+            (self.hk_scan, self._toggle_scan_hotkey),
+        )
+        for hk, callback in pairs:
+            while True:
+                try:
+                    hk.events.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    callback()
+                except Exception as exc:
+                    self.status_var.set(f"热键处理出错：{exc}")
+        self.root.after(120, self._poll_hotkeys)
+
+    def close(self) -> None:
+        try:
+            self.scan_stop.set()
+            for hk in (getattr(self, "hk_query", None), getattr(self, "hk_clear", None),
+                       getattr(self, "hk_start", None), getattr(self, "hk_first_end", None),
+                       getattr(self, "hk_last_end", None),
+                       getattr(self, "hk_scan", None)):
+                if hk is not None:
+                    hk.stop()
+            for m in self.markers:
+                m.destroy()
+            for m in self.scan_markers:
+                m.destroy()
+            self.root.destroy()
+        except Exception:
+            pass
+
+
+def main() -> None:
+    enable_dpi_awareness()
+    root = tk.Tk()
+    app = WaystoneOverlayApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
