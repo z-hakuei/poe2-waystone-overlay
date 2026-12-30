@@ -31,7 +31,7 @@ import waystone_api as wa
 import waystone_input as winput
 import waystone_ui as wui
 
-APP_VERSION = "v0.4.4"
+APP_VERSION = "v0.4.5"
 APP_TITLE = f"换界石悬浮查价 {APP_VERSION}"
 CACHE_TTL = 300.0
 POLL_MS = 160

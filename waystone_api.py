@@ -64,9 +64,13 @@ def _open_url(req: urllib.request.Request, timeout: float) -> Any:
                 f"系统网络失败：{via_system}；直连也失败：{direct}") from direct
 
 
-# Observed by the client in response header X-Rate-Limit-Ip: max_hits : window_seconds.
-# (The third number in that header is the penalty; it is not needed for pacing.)
-RATE_WINDOWS: tuple[tuple[int, float], ...] = ((5, 10.0), (15, 60.0), (30, 300.0), (300, 21600.0))
+# Before the first Trade2 response reveals the server rules, stay deliberately
+# conservative (ExileAppraiser/Awakened PoE Trade also start at 1 request / 5s).
+DEFAULT_RATE_WINDOWS: tuple[tuple[int, float], ...] = ((1, 5.0),)
+# ExileAppraiser's default `apiLatencySeconds`: pad every server window by 2s
+# to avoid hitting the boundary because of latency / clock skew.
+DEFAULT_LATENCY_COMPENSATION = 2.0
+MAX_429_RETRY_AFTER = 60.0
 
 
 class WaystoneParseError(ValueError):
@@ -350,47 +354,127 @@ def build_search_payload(stats: WaystoneStats) -> dict[str, Any]:
     }
 
 
-class RateLimiter:
-    """Client-side sliding window limiter for GGG's Trade API (5/10s, 15/60s, 30/300s, 300/6h)."""
+@dataclass
+class _RateWindow:
+    limit: int
+    window: float
+    times: deque[float] = field(default_factory=deque)
 
-    def __init__(self, windows: tuple[tuple[int, float], ...] = RATE_WINDOWS) -> None:
-        self.windows = windows
-        self.times: deque[float] = deque()
+
+def _parse_rate_limit_headers(headers: dict[str, str]) -> list[tuple[int, float, int]]:
+    """Parse Trade2's ``X-Rate-Limit-<rule>[-state]`` headers.
+
+    Each value is a comma separated list of ``max:window:penalty`` (or
+    ``used:window:penalty`` for the state header).  Returns (max, window, used)
+    for every server rule.  Follows the same formula as ExileAppraiser's
+    ``adjustRateLimits`` (ported from Awakened PoE Trade).
+    """
+    lowered = {str(k).lower(): str(v) for k, v in headers.items()}
+    names = [n.strip() for n in lowered.get("x-rate-limit-rules", "").split(",") if n.strip()]
+    parsed: list[tuple[int, float, int]] = []
+    for name in names:
+        limits = lowered.get(f"x-rate-limit-{name.lower()}", "")
+        states = lowered.get(f"x-rate-limit-{name.lower()}-state", "")
+        if not limits or not states:
+            continue
+        for lim, state in zip(limits.split(","), states.split(",")):
+            try:
+                lp = lim.strip().split(":")
+                sp = state.strip().split(":")
+                limit, window, used = int(lp[0]), float(lp[1]), int(sp[0])
+            except (IndexError, ValueError):
+                continue
+            if limit > 0 and window > 0:
+                parsed.append((limit, window, max(0, used)))
+    return parsed
+
+
+class RateLimiter:
+    """Server-guided sliding-window pacing for one Trade2 endpoint.
+
+    Before the first response it falls back to 1 request / 5s.  Every response
+    updates the rules from ``X-Rate-Limit-*`` (separately for search and fetch),
+    adds a 2s latency cushion to each window, and bumps our local usage up to
+    the server-reported state when other clients/browser tabs share the IP.
+    This is the same approach used by ExileAppraiser (and Awakened PoE Trade).
+    """
+
+    def __init__(self, windows: tuple[tuple[int, float], ...] = DEFAULT_RATE_WINDOWS,
+                 *, latency_compensation: float = DEFAULT_LATENCY_COMPENSATION) -> None:
+        self.latency_compensation = float(latency_compensation)
+        self._windows = [_RateWindow(int(limit), float(window) + self.latency_compensation)
+                         for limit, window in windows]
+
+    def update_from_headers(self, headers: dict[str, str]) -> None:
+        parsed = _parse_rate_limit_headers(headers)
+        if not parsed:
+            return
+        now = time.monotonic()
+        old = {(w.limit, round(w.window, 6)): w.times for w in self._windows}
+        updated: list[_RateWindow] = []
+        for limit, base_window, state in parsed:
+            window = base_window + self.latency_compensation
+            times = old.pop((limit, round(window, 6)), deque())
+            while times and now - times[0] > window:
+                times.popleft()
+            # If the server reports more use than our process knows (e.g. the
+            # game in another tab/ExileAppraiser), reserve the missing slots.
+            if state > len(times):
+                times.extend([now] * (state - len(times)))
+            updated.append(_RateWindow(limit, window, times))
+        self._windows = updated
 
     def wait(self) -> float:
         total_slept = 0.0
         while True:
             now = time.monotonic()
-            self.times = deque(t for t in self.times if now - t < 21600.0)
             delay = 0.0
-            for limit, window in self.windows:
-                recent = [t for t in self.times if now - t < window]
-                if len(recent) >= limit:
-                    delay = max(delay, recent[-limit] + window - now + 0.15)
+            for rule in self._windows:
+                while rule.times and now - rule.times[0] >= rule.window:
+                    rule.times.popleft()
+                if len(rule.times) >= rule.limit:
+                    delay = max(delay, rule.times[-rule.limit] + rule.window - now + 0.15)
             if delay <= 0:
-                self.times.append(time.monotonic())
+                stamp = time.monotonic()
+                for rule in self._windows:
+                    rule.times.append(stamp)
                 return total_slept
             time.sleep(delay)
             total_slept += delay
 
 
+def _retry_after_seconds(headers: dict[str, str]) -> float:
+    raw = headers.get("retry-after")
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return 60.0
+
+
 class Trade2Http:
     def __init__(self, league: str = LEAGUE, limiter: RateLimiter | None = None) -> None:
         self.league = league
-        self.limiter = limiter or RateLimiter()
+        # Search and fetch have different server limit policies in Trade2.
+        self.search_limiter = limiter or RateLimiter()
+        self.fetch_limiter = RateLimiter()
+        self.limiter = self.search_limiter  # backwards-compatible alias for callers/tests
         self.last_headers: dict[str, str] = {}
 
-    def _request(self, url: str, *, data: bytes | None = None) -> Any:
-        retries = 0
+    def _request(self, url: str, *, data: bytes | None = None, limiter: RateLimiter) -> Any:
+        limiter.wait()
+        retried_429 = False
         while True:
-            self.limiter.wait()
             headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
             if data is not None:
                 headers["Content-Type"] = "application/json"
-            req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+            req = urllib.request.Request(url, data=data, headers=headers,
+                                         method="POST" if data is not None else "GET")
             try:
                 with _open_url(req, 30) as resp:
                     self.last_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    limiter.update_from_headers(self.last_headers)
                     body = resp.read().decode("utf-8")
                     return json.loads(body)
             except urllib.error.HTTPError as exc:
@@ -400,15 +484,21 @@ class Trade2Http:
                     body = exc.read().decode("utf-8", "replace")[:500]
                 except Exception:
                     pass
-                if status == 429 and retries < 2:
-                    ra = exc.headers.get("Retry-After") if exc.headers else None
-                    try:
-                        wait_s = float(ra) if ra else 10.0
-                    except Exception:
-                        wait_s = 10.0
-                    time.sleep(max(2.0, min(wait_s, 90.0)))
-                    retries += 1
-                    continue
+                hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+                limiter.update_from_headers(hdrs)
+                if status == 429:
+                    wait_s = _retry_after_seconds(hdrs)
+                    if not retried_429 and wait_s <= MAX_429_RETRY_AFTER:
+                        # Retry-After is authoritative here; do not call wait() again.
+                        time.sleep(wait_s + 0.25)
+                        retried_429 = True
+                        continue
+                    secs = int(wait_s + 0.999)
+                    if wait_s > MAX_429_RETRY_AFTER:
+                        raise TradeApiError(
+                            f"Trade2 限流中（HTTP 429）：服务器要求等待约 {secs} 秒，稍后按 F8 重试。") from exc
+                    raise TradeApiError(
+                        "Trade2 限流中（HTTP 429）：重试后仍未解除，请稍后再按 F8。") from exc
                 if status == 400:
                     raise TradeApiError(f"Trade2 拒绝了查询 (400): {body[:200]}") from exc
                 raise TradeApiError(f"Trade2 HTTP {status}: {body[:200]}") from exc
@@ -419,13 +509,13 @@ class Trade2Http:
 
     def search(self, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{TRADE_API}/search/poe2/{urllib.parse.quote(self.league, safe='')}"
-        return self._request(url, data=json.dumps(payload).encode("utf-8"))
+        return self._request(url, data=json.dumps(payload).encode("utf-8"), limiter=self.search_limiter)
 
     def fetch(self, ids: list[str], query_id: str) -> list[dict[str, Any]]:
         if not ids:
             return []
         url = f"{TRADE_API}/fetch/{','.join(ids)}?realm=poe2&query={urllib.parse.quote(query_id, safe='')}"
-        data = self._request(url)
+        data = self._request(url, limiter=self.fetch_limiter)
         return [row for row in (data.get("result") or []) if isinstance(row, dict)]
 
 

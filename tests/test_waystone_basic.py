@@ -80,6 +80,47 @@ class NetworkRouteTests(unittest.TestCase):
                 wa._open_url(req, 3)
 
 
+class RateLimitHeaderTests(unittest.TestCase):
+    SEARCH_RULES = {
+        "x-rate-limit-rules": "Ip",
+        "x-rate-limit-ip": "5:10:60,15:60:300,30:300:1800,300:21600:3600",
+        "x-rate-limit-ip-state": "3:10:0,10:60:0,10:300:0,30:21600:0",
+    }
+
+    def test_server_rules_replace_fallback_and_add_latency_cushion(self) -> None:
+        limiter = wa.RateLimiter()
+        limiter.update_from_headers(self.SEARCH_RULES)
+        specs = [(w.limit, round(w.window, 2), len(w.times)) for w in limiter._windows]
+        self.assertEqual(specs, [
+            (5, 12.0, 3),
+            (15, 62.0, 10),
+            (30, 302.0, 10),
+            (300, 21602.0, 30),
+        ])
+
+    def test_server_state_reserves_unknown_external_usage(self) -> None:
+        limiter = wa.RateLimiter(windows=((5, 10.0),), latency_compensation=0.0)
+        limiter.update_from_headers({
+            "x-rate-limit-rules": "Ip",
+            "x-rate-limit-ip": "5:10:60",
+            "x-rate-limit-ip-state": "1:10:0",
+        })
+        self.assertEqual(len(limiter._windows[0].times), 1)
+        limiter.wait()  # takes our own request slot (1 -> 2 used), no sleep needed
+        limiter.update_from_headers({
+            "x-rate-limit-rules": "Ip",
+            "x-rate-limit-ip": "5:10:60",
+            "x-rate-limit-ip-state": "4:10:0",
+        })
+        # Server says 4 used but our process only remembers 2: reserve 2 more.
+        self.assertEqual(len(limiter._windows[0].times), 4)
+
+    def test_search_and_fetch_use_independent_limiters(self) -> None:
+        http = wa.Trade2Http()
+        self.assertIsNot(http.search_limiter, http.fetch_limiter)
+        self.assertIs(http.limiter, http.search_limiter)
+
+
 class WaystoneParserTests(unittest.TestCase):
     def test_english_advanced_copy(self) -> None:
         text = (Path(__file__).parent / "sample_waystone.txt").read_text(encoding="utf-8")
