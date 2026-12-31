@@ -2,12 +2,13 @@
 
 Workflow:
   1. 单图：鼠标指着一颗换界石按 Ctrl+C → 剪贴板变化 → 查价 → 价格牌。
-  2. 批量：F5=起点(左上)，F6=第一列终点(左下)，F7=最后列终点(右下)，F11 开始扫描；
+  2. 批量（默认键，可在「热键设置」改）：F5=起点(左上)，F6=第一列终点(左下)，
+     F7=最后列终点(右下)，F11 开始扫描；
      自动按 上→下、左→右(列优先) 移动鼠标并发送 Ctrl+Alt+C 复制每格，
      查价后把小额价格牌标在每个格子中心偏下。
 
 只有批量扫描会发送合成鼠标/键盘输入（高风险，需自行勾选确认）。
-它不读游戏内存、不截图。按 F8 可手动重查单图剪贴板，F10 停止/清除标记。
+它不读游戏内存、不截图。默认按 F8 可手动重查单图剪贴板，F10 停止/清除标记。
 """
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ import waystone_api as wa
 import waystone_input as winput
 import waystone_ui as wui
 
-APP_VERSION = "v0.4.6"
+APP_VERSION = "v0.4.7"
 APP_TITLE = f"换界石悬浮查价 {APP_VERSION}"
 CACHE_TTL = 300.0
 POLL_MS = 160
@@ -50,6 +51,16 @@ def _log(message: str) -> None:
             fh.write(f"{stamp} {message}\n")
     except Exception:
         pass
+
+
+def hotkey_config_path() -> Path:
+    """Settings file; WAYSTONE_OVERLAY_HOTKEYS lets tests use an isolated file."""
+    override = os.environ.get("WAYSTONE_OVERLAY_HOTKEYS")
+    if override:
+        return Path(override)
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WaystoneOverlay"
+    return base / "hotkeys.json"
+
 
 # Windows extended window style constants
 GWL_EXSTYLE = -20
@@ -483,7 +494,9 @@ class LookupWorker:
             limit_retries = 0
             while True:
                 try:
-                    res = wa.lookup_waystone(stats, league=wa.LEAGUE, rates=rates, http=http)
+                    res = wa.lookup_waystone(
+                        stats, league=wa.LEAGUE, rates=rates, http=http,
+                        progress=lambda message: self.results.put(("progress", rid, message)))
                     self.results.put(("ok", rid, res))
                     break
                 except wa.TradeRateLimitError as exc:
@@ -547,6 +560,9 @@ class WaystoneOverlayApp:
         self.scan_progress_var = tk.StringVar(value="")
         self.scan_confirm_var = tk.BooleanVar(value=False)
         self._pinned = False
+        self.hotkey_config_path = hotkey_config_path()
+        self.hotkey_bindings = hotkeys.load_bindings(self.hotkey_config_path)
+        self._hotkey_window: tk.Toplevel | None = None
 
         self.worker = LookupWorker()
         self._build_ui()
@@ -647,17 +663,21 @@ class WaystoneOverlayApp:
         actions = tk.Frame(r, bg=wui.BG)
         actions.pack(fill="x", padx=px(outer), pady=(px(8), 0))
         self.lookup_btn = wui.RoundedButton(actions, "重查", self.manual_lookup, scale=s,
-                                             kind="primary", hint="F8", height=32,
+                                             kind="primary", hint=self.hotkey_bindings["query"], height=32,
                                              pad_x=15, bold=True)
         self.lookup_btn.pack(side="left")
         self.clear_btn = wui.RoundedButton(actions, "清除", self.clear_markers, scale=s,
-                                            kind="primary", hint="F10", height=32,
+                                            kind="primary", hint=self.hotkey_bindings["clear"], height=32,
                                             pad_x=15, bold=True)
         self.clear_btn.pack(side="left", padx=(px(4), 0))
         self.topmost_btn = wui.RoundedButton(actions, "窗口置顶", self._toggle_topmost,
                                               scale=s, kind="primary", height=32,
                                               pad_x=15, bold=True)
         self.topmost_btn.pack(side="left", padx=(px(4), 0))
+        self.hotkey_btn = wui.RoundedButton(actions, "热键设置", self._open_hotkey_settings,
+                                             scale=s, kind="primary", height=32,
+                                             pad_x=10, bold=True)
+        self.hotkey_btn.pack(side="left", padx=(px(4), 0))
         self.trade_btn = wui.RoundedButton(actions, "打开 Trade2", self.open_trade_url,
                                             scale=s, kind="primary", height=32,
                                             pad_x=15, bold=True)
@@ -719,7 +739,8 @@ class WaystoneOverlayApp:
         scan_title.pack(side="left", anchor="w")
         tk.Label(scan_title, text="背包批量扫描", bg=wui.SURFACE, fg=wui.TEXT_SOFT,
                  font=(wui.FONT_UI, 11, "bold")).pack(anchor="w")
-        tk.Label(scan_title, text="F5 / F6 / F7 标定三点 · F11 开始", bg=wui.SURFACE,
+        self.scan_hotkey_hint_var = tk.StringVar(value=self._scan_hotkey_hint())
+        tk.Label(scan_title, textvariable=self.scan_hotkey_hint_var, bg=wui.SURFACE,
                  fg=wui.MUTED, font=(wui.FONT_UI, 9)).pack(anchor="w", pady=(px(2), 0))
         self.scan_badge = wui.PillLabel(scan_head, "未开始", scale=s, kind="neutral",
                                         height=22, pad_x=8, font_size=8)
@@ -736,12 +757,13 @@ class WaystoneOverlayApp:
         point_gap = 8
         point_w = (inner_w - 2 * point_gap) / 3.0
         self.scan_point_labels: dict[str, tk.Label] = {}
+        self.scan_point_key_pills: dict[str, wui.PillLabel] = {}
         point_defs = [
-            ("start", "F5", "起点", self.scan_start_var),
-            ("first_end", "F6", "第一列终点", self.scan_end_var),
-            ("last_end", "F7", "最后列终点", self.scan_last_end_var),
+            ("start", "起点", self.scan_start_var),
+            ("first_end", "第一列终点", self.scan_end_var),
+            ("last_end", "最后列终点", self.scan_last_end_var),
         ]
-        for index, (which, key_hint, title_text, variable) in enumerate(point_defs):
+        for index, (which, title_text, variable) in enumerate(point_defs):
             card = wui.RoundedPanel(points_row, width=point_w, scale=s, radius=10,
                                     fill=wui.SURFACE_ALT, border="#283A50",
                                     pad_x=10, pad_y=6)
@@ -754,8 +776,10 @@ class WaystoneOverlayApp:
             top.pack(fill="x")
             tk.Label(top, text=title_text, bg=wui.SURFACE_ALT, fg=wui.TEXT_SOFT,
                      font=(wui.FONT_UI, 9, "bold")).pack(side="left")
-            wui.PillLabel(top, key_hint, scale=s, kind="key", height=20, pad_x=6,
-                          font_size=8, bold=True).pack(side="right")
+            key_pill = wui.PillLabel(top, self.hotkey_bindings[which], scale=s, kind="key",
+                                     height=20, pad_x=6, font_size=8, bold=True)
+            key_pill.pack(side="right")
+            self.scan_point_key_pills[which] = key_pill
             value_lbl = tk.Label(cb, textvariable=variable, bg=wui.SURFACE_ALT,
                                  fg=wui.FAINT, anchor="w",
                                  font=(wui.FONT_MONO, 10, "bold"))
@@ -800,7 +824,7 @@ class WaystoneOverlayApp:
         scan_actions.pack(fill="x", pady=(px(6), 0))
         self.scan_start_btn = wui.RoundedButton(
             scan_actions, "开始扫描", self._start_scan_from_button, scale=s,
-            kind="primary", hint="F11", height=32, pad_x=15, bold=True)
+            kind="primary", hint=self.hotkey_bindings["scan"], height=32, pad_x=15, bold=True)
         self.scan_start_btn.pack(side="left")
         self.scan_stop_btn = wui.RoundedButton(
             scan_actions, "停止", self.stop_scan, scale=s, kind="primary",
@@ -926,7 +950,8 @@ class WaystoneOverlayApp:
             text = self.status_var.get()
             error_words = ("失败", "出错", "错误", "无效", "被占用", "无法")
             warning_words = ("请先", "先按", "还没有可打开", "不是换界石", "没有文本",
-                             "请切回", "未切回", "正在停止", "不在前台", "已暂停", "未检测到")
+                             "请切回", "未切回", "正在停止", "不在前台", "已暂停", "未检测到",
+                             "等待", "排队", "配额", "限流", "冷却")
             success_words = ("完成", "就绪", "已记录", "已清除")
             if any(word in text for word in error_words):
                 color, dot = wui.RED, wui.RED
@@ -1025,7 +1050,7 @@ class WaystoneOverlayApp:
             if active:
                 self.scan_start_btn.set_text("扫描中…", hint="")
             else:
-                self.scan_start_btn.set_text("开始扫描", hint="F11")
+                self.scan_start_btn.set_text("开始扫描", hint=self.hotkey_bindings["scan"])
             # All commands share the same blue primary style as "重查".
             self.scan_start_btn.set_kind("primary")
             self.scan_stop_btn.set_kind("primary")
@@ -1045,7 +1070,9 @@ class WaystoneOverlayApp:
     # ---- clipboard ---------------------------------------------------------
     def _toggle_auto(self) -> None:
         self.last_clip_seq = clipboard_sequence()
-        self.status_var.set("已开启自动监听复制。" if self.auto_var.get() else "已暂停自动监听；仍可按 F8 手动查。")
+        self.status_var.set(
+            "已开启自动监听复制。" if self.auto_var.get()
+            else f"已暂停自动监听；仍可按 {self.hotkey_bindings['query']} 手动查。")
 
     def _poll_clipboard(self) -> None:
         try:
@@ -1074,7 +1101,8 @@ class WaystoneOverlayApp:
 
     def manual_lookup(self) -> None:
         if self.scan_active:
-            self.status_var.set("批量扫描进行中。先按 F10 / 停止扫描，再按 F8 单图重查。")
+            self.status_var.set(
+                f"批量扫描进行中。先按 {self.hotkey_bindings['clear']} / 停止扫描，再按 {self.hotkey_bindings['query']} 单图重查。")
             return
         text = read_clipboard_text()
         self.last_clip_seq = clipboard_sequence()
@@ -1084,7 +1112,7 @@ class WaystoneOverlayApp:
         if not wa.looks_like_waystone(text):
             self.status_var.set("剪贴板内容不是换界石（要有 Waystone / 换界石 的信息）。")
             return
-        self._start_lookup(text, get_cursor_pos(), source="F8", force=True)
+        self._start_lookup(text, get_cursor_pos(), source=self.hotkey_bindings["query"], force=True)
 
     # ---- lookup orchestration ---------------------------------------------
     @staticmethod
@@ -1108,7 +1136,8 @@ class WaystoneOverlayApp:
             self.status_var.set(f"{source}：使用 {int(now - cached[0])} 秒前的缓存结果。")
             return
         self.result_var.set("查价中…")
-        self.result_detail_var.set("最小值筛选 · 正在搜索官方 Trade2（按价格升序）")
+        self.result_detail_var.set(
+            f"地图等级精确、其余最小值筛选 · 已排队（待查 {len(self.active_lookups) + 1} 个）")
         self.status_var.set(f"{source}：正在查价…")
         self.next_rid += 1
         rid = self.next_rid
@@ -1240,7 +1269,8 @@ class WaystoneOverlayApp:
             return
         if (self.scan_point_start is None or self.scan_point_first_end is None
                 or self.scan_point_last_end is None):
-            self.scan_status_var.set("请先按 F5 / F6 / F7 设置三个点。")
+            self.scan_status_var.set(
+                f"请先按 {self.hotkey_bindings['start']} / {self.hotkey_bindings['first_end']} / {self.hotkey_bindings['last_end']} 设置三个点。")
             return
         self._ui_serial += 1
         token = self._ui_serial
@@ -1261,7 +1291,7 @@ class WaystoneOverlayApp:
         self.root.after(100, wait_for_game)
 
     def _toggle_scan_hotkey(self) -> None:
-        # F11 in game: start immediately, or stop if already scanning.
+        # In game: start immediately, or stop if already scanning.
         if self.scan_active:
             self.stop_scan()
         else:
@@ -1276,7 +1306,9 @@ class WaystoneOverlayApp:
         if (self.scan_point_start is None or self.scan_point_first_end is None
                 or self.scan_point_last_end is None):
             self.scan_status_var.set(
-                "请先记录三个点：F5 起点(左上)、F6 第一列终点(左下)、F7 最后列终点(右下)，都点在格子中心。")
+                f"请先记录三个点：{self.hotkey_bindings['start']} 起点(左上)、"
+                f"{self.hotkey_bindings['first_end']} 第一列终点(左下)、"
+                f"{self.hotkey_bindings['last_end']} 最后列终点(右下)，都点在格子中心。")
             return
         pitch = self._get_scan_pitch()
         if pitch is None:
@@ -1290,7 +1322,8 @@ class WaystoneOverlayApp:
             self.scan_status_var.set(f"范围错误：{exc}")
             return
         if not winput.is_game_foreground():
-            self.scan_status_var.set("游戏窗口不在前台。请在游戏内按 F11，或点「开始扫描」后切回游戏。")
+            self.scan_status_var.set(
+                f"游戏窗口不在前台。请在游戏内按 {self.hotkey_bindings['scan']}，或点「开始扫描」后切回游戏。")
             return
 
         # A new scan replaces the previous batch's labels.
@@ -1505,6 +1538,15 @@ class WaystoneOverlayApp:
                     self.result_detail_var.set(msg[:200])
                     self.status_var.set(msg[:160])
                     continue
+                if kind == "progress":
+                    if rid not in self.active_lookups:
+                        continue
+                    msg = str(payload)
+                    _log(f"lookup progress rid={rid}: {msg}")
+                    self.result_var.set("查价中…")
+                    self.result_detail_var.set(msg[:200])
+                    self.status_var.set(msg[:160])
+                    continue
                 marker = self.active_lookups.pop(rid, None)
                 if kind == "ok":
                     res: wa.PriceLookupResult = payload
@@ -1602,39 +1644,181 @@ class WaystoneOverlayApp:
         self._sync_progress()
 
     # ---- hotkeys -----------------------------------------------------------
-    def _start_hotkeys(self) -> None:
-        self.hk_query = hotkeys.GlobalHotkey(0x77, "F8")   # VK_F8
-        self.hk_clear = hotkeys.GlobalHotkey(0x79, "F10")   # VK_F10
-        self.hk_start = hotkeys.GlobalHotkey(0x74, "F5")     # VK_F5 - record start point
-        self.hk_first_end = hotkeys.GlobalHotkey(0x75, "F6")  # VK_F6 - first-column end
-        self.hk_last_end = hotkeys.GlobalHotkey(0x76, "F7")   # VK_F7 - last-column end
-        self.hk_scan = hotkeys.GlobalHotkey(0x7A, "F11")     # VK_F11 - start/stop batch scan
-        self.hk_clear.HOTKEY_ID = 0x51A8
-        self.hk_start.HOTKEY_ID = 0x51A9
-        self.hk_first_end.HOTKEY_ID = 0x51AA
-        self.hk_scan.HOTKEY_ID = 0x51AB
-        self.hk_last_end.HOTKEY_ID = 0x51AC
-        ok_q = self.hk_query.start(1.0)
-        ok_c = self.hk_clear.start(1.0)
-        ok_s = self.hk_start.start(1.0)
-        ok_fe = self.hk_first_end.start(1.0)
-        ok_le = self.hk_last_end.start(1.0)
-        ok_b = self.hk_scan.start(1.0)
-        _log(f"hotkeys F8={ok_q} F10={ok_c} F5={ok_s} F6={ok_fe} F7={ok_le} F11={ok_b} "
-             f"err8={self.hk_query.error!r} err10={self.hk_clear.error!r} "
-             f"err5={self.hk_start.error!r} err6={self.hk_first_end.error!r} "
-             f"err7={self.hk_last_end.error!r} err11={self.hk_scan.error!r}")
-        parts = []
-        if not ok_q:
-            parts.append("F8 被占用（可点「重查」按钮）")
-        if not ok_c:
-            parts.append("F10 被占用（可点「清除」按钮）")
-        if not ok_s or not ok_fe or not ok_le:
-            parts.append("F5/F6/F7 被占用（三个点只能按热键，请关闭占用程序后重开）")
-        if not ok_b:
-            parts.append("F11 被占用（仍可点「开始扫描」按钮）")
+    _HOTKEY_SLOTS = (
+        ("query", "hk_query", 0x51A7),
+        ("clear", "hk_clear", 0x51A8),
+        ("start", "hk_start", 0x51A9),
+        ("first_end", "hk_first_end", 0x51AA),
+        ("last_end", "hk_last_end", 0x51AC),
+        ("scan", "hk_scan", 0x51AB),
+    )
+
+    def _scan_hotkey_hint(self) -> str:
+        b = self.hotkey_bindings
+        return (f"{b['start']} / {b['first_end']} / {b['last_end']} 标定三点"
+                f" · {b['scan']} 开始")
+
+    def _refresh_hotkey_ui(self) -> None:
+        b = self.hotkey_bindings
+        try:
+            self.lookup_btn.set_text("重查", hint=b["query"])
+            self.clear_btn.set_text("清除", hint=b["clear"])
+            self.scan_hotkey_hint_var.set(self._scan_hotkey_hint())
+            for which, pill in self.scan_point_key_pills.items():
+                pill.set(b[which])
+            self.scan_start_btn.set_text(
+                "扫描中…" if self.scan_active else "开始扫描",
+                hint="" if self.scan_active else b["scan"])
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _stop_hotkeys(self) -> None:
+        for _action, attr, _hk_id in self._HOTKEY_SLOTS:
+            hk = getattr(self, attr, None)
+            if hk is not None:
+                try:
+                    hk.stop()
+                except Exception:
+                    pass
+
+    def _start_hotkeys(self) -> list[str]:
+        self._stop_hotkeys()
+        results: dict[str, bool] = {}
+        for action, attr, hk_id in self._HOTKEY_SLOTS:
+            spec = hotkeys.parse_hotkey(self.hotkey_bindings[action])
+            hk = hotkeys.GlobalHotkey(spec.virtual_key, spec.text, modifiers=spec.modifiers)
+            hk.HOTKEY_ID = hk_id
+            ok = hk.start(1.0)
+            results[action] = bool(ok)
+            setattr(self, attr, hk)
+        _log("hotkeys " + " ".join(
+            f"{action}={self.hotkey_bindings[action]}:{'ok' if ok else 'FAIL'}"
+            for action, ok in results.items()))
+        for action, attr, _hk_id in self._HOTKEY_SLOTS:
+            hk = getattr(self, attr, None)
+            if hk is not None and hk.error:
+                _log(f"hotkey error {action} {self.hotkey_bindings[action]}: {hk.error}")
+        parts = [
+            f"{self.hotkey_bindings[action]}（{hotkeys.HOTKEY_LABELS[action]}）被占用或注册失败"
+            for action, _attr, _hk_id in self._HOTKEY_SLOTS
+            if not results.get(action)
+        ]
         if parts:
-            self.status_var.set("；".join(parts))
+            self.status_var.set("；".join(parts) + "；可在「热键设置」改键。")
+        return parts
+
+    def _apply_hotkey_bindings(self, values: dict[str, str]) -> str | None:
+        """Validate, re-register all six global keys and persist to hotkeys.json."""
+        try:
+            normalized = hotkeys.canonicalize_bindings(values)
+        except ValueError as exc:
+            return str(exc)
+        self.hotkey_bindings = normalized
+        self._refresh_hotkey_ui()
+        problems = self._start_hotkeys()
+        try:
+            hotkeys.save_bindings(self.hotkey_config_path, normalized)
+        except Exception as exc:
+            problems.append(f"保存热键设置失败：{exc}")
+        if problems:
+            message = "热键已应用，但有按键不可用：" + "；".join(problems)
+            self.status_var.set(message)
+            return message
+        self.status_var.set("热键已更新并保存。")
+        return None
+
+    def _open_hotkey_settings(self) -> None:
+        try:
+            if self._hotkey_window is not None and self._hotkey_window.winfo_exists():
+                self._hotkey_window.deiconify()
+                self._hotkey_window.lift()
+                return
+        except tk.TclError:
+            self._hotkey_window = None
+        s = self._ui_scale
+        px = lambda v: int(round(v * s))  # noqa: E731
+        win = tk.Toplevel(self.root)
+        self._hotkey_window = win
+        win.title("热键设置 — 换界石悬浮查价")
+        win.configure(bg=wui.BG)
+        win.resizable(False, False)
+        win.transient(self.root)
+        try:
+            win.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+
+        def close_dialog() -> None:
+            self._hotkey_window = None
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", close_dialog)
+        body = tk.Frame(win, bg=wui.BG)
+        body.pack(fill="both", expand=True, padx=px(18), pady=px(14))
+        tk.Label(body, text="热键设置", bg=wui.BG, fg=wui.TEXT,
+                 font=(wui.FONT_UI, 14, "bold")).pack(anchor="w")
+        tk.Label(body, text="写法：F8、Ctrl+F8、Alt+Shift+Q。每个功能必须不同；默认键不变。",
+                 bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9)).pack(
+                     anchor="w", pady=(px(2), px(8)))
+        self._hotkey_vars: dict[str, tk.StringVar] = {
+            action: tk.StringVar(value=self.hotkey_bindings[action])
+            for action, _label, _default in hotkeys.HOTKEY_ACTIONS
+        }
+        rows = tk.Frame(body, bg=wui.SURFACE)
+        rows.pack(fill="x")
+        for action, label, _default in hotkeys.HOTKEY_ACTIONS:
+            row = tk.Frame(rows, bg=wui.SURFACE)
+            row.pack(fill="x", padx=px(10), pady=px(4))
+            tk.Label(row, text=label, bg=wui.SURFACE, fg=wui.TEXT_SOFT,
+                     font=(wui.FONT_UI, 10), anchor="w", width=21).pack(side="left")
+            entry = tk.Entry(row, textvariable=self._hotkey_vars[action], width=17,
+                             justify="center", bg="#0F1925", fg=wui.TEXT,
+                             insertbackground=wui.TEXT, relief="flat", bd=0,
+                             highlightthickness=max(1, px(1)),
+                             highlightbackground="#354B62", highlightcolor=wui.FOCUS,
+                             font=(wui.FONT_MONO, 10, "bold"))
+            entry.pack(side="left", padx=(px(6), 0), ipady=px(3))
+        self._hotkey_status_var = tk.StringVar(value="")
+        tk.Label(body, textvariable=self._hotkey_status_var, bg=wui.BG, fg=wui.RED,
+                 font=(wui.FONT_UI, 9), anchor="w", justify="left",
+                 wraplength=px(390)).pack(anchor="w", pady=(px(6), px(4)))
+        buttons = tk.Frame(body, bg=wui.BG)
+        buttons.pack(fill="x")
+        wui.RoundedButton(buttons, "保存并应用", self._save_hotkey_dialog, scale=s,
+                          kind="primary", height=30, pad_x=12, bold=True).pack(side="left")
+        wui.RoundedButton(buttons, "恢复默认", self._reset_hotkey_dialog, scale=s,
+                          kind="secondary", height=30, pad_x=12).pack(
+                              side="left", padx=(px(4), 0))
+        wui.RoundedButton(buttons, "取消", close_dialog, scale=s,
+                          kind="secondary", height=30, pad_x=12).pack(
+                              side="left", padx=(px(4), 0))
+        tk.Label(body, text="修改会立即重新注册全部热键，并保存到：" + str(self.hotkey_config_path),
+                 bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
+                 justify="left", wraplength=px(390)).pack(anchor="w", pady=(px(8), 0))
+
+    def _save_hotkey_dialog(self) -> None:
+        values = {action: var.get() for action, var in self._hotkey_vars.items()}
+        error = self._apply_hotkey_bindings(values)
+        if error:
+            try:
+                self._hotkey_status_var.set(error)
+            except (AttributeError, tk.TclError):
+                pass
+            return
+        try:
+            if self._hotkey_window is not None:
+                self._hotkey_window.destroy()
+        except tk.TclError:
+            pass
+        self._hotkey_window = None
+
+    def _reset_hotkey_dialog(self) -> None:
+        for action, _label, default in hotkeys.HOTKEY_ACTIONS:
+            self._hotkey_vars[action].set(default)
+        self._hotkey_status_var.set("已填入默认按键；点「保存并应用」才生效。")
 
     def _poll_hotkeys(self) -> None:
         pairs = (
@@ -1659,12 +1843,7 @@ class WaystoneOverlayApp:
     def close(self) -> None:
         try:
             self.scan_stop.set()
-            for hk in (getattr(self, "hk_query", None), getattr(self, "hk_clear", None),
-                       getattr(self, "hk_start", None), getattr(self, "hk_first_end", None),
-                       getattr(self, "hk_last_end", None),
-                       getattr(self, "hk_scan", None)):
-                if hk is not None:
-                    hk.stop()
+            self._stop_hotkeys()
             for m in self.markers:
                 m.destroy()
             for m in self.scan_markers:

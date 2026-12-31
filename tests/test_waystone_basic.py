@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import hotkeys  # noqa: E402
 import waystone_api as wa  # noqa: E402
 
 
@@ -93,10 +94,10 @@ class RateLimitHeaderTests(unittest.TestCase):
         limiter.update_from_headers(self.SEARCH_RULES)
         specs = [(w.limit, round(w.window, 2), len(w.times)) for w in limiter._windows]
         self.assertEqual(specs, [
-            (5, 12.0, 3),
-            (15, 62.0, 10),
-            (30, 302.0, 10),
-            (300, 21602.0, 30),
+            (5, 13.0, 3),
+            (15, 63.0, 10),
+            (30, 303.0, 10),
+            (300, 21603.0, 30),
         ])
 
     def test_server_state_reserves_unknown_external_usage(self) -> None:
@@ -136,13 +137,15 @@ class RateLimitHeaderTests(unittest.TestCase):
             "https://example.invalid/search", 429, "Too Many Requests", ErrorHeaders(), None)
         http = wa.Trade2Http()
         before = time.monotonic()
+        seen = []
         with mock.patch.object(wa, "_open_url", side_effect=err):
             with self.assertRaises(wa.TradeRateLimitError) as caught:
-                http.search({})
+                http.search({}, progress=seen.append)
         self.assertGreaterEqual(caught.exception.wait_seconds, 599)
         self.assertGreaterEqual(http.cooldown_until - before, 599)
         self.assertIn("搜索限流", str(caught.exception))
         self.assertIn("自动重试", str(caught.exception))
+        self.assertIn("正在发送搜索请求…", seen)
 
 
 class PriceDisplayTests(unittest.TestCase):
@@ -180,15 +183,95 @@ class PriceDisplayTests(unittest.TestCase):
             (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8"))
 
         class StubHttp:
-            def search(self, payload):
+            def search(self, payload, progress=None):
                 return {"total": 1, "id": "q1", "result": ["r1"]}
 
-            def fetch(self, ids, query_id):
+            def fetch(self, ids, query_id, progress=None):
                 return [{"listing": {"price": {"amount": 0.4, "currency": "chaos"}}}]
 
         res = wa.lookup_waystone(stats, rates=rates, http=StubHttp())
         self.assertEqual(res.median_display, "0.8 E")
         self.assertEqual(res.min_display, "0.8 E")
+
+
+class HotkeyConfigTests(unittest.TestCase):
+    def test_parse_plain_and_modified_hotkeys(self) -> None:
+        plain = hotkeys.parse_hotkey("f8")
+        self.assertEqual((plain.text, plain.modifiers, plain.virtual_key), ("F8", 0, 0x77))
+        chord = hotkeys.parse_hotkey("shift+ctrl+q")
+        self.assertEqual(chord.text, "Ctrl+Shift+Q")
+        self.assertEqual(chord.modifiers, hotkeys.MOD_CONTROL | hotkeys.MOD_SHIFT)
+        self.assertEqual(chord.virtual_key, ord("Q"))
+        self.assertEqual(hotkeys.parse_hotkey("Ctrl+Alt+C").text, "Ctrl+Alt+C")
+        self.assertEqual(hotkeys.parse_hotkey("alt+1").text, "Alt+1")
+        self.assertEqual(hotkeys.parse_hotkey("F24").virtual_key, 0x87)
+
+    def test_parse_rejects_invalid_hotkeys(self) -> None:
+        for bad in ("", "Ctrl+", "Ctrl+Alt", "NoSuchKey", "F25", "Ctrl+F8+Q"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    hotkeys.parse_hotkey(bad)
+
+    def test_duplicate_bindings_are_rejected(self) -> None:
+        values = dict(hotkeys.DEFAULT_BINDINGS)
+        values["clear"] = values["query"]
+        with self.assertRaisesRegex(ValueError, "按键重复"):
+            hotkeys.canonicalize_bindings(values)
+
+    def test_save_and_load_roundtrip_fallback(self) -> None:
+        path = Path(__file__).parent / "_hotkeys_test_roundtrip.json"
+        try:
+            custom = dict(hotkeys.DEFAULT_BINDINGS)
+            custom["query"] = "ctrl+alt+q"
+            custom["scan"] = "Shift+F11"
+            hotkeys.save_bindings(path, custom)
+            loaded = hotkeys.load_bindings(path)
+            self.assertEqual(loaded["query"], "Ctrl+Alt+Q")
+            self.assertEqual(loaded["scan"], "Shift+F11")
+            self.assertEqual(loaded["start"], "F5")
+            path.write_text("not json", encoding="utf-8")
+            self.assertEqual(hotkeys.load_bindings(path), hotkeys.DEFAULT_BINDINGS)
+        finally:
+            path.unlink(missing_ok=True)
+            path.with_name(path.name + ".tmp").unlink(missing_ok=True)
+
+
+class ProgressFeedbackTests(unittest.TestCase):
+    def test_limiter_reports_the_blocking_window_and_wait(self) -> None:
+        limiter = wa.RateLimiter(windows=((2, 5.0),), latency_compensation=0.0)
+        limiter.wait()
+        limiter.wait()
+
+        class StopSleep(Exception):
+            pass
+
+        seen = []
+        with mock.patch.object(wa.time, "sleep", side_effect=StopSleep):
+            with self.assertRaises(StopSleep):
+                limiter.wait(lambda delay, blockers: seen.append((delay, blockers)))
+        self.assertEqual(len(seen), 1)
+        self.assertGreater(seen[0][0], 0)
+        self.assertEqual(seen[0][1], [(2, 5.0)])
+
+    def test_lookup_progress_explains_search_fetch_and_calculation(self) -> None:
+        rates = PriceDisplayTests._rates()
+        stats = wa.parse_waystone_text(
+            (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8"))
+        seen: list[str] = []
+
+        class StubHttp:
+            def search(self, payload, progress=None):
+                return {"total": 123, "id": "q1", "result": ["r1", "r2"]}
+
+            def fetch(self, ids, query_id, progress=None):
+                return [
+                    {"listing": {"price": {"amount": 1.0, "currency": "chaos"}}},
+                    {"listing": {"price": {"amount": 2.0, "currency": "chaos"}}},
+                ]
+
+        wa.lookup_waystone(stats, rates=rates, http=StubHttp(), progress=seen.append)
+        self.assertTrue(any("搜索到 123 笔挂单" in m and "前 2 笔" in m for m in seen))
+        self.assertTrue(any("取价完成" in m and "计算参考价" in m for m in seen))
 
 
 class WaystoneParserTests(unittest.TestCase):
@@ -290,14 +373,14 @@ Can be used in a Map Device, allowing you to enter a Map. Waystones can only be 
         with self.assertRaises(wa.WaystoneParseError):
             wa.parse_waystone_text("Item Class: Body Armours\nRarity: Rare\nfoo\n")
 
-    def test_payload_uses_seven_numbers_min_only(self) -> None:
+    def test_payload_uses_exact_tier_and_min_only_other_numbers(self) -> None:
         st = wa.WaystoneStats(tier=15, mod_count=8, pack_size=9,
                               monster_effectiveness=44, item_rarity=37,
                               drop_chance=125, monster_rarity=23, revives=0,
                               mod_count_is_exact=True)
         q = wa.build_search_payload(st)["query"]
         mf = q["filters"]["map_filters"]["filters"]
-        self.assertEqual(mf["map_tier"], {"min": 15})
+        self.assertEqual(mf["map_tier"], {"min": 15, "max": 15})
         self.assertEqual(mf["map_packsize"], {"min": 9})
         self.assertEqual(mf["map_magic_monsters"], {"min": 44})
         self.assertEqual(mf["map_iir"], {"min": 37})
@@ -305,8 +388,9 @@ Can be used in a Map Device, allowing you to enter a Map. Waystones can only be 
         self.assertEqual(mf["map_rare_monsters"], {"min": 23})
         # Revives is no longer a Trade2 query field (even though the sample has 0).
         self.assertNotIn("map_revives", mf)
-        for field in mf.values():
-            self.assertNotIn("max", field)
+        for field_id, field in mf.items():
+            if field_id != "map_tier":
+                self.assertNotIn("max", field)
         self.assertEqual(q["filters"]["type_filters"]["filters"]["category"], {"option": "map.waystone"})
         self.assertEqual(q["stats"][0]["filters"][0]["id"], "pseudo.pseudo_number_of_affix_mods")
         self.assertEqual(q["stats"][0]["filters"][0]["value"], {"min": 8})

@@ -5,6 +5,7 @@ exercise the drawn controls with Tk events and verify layout/state feedback.
 """
 from __future__ import annotations
 
+import os
 import sys
 import tkinter as tk
 import unittest
@@ -61,6 +62,13 @@ class PaletteContrastTests(unittest.TestCase):
 class RedesignedUiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        cls.hotkey_config_file = Path(__file__).parent / f"_hotkeys_test_ui_{os.getpid()}.json"
+        for leftover in (cls.hotkey_config_file,
+                         cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp")):
+            leftover.unlink(missing_ok=True)
+        cls.hotkey_env = mock.patch.dict(
+            os.environ, {"WAYSTONE_OVERLAY_HOTKEYS": str(cls.hotkey_config_file)})
+        cls.hotkey_env.start()
         cls.patch = mock.patch.object(hotkeys.GlobalHotkey, "start", autospec=True,
                                       return_value=True)
         cls.patch.start()
@@ -77,6 +85,10 @@ class RedesignedUiTests(unittest.TestCase):
             cls.app.close()
         finally:
             cls.patch.stop()
+            cls.hotkey_env.stop()
+            for leftover in (cls.hotkey_config_file,
+                             cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp")):
+                leftover.unlink(missing_ok=True)
 
     @staticmethod
     def click(widget: tk.Canvas) -> None:
@@ -85,9 +97,47 @@ class RedesignedUiTests(unittest.TestCase):
         # process the queued Tk events without relying on a private method
         tk._default_root.update()
 
+    def test_hotkeys_are_configurable_and_saved(self) -> None:
+        root, app = self.root, self.app
+        self.assertEqual(app.hotkey_bindings, hotkeys.DEFAULT_BINDINGS)
+        self.assertEqual(app.lookup_btn._hint, "F8")
+        self.assertEqual(app.clear_btn._hint, "F10")
+        self.assertEqual(app.scan_point_key_pills["start"]._text, "F5")
+        self.assertEqual(app.scan_start_btn._hint, "F11")
+        self.assertIn("F5 / F6 / F7", app.scan_hotkey_hint_var.get())
+
+        app._open_hotkey_settings()
+        root.update()
+        try:
+            self.assertIsNotNone(app._hotkey_window)
+            self.assertTrue(app._hotkey_window.winfo_exists())
+            self.assertEqual(app._hotkey_vars["query"].get(), "F8")
+            app._hotkey_vars["query"].set("ctrl+f8")
+            app._hotkey_vars["scan"].set("Ctrl+Shift+S")
+            app._save_hotkey_dialog()
+            root.update()
+            self.assertIsNone(app._hotkey_window)
+            self.assertEqual(app.hotkey_bindings["query"], "Ctrl+F8")
+            self.assertEqual(app.hotkey_bindings["scan"], "Ctrl+Shift+S")
+            self.assertEqual(app.lookup_btn._hint, "Ctrl+F8")
+            self.assertEqual(app.scan_start_btn._hint, "Ctrl+Shift+S")
+            self.assertIn("Ctrl+Shift+S 开始", app.scan_hotkey_hint_var.get())
+            saved = hotkeys.load_bindings(app.hotkey_config_path)
+            self.assertEqual(saved["query"], "Ctrl+F8")
+            self.assertEqual(saved["scan"], "Ctrl+Shift+S")
+        finally:
+            err = app._apply_hotkey_bindings(dict(hotkeys.DEFAULT_BINDINGS))
+            root.update()
+            self.assertIsNone(err)
+        self.assertEqual(app.hotkey_bindings, hotkeys.DEFAULT_BINDINGS)
+        self.assertEqual(app.lookup_btn._hint, "F8")
+        self.assertEqual(app.scan_start_btn._hint, "F11")
+        self.assertLessEqual(root.winfo_width(), 490)
+        app.status_var.set("就绪")  # leave the shared app in its initial state
+
     def test_redesigned_ui_flow(self) -> None:
         root, app = self.root, self.app
-        self.assertEqual(root.title(), "换界石悬浮查价 v0.4.6")
+        self.assertEqual(root.title(), "换界石悬浮查价 v0.4.7")
         self.assertFalse(hasattr(app, "_scan_expanded"))
         self.assertFalse(hasattr(app, "scan_toggle_btn"))
         self.assertEqual(app.scan_details.winfo_manager(), "pack")

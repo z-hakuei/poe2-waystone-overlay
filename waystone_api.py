@@ -16,7 +16,7 @@ import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
 from statistics import median
-from typing import Any
+from typing import Any, Callable
 
 LEAGUE = "Conquerors of Wraeclast"
 TRADE_API = "https://www.pathofexile.com/api/trade2"
@@ -67,9 +67,9 @@ def _open_url(req: urllib.request.Request, timeout: float) -> Any:
 # Before the first Trade2 response reveals the server rules, stay deliberately
 # conservative (ExileAppraiser/Awakened PoE Trade also start at 1 request / 5s).
 DEFAULT_RATE_WINDOWS: tuple[tuple[int, float], ...] = ((1, 5.0),)
-# ExileAppraiser's default `apiLatencySeconds`: pad every server window by 2s
-# to avoid hitting the boundary because of latency / clock skew.
-DEFAULT_LATENCY_COMPENSATION = 2.0
+# ExileAppraiser defaults to 2s.  The 2026-12-31 12:32 log still hit a
+# boundary 429 after exactly 15 successes in a 60s window, so use 3s here.
+DEFAULT_LATENCY_COMPENSATION = 3.0
 MAX_429_RETRY_AFTER = 60.0
 
 
@@ -325,15 +325,18 @@ def parse_waystone_text(text: str) -> WaystoneStats:
 def build_search_payload(stats: WaystoneStats) -> dict[str, Any]:
     """Build the official Trade2 search payload using ONLY the requested numeric fields.
 
-    Per user request, every numeric filter gets a **minimum only** (no max /
-    equality constraint).  Filters: tier, mod count, pack size, Monster Rarity,
-    Monster Effectiveness, Item Rarity and Waystone Drop Chance.
+    Per user request, ``map_tier`` is an **exact match** (min == max == tier);
+    every other numeric filter gets a **minimum only** (no max constraint).
+    Filters: tier, mod count, pack size, Monster Rarity, Monster Effectiveness,
+    Item Rarity and Waystone Drop Chance.
 
     * ``map_revives`` (可用的復活數) is intentionally NOT queried any more.
     * A property missing from the copied item text is None and its filter is
       omitted entirely -- it is never replaced with a 0 minimum.
     """
-    map_filters: dict[str, dict[str, int]] = {"map_tier": {"min": stats.tier}}
+    map_filters: dict[str, dict[str, int]] = {
+        "map_tier": {"min": stats.tier, "max": stats.tier},
+    }
     optional_filters = (
         ("map_packsize", stats.pack_size),
         ("map_magic_monsters", stats.monster_effectiveness),
@@ -403,7 +406,7 @@ class RateLimiter:
 
     Before the first response it falls back to 1 request / 5s.  Every response
     updates the rules from ``X-Rate-Limit-*`` (separately for search and fetch),
-    adds a 2s latency cushion to each window, and bumps our local usage up to
+    adds a 3s latency cushion to each window, and bumps our local usage up to
     the server-reported state when other clients/browser tabs share the IP.
     This is the same approach used by ExileAppraiser (and Awakened PoE Trade).
     """
@@ -433,21 +436,28 @@ class RateLimiter:
             updated.append(_RateWindow(limit, window, times))
         self._windows = updated
 
-    def wait(self) -> float:
+    def wait(self, on_wait: Callable[[float, list[tuple[int, float]]], None] | None = None) -> float:
         total_slept = 0.0
         while True:
             now = time.monotonic()
             delay = 0.0
+            blockers: list[tuple[int, float]] = []
             for rule in self._windows:
                 while rule.times and now - rule.times[0] >= rule.window:
                     rule.times.popleft()
                 if len(rule.times) >= rule.limit:
                     delay = max(delay, rule.times[-rule.limit] + rule.window - now + 0.15)
+                    blockers.append((rule.limit, max(1, int(round(rule.window - self.latency_compensation)))))
             if delay <= 0:
                 stamp = time.monotonic()
                 for rule in self._windows:
                     rule.times.append(stamp)
                 return total_slept
+            if on_wait is not None:
+                try:
+                    on_wait(delay, blockers)
+                except Exception:
+                    pass
             time.sleep(delay)
             total_slept += delay
 
@@ -474,13 +484,31 @@ class Trade2Http:
         # later _request waits for this UTC-independent monotonic deadline.
         self.cooldown_until = 0.0
 
-    def _request(self, url: str, *, data: bytes | None = None, limiter: RateLimiter) -> Any:
+    def _request(self, url: str, *, data: bytes | None = None, limiter: RateLimiter,
+                 stage: str = "请求", progress: Callable[[str], None] | None = None) -> Any:
+        def announce(message: str) -> None:
+            if progress is not None:
+                try:
+                    progress(message)
+                except Exception:
+                    pass
+
         remaining = self.cooldown_until - time.monotonic()
         if remaining > 0:
+            announce(f"限流冷却：约 {math.ceil(remaining)} 秒后自动重试{stage}…")
             time.sleep(remaining)
-        limiter.wait()
+
+        def on_wait(delay: float, blockers: list[tuple[int, float]]) -> None:
+            rules = "、".join(f"{limit} 次/{window} 秒" for limit, window in blockers[:2])
+            if rules:
+                announce(f"等待{stage}配额：{rules}的限制窗口已满，约 {math.ceil(delay)} 秒后继续…")
+            else:
+                announce(f"等待{stage}配额：约 {math.ceil(delay)} 秒后继续…")
+
+        limiter.wait(on_wait)
         retried_429 = False
         while True:
+            announce(f"正在发送{stage}请求…")
             headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
             if data is not None:
                 headers["Content-Type"] = "application/json"
@@ -507,6 +535,7 @@ class Trade2Http:
                     self.cooldown_until = max(self.cooldown_until, time.monotonic() + wait_s)
                     if not retried_429 and wait_s <= MAX_429_RETRY_AFTER:
                         # Retry-After is authoritative here; do not call wait() again.
+                        announce(f"HTTP 429：等待 {math.ceil(wait_s)} 秒后重试{stage}…")
                         time.sleep(wait_s + 0.25)
                         retried_429 = True
                         continue
@@ -530,15 +559,18 @@ class Trade2Http:
             except json.JSONDecodeError as exc:
                 raise TradeApiError("Trade2 返回不是 JSON（可能被 Cloudflare 验证挡住）") from exc
 
-    def search(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def search(self, payload: dict[str, Any],
+               progress: Callable[[str], None] | None = None) -> dict[str, Any]:
         url = f"{TRADE_API}/search/poe2/{urllib.parse.quote(self.league, safe='')}"
-        return self._request(url, data=json.dumps(payload).encode("utf-8"), limiter=self.search_limiter)
+        return self._request(url, data=json.dumps(payload).encode("utf-8"),
+                             limiter=self.search_limiter, stage="搜索", progress=progress)
 
-    def fetch(self, ids: list[str], query_id: str) -> list[dict[str, Any]]:
+    def fetch(self, ids: list[str], query_id: str,
+              progress: Callable[[str], None] | None = None) -> list[dict[str, Any]]:
         if not ids:
             return []
         url = f"{TRADE_API}/fetch/{','.join(ids)}?realm=poe2&query={urllib.parse.quote(query_id, safe='')}"
-        data = self._request(url, limiter=self.fetch_limiter)
+        data = self._request(url, limiter=self.fetch_limiter, stage="取价", progress=progress)
         return [row for row in (data.get("result") or []) if isinstance(row, dict)]
 
 
@@ -662,7 +694,7 @@ def summarize_listings(entries: list[dict[str, Any]], rates: CurrencyRates) -> l
 @dataclass
 class PriceLookupResult:
     stats: WaystoneStats
-    mode: str  # "min" (minimum-only filters) or "none"
+    mode: str  # "min" (exact tier + minimum-only other filters) or "none"
     total: int
     sample_size: int
     median_chaos: float | None
@@ -682,23 +714,31 @@ def lookup_waystone(
     rates: CurrencyRates | None = None,
     http: Trade2Http | None = None,
     max_summary: int = 10,
+    progress: Callable[[str], None] | None = None,
 ) -> PriceLookupResult:
-    """Search with minimum-only numeric filters (no equality / no relaxation pass)."""
+    """Search with exact map tier and minimum-only other numeric filters."""
     http = http or Trade2Http(league=league)
     rates = rates or CurrencyRates(league=league)
 
     payload = build_search_payload(stats)
-    resp = http.search(payload)
+    resp = http.search(payload, progress=progress)
     total = int(resp.get("total") or 0)
     qid = str(resp.get("id") or "")
     ids = [str(x) for x in (resp.get("result") or [])][:max_summary]
-    rows = http.fetch(ids, qid) if ids else []
+    if ids:
+        if progress is not None:
+            progress(f"搜索到 {total} 笔挂单，正在读取前 {len(ids)} 笔价格…")
+        rows = http.fetch(ids, qid, progress=progress)
+    else:
+        rows = []
     url = f"https://www.pathofexile.com/trade2/search/poe2/{urllib.parse.quote(league, safe='')}/{qid}" if qid else None
     if total == 0:
         return PriceLookupResult(stats=stats, mode="none", total=0, sample_size=0,
                                  median_chaos=None, min_chaos=None, min_label=None,
                                  listings=[], trade_url=url)
 
+    if progress is not None:
+        progress("取价完成，正在计算参考价…")
     listings = summarize_listings(rows, rates)
     chaos_vals = sorted(x["chaos"] for x in listings if x.get("chaos") is not None)
     med = median(chaos_vals) if chaos_vals else None
