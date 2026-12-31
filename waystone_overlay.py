@@ -2,7 +2,7 @@
 
 Workflow:
   1. 单图：鼠标指着一颗换界石按 Ctrl+C → 剪贴板变化 → 查价 → 价格牌。
-  2. 批量（默认键，可在「热键设置」改）：F5=起点(左上)，F6=第一列终点(左下)，
+  2. 批量（默认键，可在「设置」改）：F5=起点(左上)，F6=第一列终点(左下)，
      F7=最后列终点(右下)，F11 开始扫描；
      自动按 上→下、左→右(列优先) 移动鼠标并发送 Ctrl+Alt+C 复制每格，
      查价后把小额价格牌标在每个格子中心偏下。
@@ -28,11 +28,12 @@ from pathlib import Path
 from typing import Any
 
 import hotkeys
+import trade_auth
 import waystone_api as wa
 import waystone_input as winput
 import waystone_ui as wui
 
-APP_VERSION = "v0.4.7"
+APP_VERSION = "v0.4.8"
 APP_TITLE = f"换界石悬浮查价 {APP_VERSION}"
 CACHE_TTL = 300.0
 POLL_MS = 160
@@ -60,6 +61,15 @@ def hotkey_config_path() -> Path:
         return Path(override)
     base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WaystoneOverlay"
     return base / "hotkeys.json"
+
+
+def session_config_path() -> Path:
+    """DPAPI-encrypted POESESSID; WAYSTONE_OVERLAY_SESSION isolates tests."""
+    override = os.environ.get("WAYSTONE_OVERLAY_SESSION")
+    if override:
+        return Path(override)
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WaystoneOverlay"
+    return base / "poesessid.dat"
 
 
 # Windows extended window style constants
@@ -477,9 +487,10 @@ class CompactMarker:
 # ---------------------------------------------------------------------------
 
 class LookupWorker:
-    def __init__(self) -> None:
+    def __init__(self, poesessid: str | None = None) -> None:
         self.jobs: queue.Queue = queue.Queue()
         self.results: queue.Queue = queue.Queue()
+        self.poesessid = poesessid
         self.thread = threading.Thread(target=self._run, name="WaystoneLookupWorker", daemon=True)
         self.thread.start()
 
@@ -488,7 +499,7 @@ class LookupWorker:
 
     def _run(self) -> None:
         rates = wa.CurrencyRates(wa.LEAGUE)
-        http = wa.Trade2Http(league=wa.LEAGUE)
+        http = wa.Trade2Http(league=wa.LEAGUE, cookie_provider=lambda: self.poesessid)
         while True:
             rid, stats = self.jobs.get()
             limit_retries = 0
@@ -562,9 +573,11 @@ class WaystoneOverlayApp:
         self._pinned = False
         self.hotkey_config_path = hotkey_config_path()
         self.hotkey_bindings = hotkeys.load_bindings(self.hotkey_config_path)
+        self.session_path = session_config_path()
+        self.poesessid = trade_auth.load_poesessid(self.session_path)
         self._hotkey_window: tk.Toplevel | None = None
 
-        self.worker = LookupWorker()
+        self.worker = LookupWorker(self.poesessid)
         self._build_ui()
         self._start_hotkeys()
         self.root.report_callback_exception = self._tk_callback_exception
@@ -674,7 +687,7 @@ class WaystoneOverlayApp:
                                               scale=s, kind="primary", height=32,
                                               pad_x=15, bold=True)
         self.topmost_btn.pack(side="left", padx=(px(4), 0))
-        self.hotkey_btn = wui.RoundedButton(actions, "热键设置", self._open_hotkey_settings,
+        self.hotkey_btn = wui.RoundedButton(actions, "设置", self._open_hotkey_settings,
                                              scale=s, kind="primary", height=32,
                                              pad_x=10, bold=True)
         self.hotkey_btn.pack(side="left", padx=(px(4), 0))
@@ -1704,7 +1717,7 @@ class WaystoneOverlayApp:
             if not results.get(action)
         ]
         if parts:
-            self.status_var.set("；".join(parts) + "；可在「热键设置」改键。")
+            self.status_var.set("；".join(parts) + "；可在「设置」改键。")
         return parts
 
     def _apply_hotkey_bindings(self, values: dict[str, str]) -> str | None:
@@ -1739,7 +1752,7 @@ class WaystoneOverlayApp:
         px = lambda v: int(round(v * s))  # noqa: E731
         win = tk.Toplevel(self.root)
         self._hotkey_window = win
-        win.title("热键设置 — 换界石悬浮查价")
+        win.title("设置 — 换界石悬浮查价")
         win.configure(bg=wui.BG)
         win.resizable(False, False)
         win.transient(self.root)
@@ -1798,6 +1811,80 @@ class WaystoneOverlayApp:
         tk.Label(body, text="修改会立即重新注册全部热键，并保存到：" + str(self.hotkey_config_path),
                  bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
                  justify="left", wraplength=px(390)).pack(anchor="w", pady=(px(8), 0))
+        wui.hairline(body, wui.BORDER, s).pack(fill="x", pady=(px(12), px(8)))
+        tk.Label(body, text="交易站登录", bg=wui.BG, fg=wui.TEXT,
+                 font=(wui.FONT_UI, 12, "bold")).pack(anchor="w")
+        self._login_status_var = tk.StringVar(value=self._login_status_text())
+        tk.Label(body, textvariable=self._login_status_var, bg=wui.BG, fg=wui.TEXT_SOFT,
+                 font=(wui.FONT_UI, 9, "bold"), anchor="w").pack(anchor="w", pady=(px(2), 0))
+        tk.Label(body,
+                 text="登录后 Trade2 对你查询的复杂度上限会提高。点「打开登录页」在浏览器登录 PoE 账号，"
+                      "按 F12 → Application → Cookies → 复制 POESESSID 的值，"
+                      "回来点「从剪贴板保存」。只需复制 POESESSID 的值，不要把密码告诉任何人。",
+                 bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w", justify="left",
+                 wraplength=px(390)).pack(anchor="w", pady=(px(2), px(5)))
+        login_buttons = tk.Frame(body, bg=wui.BG)
+        login_buttons.pack(fill="x")
+        wui.RoundedButton(login_buttons, "打开登录页", self._open_login_page, scale=s,
+                          kind="primary", height=30, pad_x=12, bold=True).pack(side="left")
+        wui.RoundedButton(login_buttons, "从剪贴板保存", self._save_poesessid_from_clipboard,
+                          scale=s, kind="primary", height=30, pad_x=12, bold=True).pack(
+                              side="left", padx=(px(4), 0))
+        wui.RoundedButton(login_buttons, "清除登录", self._clear_poesessid, scale=s,
+                          kind="secondary", height=30, pad_x=12).pack(
+                              side="left", padx=(px(4), 0))
+
+    def _login_status_text(self) -> str:
+        if self.poesessid:
+            return "已保存 POESESSID：查价会带登录态（比未登录上限高）。"
+        return "未登录：匿名查询；复杂条件可能被 Trade2 以 Query is too complex 拒绝。"
+
+    def _refresh_login_status(self) -> None:
+        try:
+            self._login_status_var.set(self._login_status_text())
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _open_login_page(self) -> None:
+        # Logging in with the system browser is fine; the user copies the
+        # resulting POESESSID cookie value and imports it with the next button.
+        url = "https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast"
+        try:
+            webbrowser.open(url)
+            self.status_var.set("已打开交易站：登录后按 F12 → Application → Cookies → 复制 POESESSID 的值。")
+        except Exception as exc:
+            self.status_var.set(f"打不开浏览器：{exc}")
+
+    def _save_poesessid_from_clipboard(self) -> None:
+        raw = read_clipboard_text()
+        token = trade_auth.extract_poesessid(raw)
+        if token is None:
+            text = "剪贴板里没有有效的 POESESSID：要复制 16 位以上的值，或包含 POESESSID=… 的 Cookie 行。"
+            try:
+                self._login_status_var.set(text)
+            except (AttributeError, tk.TclError):
+                pass
+            self.status_var.set(text)
+            return
+        self.poesessid = token
+        self.worker.poesessid = token
+        try:
+            trade_auth.save_poesessid(self.session_path, token)
+            place = "已用 Windows DPAPI 加密保存"
+        except Exception as exc:
+            place = f"本次运行生效，但保存失败：{exc}"
+        self._refresh_login_status()
+        self.status_var.set(f"交易站登录凭证已更新（{place}），下一次查价会带上登录态。")
+        _log("poesessid updated from clipboard; stored with DPAPI" if "失败" not in place
+             else f"poesessid updated in memory; store failed")
+
+    def _clear_poesessid(self) -> None:
+        self.poesessid = None
+        self.worker.poesessid = None
+        trade_auth.clear_poesessid(self.session_path)
+        self._refresh_login_status()
+        self.status_var.set("已清除交易站登录凭证，改回匿名查询。")
+        _log("poesessid cleared")
 
     def _save_hotkey_dialog(self) -> None:
         values = {action: var.get() for action, var in self._hotkey_vars.items()}

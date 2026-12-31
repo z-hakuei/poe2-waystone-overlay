@@ -90,6 +90,10 @@ class TradeRateLimitError(TradeApiError):
         self.policy = policy
 
 
+class TradeQueryTooComplexError(TradeApiError):
+    """Trade2 answered 400 Query is too complex; logging in raises the limit."""
+
+
 @dataclass
 class WaystoneStats:
     tier: int
@@ -473,13 +477,19 @@ def _retry_after_seconds(headers: dict[str, str]) -> float:
 
 
 class Trade2Http:
-    def __init__(self, league: str = LEAGUE, limiter: RateLimiter | None = None) -> None:
+    def __init__(self, league: str = LEAGUE, limiter: RateLimiter | None = None,
+                 poesessid: str | None = None,
+                 cookie_provider: Callable[[], str | None] | None = None) -> None:
         self.league = league
         # Search and fetch have different server limit policies in Trade2.
         self.search_limiter = limiter or RateLimiter()
         self.fetch_limiter = RateLimiter()
         self.limiter = self.search_limiter  # backwards-compatible alias for callers/tests
         self.last_headers: dict[str, str] = {}
+        # Optional logged-in POESESSID.  Logged-in Trade2 requests have a higher
+        # query-complexity limit than anonymous requests (Dec 2026 change).
+        self.poesessid = poesessid
+        self.cookie_provider = cookie_provider
         # A 429 applies to the whole queue, not just the one request.  Every
         # later _request waits for this UTC-independent monotonic deadline.
         self.cooldown_until = 0.0
@@ -512,6 +522,10 @@ class Trade2Http:
             headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
             if data is not None:
                 headers["Content-Type"] = "application/json"
+            token = self.cookie_provider() if self.cookie_provider is not None else self.poesessid
+            token = str(token).strip() if token else ""
+            if token:
+                headers["Cookie"] = f"POESESSID={token}"
             req = urllib.request.Request(url, data=data, headers=headers,
                                          method="POST" if data is not None else "GET")
             try:
@@ -552,6 +566,14 @@ class Trade2Http:
                         message = f"{label}：重试后仍未解除，服务器要求再等约 {secs} 秒，已暂停排队，稍后自动重试。"
                     raise TradeRateLimitError(message, wait_s, policy) from exc
                 if status == 400:
+                    if "query is too complex" in body.lower():
+                        if token:
+                            hint = ("登录可能已过期。请到「设置」→「交易站登录」重新登录，"
+                                    "再按 F8 重试。")
+                        else:
+                            hint = ("未登录查询上限较低。请到「设置」→「交易站登录」"
+                                    "登录 PoE 账号，再按 F8 重试。")
+                        raise TradeQueryTooComplexError(f"Query is too complex：{hint}") from exc
                     raise TradeApiError(f"Trade2 拒绝了查询 (400): {body[:200]}") from exc
                 raise TradeApiError(f"Trade2 HTTP {status}: {body[:200]}") from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:

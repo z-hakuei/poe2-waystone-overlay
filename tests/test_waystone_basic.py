@@ -1,6 +1,7 @@
 """Offline checks for the waystone clipboard parser and Trade2 payload builder."""
 from __future__ import annotations
 
+import io
 import sys
 import time
 import unittest
@@ -11,6 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hotkeys  # noqa: E402
+import trade_auth  # noqa: E402
 import waystone_api as wa  # noqa: E402
 
 
@@ -272,6 +274,74 @@ class ProgressFeedbackTests(unittest.TestCase):
         wa.lookup_waystone(stats, rates=rates, http=StubHttp(), progress=seen.append)
         self.assertTrue(any("搜索到 123 笔挂单" in m and "前 2 笔" in m for m in seen))
         self.assertTrue(any("取价完成" in m and "计算参考价" in m for m in seen))
+
+
+class TradeLoginTests(unittest.TestCase):
+    TOKEN = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+    def test_extract_poesessid_from_valid_formats(self) -> None:
+        self.assertEqual(trade_auth.extract_poesessid(self.TOKEN), self.TOKEN)
+        self.assertEqual(trade_auth.extract_poesessid(
+            "foo=1; POESESSID=" + self.TOKEN + "; bar=2"), self.TOKEN)
+        self.assertEqual(trade_auth.extract_poesessid(
+            '{"POESESSID": "' + self.TOKEN + '"}'), self.TOKEN)
+        self.assertIsNone(trade_auth.extract_poesessid("not a cookie"))
+
+    def test_dpapi_roundtrip_does_not_store_plaintext(self) -> None:
+        path = Path(__file__).parent / "_poesessid_test.dat"
+        try:
+            trade_auth.save_poesessid(path, self.TOKEN)
+            self.assertNotIn(self.TOKEN, path.read_text(encoding="utf-8"))
+            self.assertEqual(trade_auth.load_poesessid(path), self.TOKEN)
+            path.write_text("broken", encoding="utf-8")
+            self.assertIsNone(trade_auth.load_poesessid(path))
+        finally:
+            trade_auth.clear_poesessid(path)
+
+    def test_request_carries_poesessid_cookie_when_logged_in(self) -> None:
+        class HeaderBag:
+            def items(self):
+                return {"content-type": "application/json"}.items()
+
+        class FakeResponse:
+            def __init__(self):
+                self.headers = HeaderBag()
+                self.body = b'{"total": 0, "id": "", "result": []}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self.body
+
+        captured = {}
+
+        def fake_open(request, timeout):
+            captured["request"] = request
+            return FakeResponse()
+
+        with mock.patch.object(wa, "_open_url", side_effect=fake_open):
+            http = wa.Trade2Http(poesessid=self.TOKEN)
+            http.search({})
+        headers = {k.lower(): v for k, v in captured["request"].header_items()}
+        self.assertEqual(headers.get("cookie"), "POESESSID=" + self.TOKEN)
+
+    def test_too_complex_error_asks_for_login(self) -> None:
+        class ErrorHeaders:
+            def items(self):
+                return {"content-type": "application/json"}.items()
+
+        body = b'{"error":{"code":2,"message":"Query is too complex. Logging in will increase this limit."}}'
+        err = urllib.error.HTTPError(
+            "https://example.invalid/search", 400, "Bad Request", ErrorHeaders(), io.BytesIO(body))
+        with mock.patch.object(wa, "_open_url", side_effect=err):
+            with self.assertRaises(wa.TradeQueryTooComplexError) as caught:
+                wa.Trade2Http().search({})
+        self.assertIn("未登录查询上限较低", str(caught.exception))
+        self.assertIn("交易站登录", str(caught.exception))
 
 
 class WaystoneParserTests(unittest.TestCase):

@@ -14,6 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hotkeys  # noqa: E402
+import trade_auth  # noqa: E402
 import waystone_api as wa  # noqa: E402
 import waystone_overlay as wo  # noqa: E402
 import waystone_ui as wui  # noqa: E402
@@ -63,11 +64,14 @@ class RedesignedUiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.hotkey_config_file = Path(__file__).parent / f"_hotkeys_test_ui_{os.getpid()}.json"
+        cls.session_file = Path(__file__).parent / f"_poesessid_test_ui_{os.getpid()}.dat"
         for leftover in (cls.hotkey_config_file,
-                         cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp")):
+                         cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp"),
+                         cls.session_file, cls.session_file.with_name(cls.session_file.name + ".tmp")):
             leftover.unlink(missing_ok=True)
         cls.hotkey_env = mock.patch.dict(
-            os.environ, {"WAYSTONE_OVERLAY_HOTKEYS": str(cls.hotkey_config_file)})
+            os.environ, {"WAYSTONE_OVERLAY_HOTKEYS": str(cls.hotkey_config_file),
+                         "WAYSTONE_OVERLAY_SESSION": str(cls.session_file)})
         cls.hotkey_env.start()
         cls.patch = mock.patch.object(hotkeys.GlobalHotkey, "start", autospec=True,
                                       return_value=True)
@@ -87,7 +91,9 @@ class RedesignedUiTests(unittest.TestCase):
             cls.patch.stop()
             cls.hotkey_env.stop()
             for leftover in (cls.hotkey_config_file,
-                             cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp")):
+                             cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp"),
+                             cls.session_file,
+                             cls.session_file.with_name(cls.session_file.name + ".tmp")):
                 leftover.unlink(missing_ok=True)
 
     @staticmethod
@@ -112,6 +118,16 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertIsNotNone(app._hotkey_window)
             self.assertTrue(app._hotkey_window.winfo_exists())
             self.assertEqual(app._hotkey_vars["query"].get(), "F8")
+            self.assertIn("未登录", app._login_status_var.get())
+            token = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+            with mock.patch.object(wo, "read_clipboard_text",
+                                   return_value="foo=1; POESESSID=" + token + "; bar=2"):
+                app._save_poesessid_from_clipboard()
+            root.update()
+            self.assertEqual(app.poesessid, token)
+            self.assertEqual(app.worker.poesessid, token)
+            self.assertIn("已保存 POESESSID", app._login_status_var.get())
+            self.assertEqual(trade_auth.load_poesessid(app.session_path), token)
             app._hotkey_vars["query"].set("ctrl+f8")
             app._hotkey_vars["scan"].set("Ctrl+Shift+S")
             app._save_hotkey_dialog()
@@ -127,17 +143,20 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(saved["scan"], "Ctrl+Shift+S")
         finally:
             err = app._apply_hotkey_bindings(dict(hotkeys.DEFAULT_BINDINGS))
+            app._clear_poesessid()
             root.update()
             self.assertIsNone(err)
         self.assertEqual(app.hotkey_bindings, hotkeys.DEFAULT_BINDINGS)
         self.assertEqual(app.lookup_btn._hint, "F8")
         self.assertEqual(app.scan_start_btn._hint, "F11")
+        self.assertIsNone(app.poesessid)
+        self.assertIsNone(app.worker.poesessid)
         self.assertLessEqual(root.winfo_width(), 490)
         app.status_var.set("就绪")  # leave the shared app in its initial state
 
     def test_redesigned_ui_flow(self) -> None:
         root, app = self.root, self.app
-        self.assertEqual(root.title(), "换界石悬浮查价 v0.4.7")
+        self.assertEqual(root.title(), "换界石悬浮查价 v0.4.8")
         self.assertFalse(hasattr(app, "_scan_expanded"))
         self.assertFalse(hasattr(app, "scan_toggle_btn"))
         self.assertEqual(app.scan_details.winfo_manager(), "pack")
