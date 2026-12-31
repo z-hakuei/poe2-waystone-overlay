@@ -46,6 +46,17 @@ class PaletteContrastTests(unittest.TestCase):
         self.assertGreaterEqual(_contrast(wui.FOCUS, wui.SURFACE), 3.0)
         self.assertGreaterEqual(_contrast(wui.GOLD, wui.HERO), 3.0)
 
+    def test_price_unit_colours_are_distinct_and_ordered_d_c_e(self) -> None:
+        self.assertEqual(len({wui.PRICE_D, wui.PRICE_C, wui.PRICE_E}), 3)
+        self.assertEqual(wui.price_color("D"), wui.PRICE_D)
+        self.assertEqual(wui.price_color("c"), wui.PRICE_C)
+        self.assertEqual(wui.price_color("E"), wui.PRICE_E)
+        for colour in (wui.PRICE_D, wui.PRICE_C, wui.PRICE_E):
+            self.assertGreaterEqual(_contrast(colour, wui.HERO), 4.5)
+        # More expensive unit -> brighter / higher-contrast price colour.
+        self.assertGreater(_contrast(wui.PRICE_D, wui.HERO), _contrast(wui.PRICE_C, wui.HERO))
+        self.assertGreater(_contrast(wui.PRICE_C, wui.HERO), _contrast(wui.PRICE_E, wui.HERO))
+
 
 class RedesignedUiTests(unittest.TestCase):
     @classmethod
@@ -76,7 +87,7 @@ class RedesignedUiTests(unittest.TestCase):
 
     def test_redesigned_ui_flow(self) -> None:
         root, app = self.root, self.app
-        self.assertEqual(root.title(), "换界石悬浮查价 v0.4.5")
+        self.assertEqual(root.title(), "换界石悬浮查价 v0.4.6")
         self.assertFalse(hasattr(app, "_scan_expanded"))
         self.assertFalse(hasattr(app, "scan_toggle_btn"))
         self.assertEqual(app.scan_details.winfo_manager(), "pack")
@@ -203,10 +214,26 @@ class RedesignedUiTests(unittest.TestCase):
             stats=stats, mode="min", total=27, sample_size=10, median_chaos=13.3,
             min_chaos=8.0, min_label="8 C", listings=[], trade_url="https://example.invalid/"))
         self.assertEqual(app.result_var.get(), "≈ 13.3 C")
-        self.assertEqual(app.result_label.cget("fg"), wui.GOLD)
-        self.assertEqual(app.result_state_lbl.cget("text"), "参考价 · 混沌石等值")
+        self.assertEqual(app.result_label.cget("fg"), wui.PRICE_C)
+        self.assertEqual(app.result_state_lbl.cget("text"), "参考价 · 挂单中位")
         self.assertIn("最低 8 C", app.result_detail_var.get())
         self.assertIn("共 27 笔", app.result_detail_var.get())
+
+        # Currency units are colour-coded by value: Divine > Chaos > Exalted.
+        app._show_result(wa.PriceLookupResult(
+            stats=stats, mode="min", total=12, sample_size=10, median_chaos=80.0,
+            min_chaos=70.0, min_label="70 C", listings=[], trade_url="https://example.invalid/",
+            median_display="5.1 D", min_display="4.5 D"))
+        self.assertEqual(app.result_var.get(), "≈ 5.1 D")
+        self.assertEqual(app.result_label.cget("fg"), wui.PRICE_D)
+        self.assertIn("最低 4.5 D", app.result_detail_var.get())
+        app._show_result(wa.PriceLookupResult(
+            stats=stats, mode="min", total=12, sample_size=10, median_chaos=0.5,
+            min_chaos=0.4, min_label="0.4 C", listings=[], trade_url="https://example.invalid/",
+            median_display="0.8 E", min_display="0.6 E"))
+        self.assertEqual(app.result_var.get(), "≈ 0.8 E")
+        self.assertEqual(app.result_label.cget("fg"), wui.PRICE_E)
+        self.assertIn("最低 0.6 E", app.result_detail_var.get())
 
         app._show_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=0, sample_size=0, median_chaos=None,
@@ -231,10 +258,28 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertEqual(marker._text, "…")
         marker.set_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=27, sample_size=10, median_chaos=13.3,
-            min_chaos=8.0, min_label="8 C", listings=[]))
+            min_chaos=8.0, min_label="8 C", listings=[], median_display="13.3 C",
+            min_display="8 C"))
         root.update()
         self.assertEqual(marker._text, "13.3")
         self.assertEqual(marker._unit, "C")
+        self.assertEqual(marker._fg, wui.PRICE_C)
+        # The compact badge also colour-codes D / E (same text, different unit).
+        marker.set_result(wa.PriceLookupResult(
+            stats=stats, mode="min", total=5, sample_size=5, median_chaos=80.0,
+            min_chaos=None, min_label=None, listings=[], median_display="5.1 D"))
+        self.assertEqual((marker._text, marker._unit, marker._fg),
+                         ("5.1", "D", wui.PRICE_D))
+        marker.set_result(wa.PriceLookupResult(
+            stats=stats, mode="min", total=5, sample_size=5, median_chaos=0.5,
+            min_chaos=None, min_label=None, listings=[], median_display="0.8 E"))
+        self.assertEqual((marker._text, marker._unit, marker._fg),
+                         ("0.8", "E", wui.PRICE_E))
+        marker.set_result(wa.PriceLookupResult(
+            stats=stats, mode="min", total=27, sample_size=10, median_chaos=13.3,
+            min_chaos=8.0, min_label="8 C", listings=[], median_display="13.3 C",
+            min_display="8 C"))
+        root.update()
         self.assertNotIn("≈", marker._text)
         items = marker.canvas.find_all()
         self.assertGreater(len(items), 2)

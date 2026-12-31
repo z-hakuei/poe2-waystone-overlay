@@ -40,6 +40,18 @@ PRIMARY_HOVER = "#2A6BE8"
 PRIMARY_PRESSED = "#1F5FD6"
 FOCUS = "#8FC4FF"
 
+# Price-unit colours: Divine (highest value) > Chaos > Exalted (lowest value).
+# Brightness/contrast follows the same order on the dark console and the
+# transparent in-game badges.  The letter itself always remains visible too.
+PRICE_D = "#FFE08A"
+PRICE_C = "#8FD1FF"
+PRICE_E = "#79C7A4"
+
+
+def price_color(unit: str) -> str:
+    """Return the colour for a displayed currency unit (D/C/E)."""
+    return {"D": PRICE_D, "C": PRICE_C, "E": PRICE_E}.get(unit.strip().upper(), GOLD)
+
 # Resolved for the current machine in resolve_fonts().
 FONT_UI = "Microsoft YaHei UI"
 FONT_DISPLAY = "Segoe UI Variable Display"

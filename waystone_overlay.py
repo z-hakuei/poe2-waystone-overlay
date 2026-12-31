@@ -31,7 +31,7 @@ import waystone_api as wa
 import waystone_input as winput
 import waystone_ui as wui
 
-APP_VERSION = "v0.4.5"
+APP_VERSION = "v0.4.6"
 APP_TITLE = f"换界石悬浮查价 {APP_VERSION}"
 CACHE_TTL = 300.0
 POLL_MS = 160
@@ -293,20 +293,28 @@ class Marker:
         if res.total <= 0:
             self.set_no_result(stats)
             return
-        if res.median_chaos is not None:
+        if res.median_display is not None:
+            price = f"≈ {res.median_display}"
+            price_fg = wui.price_color(res.median_display.rsplit(" ", 1)[-1])
+        elif res.median_chaos is not None:
             price = f"≈ {wa.compact_number(res.median_chaos)} C"
+            price_fg = wui.price_color("C")
         elif res.listings:
             price = f"≈ {res.listings[len(res.listings)//2]['label']}"
+            price_fg = GOLD
         else:
             price = "价格未知"
+            price_fg = GOLD
         bits = []
-        if res.min_chaos is not None:
+        if res.min_display is not None:
+            bits.append(f"最低 {res.min_display}")
+        elif res.min_chaos is not None:
             bits.append(f"最低 {wa.compact_number(res.min_chaos)} C")
         elif res.min_label:
             bits.append(f"最低 {res.min_label}")
         bits.append(f"{res.total} 笔")
         detail = " · ".join(bits)
-        self._set_text(head=self._head(stats), price=price, detail=detail, price_fg=GOLD)
+        self._set_text(head=self._head(stats), price=price, detail=detail, price_fg=price_fg)
 
     def destroy(self) -> None:
         self.alive = False
@@ -427,8 +435,14 @@ class CompactMarker:
     def set_result(self, res: wa.PriceLookupResult) -> None:
         if res.total <= 0:
             self._set("无匹配", BLUE)
+        elif res.median_display is not None:
+            parts = res.median_display.rsplit(" ", 1)
+            if len(parts) == 2:
+                self._set(parts[0], wui.price_color(parts[1]), unit=parts[1])
+            else:
+                self._set(res.median_display, GOLD)
         elif res.median_chaos is not None:
-            self._set(wa.compact_number(res.median_chaos), GOLD, unit="C")
+            self._set(wa.compact_number(res.median_chaos), wui.price_color("C"), unit="C")
         elif res.listings:
             self._set(res.listings[len(res.listings) // 2]["label"], GOLD)
         elif res.min_label:
@@ -466,11 +480,26 @@ class LookupWorker:
         http = wa.Trade2Http(league=wa.LEAGUE)
         while True:
             rid, stats = self.jobs.get()
-            try:
-                res = wa.lookup_waystone(stats, league=wa.LEAGUE, rates=rates, http=http)
-                self.results.put(("ok", rid, res))
-            except Exception as exc:
-                self.results.put(("err", rid, str(exc)))
+            limit_retries = 0
+            while True:
+                try:
+                    res = wa.lookup_waystone(stats, league=wa.LEAGUE, rates=rates, http=http)
+                    self.results.put(("ok", rid, res))
+                    break
+                except wa.TradeRateLimitError as exc:
+                    # 429 stops the whole queue.  Tell the UI (without clearing
+                    # this marker), wait until the server's cooldown, then retry
+                    # this same lookup once.  http._request also enforces
+                    # cooldown_until, so following queued lookups cannot hammer.
+                    limit_retries += 1
+                    if limit_retries <= 1:
+                        self.results.put(("limit", rid, str(exc)))
+                        continue
+                    self.results.put(("err", rid, str(exc)))
+                    break
+                except Exception as exc:
+                    self.results.put(("err", rid, str(exc)))
+                    break
 
 
 # ---------------------------------------------------------------------------
@@ -881,8 +910,9 @@ class WaystoneOverlayApp:
                 eyebrow, eyebrow_fg = "准备就绪", wui.MUTED
                 big_fg, big_font, detail_fg = wui.TEXT_SOFT, (wui.FONT_UI, 24, "bold"), wui.MUTED
             else:
-                eyebrow, eyebrow_fg = "参考价 · 混沌石等值", wui.GOLD
-                big_fg = wui.GOLD
+                price_fg = wui.price_color(text.rsplit(" ", 1)[-1])
+                eyebrow, eyebrow_fg = "参考价 · 挂单中位", price_fg
+                big_fg = price_fg
                 big_font = (wui.FONT_DISPLAY, 32, "bold")
                 detail_fg = wui.TEXT_SOFT
             self.result_state_lbl.configure(text=eyebrow, fg=eyebrow_fg)
@@ -1463,6 +1493,18 @@ class WaystoneOverlayApp:
         try:
             while True:
                 kind, rid, payload = self.worker.results.get_nowait()
+                if kind == "limit":
+                    if rid not in self.active_lookups:
+                        continue
+                    msg = str(payload)
+                    _log(f"lookup paused rid={rid}: {msg}")
+                    marker = self.active_lookups.get(rid)
+                    if marker is not None and marker.alive:
+                        marker.set_pending()
+                    self.result_var.set("查价中…")
+                    self.result_detail_var.set(msg[:200])
+                    self.status_var.set(msg[:160])
+                    continue
                 marker = self.active_lookups.pop(rid, None)
                 if kind == "ok":
                     res: wa.PriceLookupResult = payload
@@ -1496,9 +1538,13 @@ class WaystoneOverlayApp:
             self.result_var.set("没有匹配的挂单")
             self.result_detail_var.set("没有符合条件的挂单")
             return
-        if res.median_chaos is not None:
-            self.result_var.set(f"≈ {wa.compact_number(res.median_chaos)} C")
-            detail = f"最低 {wa.compact_number(res.min_chaos)} C" if res.min_chaos is not None else ""
+        if res.median_display is not None or res.median_chaos is not None:
+            median_text = res.median_display or f"{wa.compact_number(res.median_chaos)} C"
+            self.result_var.set(f"≈ {median_text}")
+            min_text = res.min_display
+            if min_text is None and res.min_chaos is not None:
+                min_text = f"{wa.compact_number(res.min_chaos)} C"
+            detail = f"最低 {min_text}" if min_text is not None else ""
             if detail:
                 detail += "  ·  "
             detail += f"共 {res.total} 笔"

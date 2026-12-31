@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -119,6 +120,75 @@ class RateLimitHeaderTests(unittest.TestCase):
         http = wa.Trade2Http()
         self.assertIsNot(http.search_limiter, http.fetch_limiter)
         self.assertIs(http.limiter, http.search_limiter)
+
+    def test_long_429_sets_queue_cooldown_and_raises_typed_error(self) -> None:
+        class ErrorHeaders:
+            def items(self):
+                return {
+                    "x-rate-limit-policy": "trade-search-request-limit",
+                    "x-rate-limit-rules": "Ip",
+                    "x-rate-limit-ip": "5:10:60,15:60:300,30:300:1800,300:21600:3600",
+                    "x-rate-limit-ip-state": "5:10:0,15:60:0,30:300:0,30:21600:0",
+                    "retry-after": "600",
+                }.items()
+
+        err = urllib.error.HTTPError(
+            "https://example.invalid/search", 429, "Too Many Requests", ErrorHeaders(), None)
+        http = wa.Trade2Http()
+        before = time.monotonic()
+        with mock.patch.object(wa, "_open_url", side_effect=err):
+            with self.assertRaises(wa.TradeRateLimitError) as caught:
+                http.search({})
+        self.assertGreaterEqual(caught.exception.wait_seconds, 599)
+        self.assertGreaterEqual(http.cooldown_until - before, 599)
+        self.assertIn("搜索限流", str(caught.exception))
+        self.assertIn("自动重试", str(caught.exception))
+
+
+class PriceDisplayTests(unittest.TestCase):
+    @staticmethod
+    def _rates() -> wa.CurrencyRates:
+        rates = wa.CurrencyRates()
+        # 1 E = 0.5 C, 1 D = 10 C (simple fixed test rates).
+        rates.primary_per_unit = {"chaos": 1.0, "exalted": 0.5, "divine": 10.0}
+        rates.fetched_at = 10 ** 30
+        return rates
+
+    def test_under_1c_uses_exalted(self) -> None:
+        rates = self._rates()
+        self.assertEqual(rates.format_chaos_price(0.4), ("0.8", "E"))
+        self.assertEqual(rates.format_chaos_price(0.999999), ("2", "E"))
+
+    def test_1c_through_under_5d_stays_chaos(self) -> None:
+        rates = self._rates()
+        self.assertEqual(rates.format_chaos_price(1.0), ("1", "C"))
+        self.assertEqual(rates.format_chaos_price(49.0), ("49", "C"))
+        self.assertEqual(rates.format_chaos_price(49.9), ("49.9", "C"))
+
+    def test_5d_and_above_uses_divine(self) -> None:
+        rates = self._rates()
+        self.assertEqual(rates.format_chaos_price(50.0), ("5", "D"))
+        self.assertEqual(rates.format_chaos_price(60.0), ("6", "D"))
+        self.assertEqual(rates.format_chaos_price(78.84), ("7.88", "D"))
+
+    def test_price_text_uses_uppercase_e(self) -> None:
+        self.assertEqual(wa.price_text(20, "exalted"), "20 E")
+
+    def test_lookup_attaches_threshold_display_labels(self) -> None:
+        rates = self._rates()
+        stats = wa.parse_waystone_text(
+            (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8"))
+
+        class StubHttp:
+            def search(self, payload):
+                return {"total": 1, "id": "q1", "result": ["r1"]}
+
+            def fetch(self, ids, query_id):
+                return [{"listing": {"price": {"amount": 0.4, "currency": "chaos"}}}]
+
+        res = wa.lookup_waystone(stats, rates=rates, http=StubHttp())
+        self.assertEqual(res.median_display, "0.8 E")
+        self.assertEqual(res.min_display, "0.8 E")
 
 
 class WaystoneParserTests(unittest.TestCase):

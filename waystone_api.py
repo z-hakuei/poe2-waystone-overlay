@@ -81,6 +81,15 @@ class TradeApiError(RuntimeError):
     pass
 
 
+class TradeRateLimitError(TradeApiError):
+    """Trade2 answered HTTP 429 and the server gave a cooldown."""
+
+    def __init__(self, message: str, wait_seconds: float, policy: str = "") -> None:
+        super().__init__(message)
+        self.wait_seconds = max(0.0, float(wait_seconds))
+        self.policy = policy
+
+
 @dataclass
 class WaystoneStats:
     tier: int
@@ -461,8 +470,14 @@ class Trade2Http:
         self.fetch_limiter = RateLimiter()
         self.limiter = self.search_limiter  # backwards-compatible alias for callers/tests
         self.last_headers: dict[str, str] = {}
+        # A 429 applies to the whole queue, not just the one request.  Every
+        # later _request waits for this UTC-independent monotonic deadline.
+        self.cooldown_until = 0.0
 
     def _request(self, url: str, *, data: bytes | None = None, limiter: RateLimiter) -> Any:
+        remaining = self.cooldown_until - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
         limiter.wait()
         retried_429 = False
         while True:
@@ -488,17 +503,25 @@ class Trade2Http:
                 limiter.update_from_headers(hdrs)
                 if status == 429:
                     wait_s = _retry_after_seconds(hdrs)
+                    policy = hdrs.get("x-rate-limit-policy", "")
+                    self.cooldown_until = max(self.cooldown_until, time.monotonic() + wait_s)
                     if not retried_429 and wait_s <= MAX_429_RETRY_AFTER:
                         # Retry-After is authoritative here; do not call wait() again.
                         time.sleep(wait_s + 0.25)
                         retried_429 = True
                         continue
                     secs = int(wait_s + 0.999)
+                    if "search" in policy:
+                        label = "Trade2 搜索限流中（HTTP 429）"
+                    elif "fetch" in policy:
+                        label = "Trade2 取价限流中（HTTP 429）"
+                    else:
+                        label = "Trade2 限流中（HTTP 429）"
                     if wait_s > MAX_429_RETRY_AFTER:
-                        raise TradeApiError(
-                            f"Trade2 限流中（HTTP 429）：服务器要求等待约 {secs} 秒，稍后按 F8 重试。") from exc
-                    raise TradeApiError(
-                        "Trade2 限流中（HTTP 429）：重试后仍未解除，请稍后再按 F8。") from exc
+                        message = f"{label}：服务器要求等待约 {secs} 秒，已暂停排队，稍后自动重试。"
+                    else:
+                        message = f"{label}：重试后仍未解除，服务器要求再等约 {secs} 秒，已暂停排队，稍后自动重试。"
+                    raise TradeRateLimitError(message, wait_s, policy) from exc
                 if status == 400:
                     raise TradeApiError(f"Trade2 拒绝了查询 (400): {body[:200]}") from exc
                 raise TradeApiError(f"Trade2 HTTP {status}: {body[:200]}") from exc
@@ -566,6 +589,31 @@ class CurrencyRates:
             return None
         return amount * rate / chaos
 
+    def format_chaos_price(self, chaos_amount: float) -> tuple[str, str]:
+        """Return (compact number, unit) following the requested thresholds.
+
+        < 1 C  -> Exalted ("E")
+        >= 5 D -> Divine ("D")
+        otherwise Chaos ("C")
+
+        Thresholds use the live poe.ninja cross-rates.  If a needed rate is
+        unavailable, safely fall back to the original many-Chaos formatting.
+        """
+        self.ensure()
+        rates = self.primary_per_unit
+        chaos = rates.get("chaos")
+        if chaos:
+            if chaos_amount < 1.0:
+                exalted = rates.get("exalted")
+                if exalted:
+                    return compact_number(chaos_amount * chaos / exalted), "E"
+            divine = rates.get("divine")
+            if divine:
+                chaos_per_divine = divine / chaos
+                if chaos_amount >= 5.0 * chaos_per_divine:
+                    return compact_number(chaos_amount / chaos_per_divine), "D"
+        return compact_number(chaos_amount), "C"
+
 
 def compact_number(x: float) -> str:
     if x >= 1000:
@@ -581,7 +629,7 @@ def compact_number(x: float) -> str:
 
 def price_text(amount: float, currency: str) -> str:
     symbol = {
-        "chaos": "C", "exalted": "ex", "divine": "D", "mirror": "mirror",
+        "chaos": "C", "exalted": "E", "divine": "D", "mirror": "mirror",
         "alch": "alch", "vaal": "vaal", "regal": "regal", "chance": "chance",
         "transmute": "transmute", "aug": "aug", "annul": "annul",
     }.get(currency, currency)
@@ -623,6 +671,8 @@ class PriceLookupResult:
     listings: list[dict[str, Any]] = field(default_factory=list)
     trade_url: str | None = None
     note: str = ""
+    median_display: str | None = None
+    min_display: str | None = None
 
 
 def lookup_waystone(
@@ -654,9 +704,18 @@ def lookup_waystone(
     med = median(chaos_vals) if chaos_vals else None
     mn = chaos_vals[0] if chaos_vals else None
     min_label = listings[0]["label"] if listings else None
+    median_display = None
+    min_display = None
+    if med is not None:
+        number, unit = rates.format_chaos_price(med)
+        median_display = f"{number} {unit}"
+    if mn is not None:
+        number, unit = rates.format_chaos_price(mn)
+        min_display = f"{number} {unit}"
     return PriceLookupResult(stats=stats, mode="min", total=total, sample_size=len(listings),
                              median_chaos=med, min_chaos=mn, min_label=min_label,
-                             listings=listings, trade_url=url)
+                             listings=listings, trade_url=url,
+                             median_display=median_display, min_display=min_display)
 
 
 if __name__ == "__main__":
