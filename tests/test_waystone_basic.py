@@ -179,6 +179,16 @@ class PriceDisplayTests(unittest.TestCase):
     def test_price_text_uses_uppercase_e(self) -> None:
         self.assertEqual(wa.price_text(20, "exalted"), "20 E")
 
+    def test_suggested_listing_price_is_low_end_quartile(self) -> None:
+        self.assertEqual(
+            wa.suggest_listing_price([12, 10, 11, 10, 12, 11, 12, 11, 12, 12]), 11.0)
+        # A single abnormally cheap listing must not drag the suggestion down.
+        self.assertEqual(
+            wa.suggest_listing_price([1, 100, 100, 100, 100, 100, 100, 100, 100, 100]), 100.0)
+        self.assertEqual(wa.suggest_listing_price([7]), 7)
+        self.assertEqual(wa.suggest_listing_price([10, 20]), 12.5)
+        self.assertIsNone(wa.suggest_listing_price([]))
+
     def test_lookup_attaches_threshold_display_labels(self) -> None:
         rates = self._rates()
         stats = wa.parse_waystone_text(
@@ -194,6 +204,8 @@ class PriceDisplayTests(unittest.TestCase):
         res = wa.lookup_waystone(stats, rates=rates, http=StubHttp())
         self.assertEqual(res.median_display, "0.8 E")
         self.assertEqual(res.min_display, "0.8 E")
+        self.assertEqual(res.suggested_display, "0.8 E")
+        self.assertEqual(res.suggested_chaos, 0.4)
 
 
 class HotkeyConfigTests(unittest.TestCase):

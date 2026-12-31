@@ -227,124 +227,6 @@ def compact_pct(v: float | int | None) -> str:
     return f"{f:.1f}".rstrip("0").rstrip(".") + "%"
 
 
-# ---------------------------------------------------------------------------
-# Floating marker
-# ---------------------------------------------------------------------------
-
-class Marker:
-    """A topmost, click-through price tag tied to a screen coordinate."""
-
-    def __init__(self, app: "WaystoneOverlayApp", anchor: tuple[int, int], stats: wa.WaystoneStats) -> None:
-        self.app = app
-        self.anchor = anchor
-        self.alive = True
-        self.win = tk.Toplevel(app.root)
-        self.win.withdraw()
-        self.win.overrideredirect(True)
-        self.win.attributes("-topmost", True)
-        # Tk needs an explicit layered-window alpha once WS_EX_LAYERED is applied,
-        # otherwise text widgets may paint as an all-black box on Windows.
-        self.win.attributes("-alpha", 0.97)
-        self.win.configure(bg=wui.HERO)
-        scale = float(getattr(app, "_ui_scale", 1.0))
-        px = lambda value: max(1, int(round(value * scale)))  # noqa: E731
-        marker_bg = wui.HERO
-        marker_border = "#3E5873"
-        self.card = tk.Frame(self.win, bg=marker_bg, highlightbackground=marker_border,
-                             highlightcolor=marker_border, highlightthickness=px(1))
-        self.card.pack(padx=0, pady=0)
-        self.head = tk.Label(self.card, text="", bg=marker_bg, fg=FG_DIM,
-                             font=(wui.FONT_UI, 9), anchor="w", justify="left")
-        self.head.pack(anchor="w", padx=px(11), pady=(px(7), 0))
-        self.price = tk.Label(self.card, text="查价中…", bg=marker_bg, fg=GOLD,
-                              font=(wui.FONT_UI, 17, "bold"), anchor="w", justify="left")
-        self.price.pack(anchor="w", padx=px(11), pady=(0, px(1)))
-        self.detail = tk.Label(self.card, text="", bg=marker_bg, fg=FG_DIM,
-                               font=(wui.FONT_UI, 9), anchor="w", justify="left")
-        self.detail.pack(anchor="w", padx=px(11), pady=(0, px(7)))
-        self.set_pending(stats)
-        self.win.update_idletasks()
-        self.win.deiconify()
-        self._place()
-        self.win.update_idletasks()
-        set_clickthrough(self.win)
-
-    def _set_text(self, *, head: str, price: str, detail: str, price_fg: str = GOLD) -> None:
-        if not self.alive:
-            return
-        self.head.configure(text=head)
-        self.price.configure(text=price, fg=price_fg)
-        self.detail.configure(text=detail)
-        self.win.update_idletasks()
-        self._place()
-
-    def _place(self) -> None:
-        if not self.alive:
-            return
-        x, y = self.anchor
-        w = max(1, self.win.winfo_reqwidth())
-        h = max(1, self.win.winfo_reqheight())
-        vx, vy, vw, vh = screen_metrics()
-        # Put the tag just up-right of the cursor; flip/clamp if there is no room.
-        mx = x + 20
-        if mx + w > vx + vw:
-            mx = x - w - 20
-        my = y - 40
-        if my < vy:
-            my = y + 24
-        mx = max(vx, min(mx, vx + vw - w - 4))
-        my = max(vy, min(my, vy + vh - h - 4))
-        self.win.geometry(f"+{int(mx)}+{int(my)}")
-
-    def _head(self, stats: wa.WaystoneStats) -> str:
-        mods = "?" if stats.mod_count is None else str(stats.mod_count)
-        return f"T{stats.tier} · {mods} 词缀 · 效能 {compact_pct(stats.monster_effectiveness)}"
-
-    def set_pending(self, stats: wa.WaystoneStats) -> None:
-        self._set_text(head=self._head(stats), price="查价中…", detail="正在查询 Trade2")
-
-    def set_error(self, message: str) -> None:
-        self._set_text(head=self.head.cget("text"), price="查价失败", detail=message[:70], price_fg=RED)
-
-    def set_no_result(self, stats: wa.WaystoneStats) -> None:
-        self._set_text(head=self._head(stats), price="无匹配挂单", detail="没有符合条件的挂单", price_fg=BLUE)
-
-    def set_result(self, res: wa.PriceLookupResult) -> None:
-        stats = res.stats
-        if res.total <= 0:
-            self.set_no_result(stats)
-            return
-        if res.median_display is not None:
-            price = f"≈ {res.median_display}"
-            price_fg = wui.price_color(res.median_display.rsplit(" ", 1)[-1])
-        elif res.median_chaos is not None:
-            price = f"≈ {wa.compact_number(res.median_chaos)} C"
-            price_fg = wui.price_color("C")
-        elif res.listings:
-            price = f"≈ {res.listings[len(res.listings)//2]['label']}"
-            price_fg = GOLD
-        else:
-            price = "价格未知"
-            price_fg = GOLD
-        bits = []
-        if res.min_display is not None:
-            bits.append(f"最低 {res.min_display}")
-        elif res.min_chaos is not None:
-            bits.append(f"最低 {wa.compact_number(res.min_chaos)} C")
-        elif res.min_label:
-            bits.append(f"最低 {res.min_label}")
-        bits.append(f"{res.total} 笔")
-        detail = " · ".join(bits)
-        self._set_text(head=self._head(stats), price=price, detail=detail, price_fg=price_fg)
-
-    def destroy(self) -> None:
-        self.alive = False
-        try:
-            self.win.destroy()
-        except Exception:
-            pass
-
-
 class CompactMarker:
     """Transparent, text-only price badge for a scanned inventory cell.
 
@@ -456,6 +338,14 @@ class CompactMarker:
     def set_result(self, res: wa.PriceLookupResult) -> None:
         if res.total <= 0:
             self._set("无匹配", BLUE)
+        elif res.suggested_display is not None:
+            parts = res.suggested_display.rsplit(" ", 1)
+            if len(parts) == 2:
+                self._set(parts[0], wui.price_color(parts[1]), unit=parts[1])
+            else:
+                self._set(res.suggested_display, GOLD)
+        elif res.suggested_chaos is not None:
+            self._set(wa.compact_number(res.suggested_chaos), wui.price_color("C"), unit="C")
         elif res.median_display is not None:
             parts = res.median_display.rsplit(" ", 1)
             if len(parts) == 2:
@@ -539,9 +429,8 @@ def make_label(parent: tk.Widget, text: str = "", **kw: Any) -> tk.Label:
 class WaystoneOverlayApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.markers: list[Marker] = []
         self.cache: dict[tuple, tuple[float, wa.PriceLookupResult]] = {}
-        self.active_lookups: dict[int, Marker] = {}
+        self.active_lookups: dict[int, Any] = {}
         self.next_rid = 0
         self.last_result: wa.PriceLookupResult | None = None
         self.last_clip_seq = clipboard_sequence()
@@ -948,7 +837,9 @@ class WaystoneOverlayApp:
                 big_fg, big_font, detail_fg = wui.TEXT_SOFT, (wui.FONT_UI, 24, "bold"), wui.MUTED
             else:
                 price_fg = wui.price_color(text.rsplit(" ", 1)[-1])
-                eyebrow, eyebrow_fg = "参考价 · 挂单中位", price_fg
+                eyebrow = ("建议挂单价 · 低端四分位" if text.startswith("建议")
+                           else "参考价 · 挂单中位")
+                eyebrow_fg = price_fg
                 big_fg = price_fg
                 big_font = (wui.FONT_DISPLAY, 32, "bold")
                 detail_fg = wui.TEXT_SOFT
@@ -1144,7 +1035,8 @@ class WaystoneOverlayApp:
         cached = self.cache.get(key)
         if not force and cached is not None and now - cached[0] < CACHE_TTL:
             res = cached[1]
-            marker.set_result(res)
+            if marker is not None and marker.alive:
+                marker.set_result(res)
             self._show_result(res)
             self.status_var.set(f"{source}：使用 {int(now - cached[0])} 秒前的缓存结果。")
             return
@@ -1171,16 +1063,17 @@ class WaystoneOverlayApp:
         _log(f"parsed {stats.as_dict()}")
         self._show_stats(stats)
 
-        # Ctrl+Alt+C while hovering a previously scanned cell refreshes that
-        # cell's compact badge in place; only fall back to the old single-item
-        # card when the cursor is not over a grid badge.
+        # Any lookup whose cursor is over a scanned cell refreshes that cell's
+        # compact badge in place.  The old standalone card has been removed;
+        # when there is no badge (e.g. after 清除), only the main window shows
+        # the result.
         compact = self._compact_marker_at(anchor)
         if compact is not None:
             compact.set_pending()
             marker: Any = compact
             _log(f"refresh compact marker anchor={anchor} center={compact.cell_center}")
         else:
-            marker = self._marker_for(anchor, stats)
+            marker = None
         self._submit_or_cached(stats, marker, force=force, source=source)
 
     def _show_stats(self, st: wa.WaystoneStats) -> None:
@@ -1504,16 +1397,6 @@ class WaystoneOverlayApp:
         finally:
             self.root.after(100, self._poll_scan_events)
 
-    def _marker_for(self, anchor: tuple[int, int], stats: wa.WaystoneStats) -> Marker:
-        # Reuse the label already near this point (same item) instead of stacking duplicates.
-        for m in self.markers:
-            if m.alive and abs(m.anchor[0] - anchor[0]) <= 18 and abs(m.anchor[1] - anchor[1]) <= 22:
-                m.set_pending(stats)
-                return m
-        m = Marker(self, anchor, stats)
-        self.markers.append(m)
-        return m
-
     def _compact_marker_at(self, anchor: tuple[int, int]) -> CompactMarker | None:
         """Return the live grid badge whose cell contains the cursor, else None.
 
@@ -1563,7 +1446,8 @@ class WaystoneOverlayApp:
                 marker = self.active_lookups.pop(rid, None)
                 if kind == "ok":
                     res: wa.PriceLookupResult = payload
-                    _log(f"lookup done rid={rid} mode={res.mode} total={res.total} median={res.median_chaos} n={res.sample_size}")
+                    _log(f"lookup done rid={rid} mode={res.mode} total={res.total} "
+                         f"median={res.median_chaos} suggest={res.suggested_chaos} n={res.sample_size}")
                     self.last_result = res
                     if marker is not None and marker.alive:
                         marker.set_result(res)
@@ -1593,12 +1477,26 @@ class WaystoneOverlayApp:
             self.result_var.set("没有匹配的挂单")
             self.result_detail_var.set("没有符合条件的挂单")
             return
-        if res.median_display is not None or res.median_chaos is not None:
-            median_text = res.median_display or f"{wa.compact_number(res.median_chaos)} C"
+        median_text = res.median_display
+        if median_text is None and res.median_chaos is not None:
+            median_text = f"{wa.compact_number(res.median_chaos)} C"
+        suggested_text = res.suggested_display
+        if suggested_text is None and res.suggested_chaos is not None:
+            suggested_text = f"{wa.compact_number(res.suggested_chaos)} C"
+        min_text = res.min_display
+        if min_text is None and res.min_chaos is not None:
+            min_text = f"{wa.compact_number(res.min_chaos)} C"
+        if suggested_text is not None:
+            self.result_var.set(f"建议 {suggested_text}")
+            detail_parts = []
+            if min_text is not None:
+                detail_parts.append(f"最低 {min_text}")
+            if median_text is not None:
+                detail_parts.append(f"中位 {median_text}")
+            detail_parts.append(f"共 {res.total} 笔")
+            detail = "  ·  ".join(detail_parts)
+        elif median_text is not None:
             self.result_var.set(f"≈ {median_text}")
-            min_text = res.min_display
-            if min_text is None and res.min_chaos is not None:
-                min_text = f"{wa.compact_number(res.min_chaos)} C"
             detail = f"最低 {min_text}" if min_text is not None else ""
             if detail:
                 detail += "  ·  "
@@ -1628,7 +1526,7 @@ class WaystoneOverlayApp:
 
     def clear_markers(self) -> None:
         was_scanning = self.scan_active
-        _log(f"clear_markers source callback; was_scanning={was_scanning} markers={len(self.markers)} scan_markers={len(self.scan_markers)}")
+        _log(f"clear_markers source callback; was_scanning={was_scanning} scan_markers={len(self.scan_markers)}")
         if was_scanning:
             self.scan_stop.set()
             t = self.scan_thread
@@ -1640,9 +1538,6 @@ class WaystoneOverlayApp:
             self._ui_serial += 1
             self.scan_thread = None
             self.last_clip_seq = clipboard_sequence()
-        for m in self.markers:
-            m.destroy()
-        self.markers.clear()
         for m in self.scan_markers:
             m.destroy()
         self.scan_markers.clear()
@@ -1931,8 +1826,6 @@ class WaystoneOverlayApp:
         try:
             self.scan_stop.set()
             self._stop_hotkeys()
-            for m in self.markers:
-                m.destroy()
             for m in self.scan_markers:
                 m.destroy()
             self.root.destroy()

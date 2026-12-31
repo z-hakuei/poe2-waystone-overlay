@@ -157,6 +157,7 @@ class RedesignedUiTests(unittest.TestCase):
     def test_redesigned_ui_flow(self) -> None:
         root, app = self.root, self.app
         self.assertEqual(root.title(), "换界石悬浮查价 v0.4.8")
+        self.assertFalse(hasattr(app, "markers"))
         self.assertFalse(hasattr(app, "_scan_expanded"))
         self.assertFalse(hasattr(app, "scan_toggle_btn"))
         self.assertEqual(app.scan_details.winfo_manager(), "pack")
@@ -281,26 +282,31 @@ class RedesignedUiTests(unittest.TestCase):
 
         app._show_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=27, sample_size=10, median_chaos=13.3,
-            min_chaos=8.0, min_label="8 C", listings=[], trade_url="https://example.invalid/"))
-        self.assertEqual(app.result_var.get(), "≈ 13.3 C")
+            min_chaos=8.0, min_label="8 C", listings=[], trade_url="https://example.invalid/",
+            median_display="13.3 C", min_display="8 C",
+            suggested_chaos=9.5, suggested_display="9.5 C"))
+        self.assertEqual(app.result_var.get(), "建议 9.5 C")
         self.assertEqual(app.result_label.cget("fg"), wui.PRICE_C)
-        self.assertEqual(app.result_state_lbl.cget("text"), "参考价 · 挂单中位")
+        self.assertEqual(app.result_state_lbl.cget("text"), "建议挂单价 · 低端四分位")
         self.assertIn("最低 8 C", app.result_detail_var.get())
+        self.assertIn("中位 13.3 C", app.result_detail_var.get())
         self.assertIn("共 27 笔", app.result_detail_var.get())
 
         # Currency units are colour-coded by value: Divine > Chaos > Exalted.
         app._show_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=12, sample_size=10, median_chaos=80.0,
             min_chaos=70.0, min_label="70 C", listings=[], trade_url="https://example.invalid/",
-            median_display="5.1 D", min_display="4.5 D"))
-        self.assertEqual(app.result_var.get(), "≈ 5.1 D")
+            median_display="5.1 D", min_display="4.5 D",
+            suggested_chaos=75.0, suggested_display="4.8 D"))
+        self.assertEqual(app.result_var.get(), "建议 4.8 D")
         self.assertEqual(app.result_label.cget("fg"), wui.PRICE_D)
         self.assertIn("最低 4.5 D", app.result_detail_var.get())
         app._show_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=12, sample_size=10, median_chaos=0.5,
             min_chaos=0.4, min_label="0.4 C", listings=[], trade_url="https://example.invalid/",
-            median_display="0.8 E", min_display="0.6 E"))
-        self.assertEqual(app.result_var.get(), "≈ 0.8 E")
+            median_display="0.8 E", min_display="0.6 E",
+            suggested_chaos=0.35, suggested_display="0.7 E"))
+        self.assertEqual(app.result_var.get(), "建议 0.7 E")
         self.assertEqual(app.result_label.cget("fg"), wui.PRICE_E)
         self.assertIn("最低 0.6 E", app.result_detail_var.get())
 
@@ -328,32 +334,34 @@ class RedesignedUiTests(unittest.TestCase):
         marker.set_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=27, sample_size=10, median_chaos=13.3,
             min_chaos=8.0, min_label="8 C", listings=[], median_display="13.3 C",
-            min_display="8 C"))
+            min_display="8 C", suggested_chaos=9.5, suggested_display="9.5 C"))
         root.update()
-        self.assertEqual(marker._text, "13.3")
+        self.assertEqual(marker._text, "9.5")
         self.assertEqual(marker._unit, "C")
         self.assertEqual(marker._fg, wui.PRICE_C)
         # The compact badge also colour-codes D / E (same text, different unit).
         marker.set_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=5, sample_size=5, median_chaos=80.0,
-            min_chaos=None, min_label=None, listings=[], median_display="5.1 D"))
+            min_chaos=None, min_label=None, listings=[], median_display="5.1 D",
+            suggested_chaos=75.0, suggested_display="4.8 D"))
         self.assertEqual((marker._text, marker._unit, marker._fg),
-                         ("5.1", "D", wui.PRICE_D))
+                         ("4.8", "D", wui.PRICE_D))
         marker.set_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=5, sample_size=5, median_chaos=0.5,
-            min_chaos=None, min_label=None, listings=[], median_display="0.8 E"))
+            min_chaos=None, min_label=None, listings=[], median_display="0.8 E",
+            suggested_chaos=0.35, suggested_display="0.7 E"))
         self.assertEqual((marker._text, marker._unit, marker._fg),
-                         ("0.8", "E", wui.PRICE_E))
+                         ("0.7", "E", wui.PRICE_E))
         marker.set_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=27, sample_size=10, median_chaos=13.3,
             min_chaos=8.0, min_label="8 C", listings=[], median_display="13.3 C",
-            min_display="8 C"))
+            min_display="8 C", suggested_chaos=9.5, suggested_display="9.5 C"))
         root.update()
         self.assertNotIn("≈", marker._text)
         items = marker.canvas.find_all()
         self.assertGreater(len(items), 2)
         self.assertEqual({marker.canvas.type(item) for item in items}, {"text"})
-        self.assertEqual(marker.canvas.itemcget(items[-2], "text"), "13.3")
+        self.assertEqual(marker.canvas.itemcget(items[-2], "text"), "9.5")
         self.assertEqual(marker.canvas.itemcget(items[-1], "text"), "C")
         # Different font sizes must share one baseline (not each own vertical centre).
         main_y = marker.canvas.coords(items[-2])[1]
@@ -367,14 +375,18 @@ class RedesignedUiTests(unittest.TestCase):
         # Ctrl+Alt+C over a scanned cell refreshes THAT compact badge in place.
         self.assertIs(app._compact_marker_at((120, 120)), marker)
         self.assertIsNone(app._compact_marker_at((500, 500)))
-        normal_markers_before = len(app.markers)
         sample_text = (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8")
         with mock.patch.object(app, "_submit_or_cached") as submit:
             app._start_lookup(sample_text, (140, 140), source="Ctrl+Alt+C")
             submit.assert_called_once()
             self.assertIs(submit.call_args.args[1], marker)
         self.assertEqual(marker._text, "…")  # pending while the cell's value refreshes
-        self.assertEqual(len(app.markers), normal_markers_before)  # no old-style card spawned
+        # Outside a scanned cell there is no old-style floating card anymore:
+        # the lookup runs for the main window with no marker target.
+        with mock.patch.object(app, "_submit_or_cached") as submit:
+            app._start_lookup(sample_text, (500, 500), source="Ctrl+C")
+            submit.assert_called_once()
+            self.assertIsNone(submit.call_args.args[1])
         app.scan_markers.remove(marker)
         marker.destroy()
 

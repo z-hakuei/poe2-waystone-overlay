@@ -681,6 +681,28 @@ def compact_number(x: float) -> str:
     return f"{x:.3f}".rstrip("0").rstrip(".")
 
 
+def suggest_listing_price(chaos_values: list[float]) -> float | None:
+    """Suggest a realistic asking price from the lowest-N comparable listings.
+
+    The single cheapest listing can be a bait/outlier and the median sits
+    above where quick sales happen.  Use the 25th percentile (linear
+    interpolation) of the searched sample: low enough to compete, but not
+    simply copying the absolute floor.  With the usual 10-listing sample this
+    lands around the third-cheapest listing.
+    """
+    values = sorted(float(v) for v in chaos_values if v is not None and math.isfinite(float(v)) and v > 0)
+    if not values:
+        return None
+    if len(values) == 1:
+        return values[0]
+    position = (len(values) - 1) * 0.25
+    lo = math.floor(position)
+    hi = math.ceil(position)
+    if lo == hi:
+        return values[lo]
+    return values[lo] + (values[hi] - values[lo]) * (position - lo)
+
+
 def price_text(amount: float, currency: str) -> str:
     symbol = {
         "chaos": "C", "exalted": "E", "divine": "D", "mirror": "mirror",
@@ -727,6 +749,8 @@ class PriceLookupResult:
     note: str = ""
     median_display: str | None = None
     min_display: str | None = None
+    suggested_chaos: float | None = None
+    suggested_display: str | None = None
 
 
 def lookup_waystone(
@@ -765,19 +789,25 @@ def lookup_waystone(
     chaos_vals = sorted(x["chaos"] for x in listings if x.get("chaos") is not None)
     med = median(chaos_vals) if chaos_vals else None
     mn = chaos_vals[0] if chaos_vals else None
+    suggested = suggest_listing_price(chaos_vals)
     min_label = listings[0]["label"] if listings else None
     median_display = None
     min_display = None
+    suggested_display = None
     if med is not None:
         number, unit = rates.format_chaos_price(med)
         median_display = f"{number} {unit}"
     if mn is not None:
         number, unit = rates.format_chaos_price(mn)
         min_display = f"{number} {unit}"
+    if suggested is not None:
+        number, unit = rates.format_chaos_price(suggested)
+        suggested_display = f"{number} {unit}"
     return PriceLookupResult(stats=stats, mode="min", total=total, sample_size=len(listings),
                              median_chaos=med, min_chaos=mn, min_label=min_label,
                              listings=listings, trade_url=url,
-                             median_display=median_display, min_display=min_display)
+                             median_display=median_display, min_display=min_display,
+                             suggested_chaos=suggested, suggested_display=suggested_display)
 
 
 if __name__ == "__main__":
