@@ -96,6 +96,16 @@ def login_helper_path() -> Path:
     return Path(__file__).resolve().parent / "login_host" / "bin" / "WaystoneLogin.exe"
 
 
+def calibration_guide_path() -> Path:
+    """Annotated three-point calibration image bundled with the app."""
+    override = os.environ.get("WAYSTONE_OVERLAY_GUIDE_IMAGE")
+    if override:
+        return Path(override)
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "waystone-calibration-guide.png"
+    return Path(__file__).resolve().parent / "assets" / "waystone-calibration-guide.png"
+
+
 def login_profile_path() -> Path:
     """WebView2 profile used by the embedded login window."""
     override = os.environ.get("WAYSTONE_OVERLAY_LOGIN_PROFILE")
@@ -557,6 +567,8 @@ class WaystoneOverlayApp:
         self.poesessid = trade_auth.load_poesessid(self.session_path)
         self._hotkey_window: tk.Toplevel | None = None
         self._prefilter_regex_window: tk.Toplevel | None = None
+        self._guide_window: tk.Toplevel | None = None
+        self._guide_photo: tk.PhotoImage | None = None
         self.prefilter_regex_path = prefilter_regex_path()
         self.custom_prefilter_patterns: list[str] = wp.load_custom_patterns(
             self.prefilter_regex_path)
@@ -646,19 +658,19 @@ class WaystoneOverlayApp:
         # ---- Account callout: always visible, one-click login is the anchor --
         self.login_banner = wui.RoundedPanel(
             r, width=content_w, scale=s, radius=12, fill=wui.LOGIN_BG,
-            border=wui.LOGIN_BORDER, pad_x=12, pad_y=5)
+            border=wui.LOGIN_BORDER, pad_x=12, pad_y=4)
         self.login_banner.pack(fill="x", padx=px(outer), pady=(px(4), 0))
         lb = self.login_banner.body
         self.login_btn = wui.RoundedButton(
             lb, "一键登录", self._start_web_login, scale=s, kind="primary",
-            height=30, pad_x=12, font_size=9, bold=True)
+            height=32, pad_x=15, bold=True)
         self.login_btn.pack(side="right")
         self.login_banner_state = wui.PillLabel(
             lb, "未登录", scale=s, kind="warning", height=24, pad_x=8,
             font_size=8, bold=True)
         self.login_banner_state.pack(side="left")
         self.login_banner_desc_var = tk.StringVar(
-            value="程序内登录，自动读凭证免 F12；提高 Trade2 查询上限")
+            value="程序内登录，可提高 Trade2 查询上限。")
         self.login_banner_desc = tk.Label(
             lb, textvariable=self.login_banner_desc_var, bg=wui.LOGIN_BG,
             fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 8), anchor="w", justify="left")
@@ -795,6 +807,10 @@ class WaystoneOverlayApp:
         self.scan_badge = wui.PillLabel(scan_head, "未开始", scale=s, kind="neutral",
                                         height=22, pad_x=8, font_size=8)
         self.scan_badge.pack(side="right", anchor="e", padx=(0, px(6)))
+        self.scan_guide_btn = wui.RoundedButton(
+            scan_head, "标定说明", self._open_calibration_guide, scale=s,
+            kind="secondary", height=26, pad_x=10, font_size=9, bold=True)
+        self.scan_guide_btn.pack(side="right", anchor="e", padx=(0, px(6)))
 
         self.scan_details = tk.Frame(scan_body, bg=wui.SURFACE)
         details = self.scan_details
@@ -1448,6 +1464,85 @@ class WaystoneOverlayApp:
             pass
         _log(f"prefilter custom regexes saved: count={len(patterns)}")
         return True
+
+    # ---- calibration guide viewer -----------------------------------------
+    def _open_calibration_guide(self) -> None:
+        """Show the annotated F5/F6/F7 instruction image in an in-app window."""
+        try:
+            if self._guide_window is not None and self._guide_window.winfo_exists():
+                self._guide_window.deiconify()
+                self._guide_window.lift()
+                return
+        except tk.TclError:
+            self._guide_window = None
+        path = calibration_guide_path()
+        if not path.is_file():
+            message = ("标定说明图缺失：请保留完整压缩包里的 waystone-calibration-guide.png，"
+                       "并与主程序放在同一目录。")
+            self.status_var.set(message)
+            _log(f"calibration guide missing: {path}")
+            return
+        try:
+            photo = tk.PhotoImage(file=str(path))
+        except tk.TclError as exc:
+            self.status_var.set(f"打不开标定说明图：{exc}")
+            _log(f"calibration guide load failed: {exc}")
+            return
+        # On small screens fall back to a clean integer downsample so the whole
+        # guide (including the F6 legend at the bottom) remains visible.
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        factor = 1
+        while factor < 8 and (
+                photo.width() + 64 > screen_w
+                or photo.height() + 130 > screen_h):
+            factor += 1
+        if factor > 1:
+            photo = photo.subsample(factor, factor)
+        s = self._ui_scale
+        px = lambda v: int(round(v * s))  # noqa: E731
+        win = tk.Toplevel(self.root)
+        self._guide_window = win
+        self._guide_photo = photo
+        win.title("标定说明 — 换界石悬浮查价")
+        win.configure(bg=wui.BG)
+        win.resizable(False, False)
+        win.transient(self.root)
+        try:
+            win.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+
+        def close_guide() -> None:
+            self._guide_window = None
+            self._guide_photo = None
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", close_guide)
+        win.bind("<Escape>", lambda _e: close_guide())
+        body = tk.Frame(win, bg=wui.BG)
+        body.pack(padx=px(10), pady=px(8))
+        image_border = tk.Frame(body, bg=wui.LOGIN_BORDER)
+        image_border.pack()
+        tk.Label(image_border, image=photo, bg=wui.BG, bd=0,
+                 highlightthickness=0).pack(padx=1, pady=1)
+        bottom = tk.Frame(body, bg=wui.BG)
+        bottom.pack(fill="x", pady=(px(6), 0))
+        tk.Label(bottom, text="点格子金色边框交点，不点图标中心。",
+                 bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9)).pack(side="left")
+        wui.RoundedButton(bottom, "关闭", close_guide, scale=s, kind="secondary",
+                          height=30, pad_x=12, font_size=9).pack(side="right")
+        win.update_idletasks()
+        ww, wh = win.winfo_reqwidth(), win.winfo_reqheight()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - ww) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - wh) // 2
+        x = max(0, min(x, max(0, screen_w - ww)))
+        y = max(0, min(y, max(0, screen_h - wh)))
+        win.geometry(f"+{x}+{y}")
+        _log("calibration guide opened")
 
     # ---- backpack batch scanning -------------------------------------------
     def _get_scan_pitch(self) -> float | None:

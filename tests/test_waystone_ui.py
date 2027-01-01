@@ -128,9 +128,15 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertEqual(app.login_btn._text, "一键登录")
         self.assertEqual(app.login_btn._kind, "primary")
         self.assertEqual(app.login_banner_state._text, "未登录")
-        self.assertIn("程序内登录", app.login_banner_desc_var.get())
-        self.assertIn("免 F12", app.login_banner_desc_var.get())
-        self.assertIn("Trade2", app.login_banner_desc_var.get())
+        self.assertEqual(app.login_banner_desc_var.get(),
+                         "程序内登录，可提高 Trade2 查询上限。")
+        # The primary login CTA uses the same button language as the main
+        # command row: same height, type size, horizontal padding and corner.
+        self.assertEqual(app.login_btn.winfo_reqheight(), app.lookup_btn.winfo_reqheight())
+        self.assertEqual(app.login_btn._pad_x, app.lookup_btn._pad_x)
+        self.assertEqual(app.login_btn._radius, app.lookup_btn._radius)
+        self.assertEqual(app.login_btn._main_font.cget("size"),
+                         app.lookup_btn._main_font.cget("size"))
         self.assertEqual(app.lookup_btn._hint, "F8")
         self.assertEqual(app.clear_btn._hint, "F10")
         self.assertEqual(app.scan_point_key_pills["start"]._text, "F5")
@@ -241,7 +247,8 @@ class RedesignedUiTests(unittest.TestCase):
                 self.assertEqual(app.login_banner_state._text, "已登录")
                 self.assertEqual(app.login_btn._text, "重新登录")
                 # The explanatory banner copy stays visible after login.
-                self.assertIn("免 F12", app.login_banner_desc_var.get())
+                self.assertEqual(app.login_banner_desc_var.get(),
+                                 "程序内登录，可提高 Trade2 查询上限。")
                 self.assertFalse(result_path.exists())
         finally:
             app._web_login_proc = None
@@ -310,6 +317,38 @@ class RedesignedUiTests(unittest.TestCase):
             app._prefilter_regex_window = None
             app.custom_prefilter_patterns = []
             app.prefilter_regex_path.unlink(missing_ok=True)
+            app.status_var.set("就绪")
+            root.update()
+
+    def test_calibration_guide_button_opens_in_app_image(self) -> None:
+        root, app = self.root, self.app
+        self.assertEqual(app.scan_guide_btn._text, "标定说明")
+        self.assertIs(app.scan_guide_btn.master, app.scan_badge.master)
+        self.assertEqual(app.scan_guide_btn._kind, "secondary")
+        self.assertLessEqual(
+            app.scan_guide_btn.winfo_x() + app.scan_guide_btn.winfo_width(),
+            app.scan_badge.winfo_x())
+        self.assertTrue(wo.calibration_guide_path().is_file())
+        try:
+            self.click(app.scan_guide_btn)
+            root.update()
+            dialog = app._guide_window
+            self.assertIsNotNone(dialog)
+            self.assertTrue(dialog.winfo_exists())
+            self.assertIn("标定说明", dialog.title())
+            self.assertIsNotNone(app._guide_photo)
+            self.assertGreaterEqual(app._guide_photo.width(), 640)
+            # Clicking again brings back the existing viewer instead of stacking.
+            app._open_calibration_guide()
+            self.assertIs(app._guide_window, dialog)
+        finally:
+            try:
+                if app._guide_window is not None:
+                    app._guide_window.destroy()
+            except tk.TclError:
+                pass
+            app._guide_window = None
+            app._guide_photo = None
             app.status_var.set("就绪")
             root.update()
 

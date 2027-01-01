@@ -34,7 +34,15 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed: $LASTEXITCODE" }
     $dist = Join-Path $appDir "dist\WaystoneOverlay"
     Copy-Item (Join-Path $loginBin "*") $dist -Force
+    $assets = Join-Path $appDir "assets"
+    if (Test-Path $assets) {
+        Copy-Item (Join-Path $assets "*") $dist -Force
+        $distAssets = Join-Path $dist "assets"
+        New-Item -ItemType Directory -Force -Path $distAssets | Out-Null
+        Copy-Item (Join-Path $assets "*") $distAssets -Force
+    }
     if (-not (Test-Path (Join-Path $dist "WaystoneLogin.exe"))) { throw "WaystoneLogin.exe missing from dist" }
+    if (-not (Test-Path (Join-Path $dist "waystone-calibration-guide.png"))) { throw "waystone-calibration-guide.png missing from dist" }
     Write-Host "Built: $(Join-Path $appDir 'dist\WaystoneOverlay\WaystoneOverlay.exe')"
 } finally {
     Pop-Location
