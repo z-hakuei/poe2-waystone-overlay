@@ -33,6 +33,7 @@ HOTKEY_ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("start", "标定起点（左上）", "F5"),
     ("first_end", "标定第一列终点（左下）", "F6"),
     ("last_end", "标定最后列终点（右下）", "F7"),
+    ("pitch", "标定格子间距", "F9"),
     ("scan", "开始 / 停止批量扫描", "F11"),
 )
 HOTKEY_LABELS: dict[str, str] = {key: label for key, label, _default in HOTKEY_ACTIONS}
@@ -104,7 +105,7 @@ def parse_hotkey(text: str) -> HotkeySpec:
 
 
 def canonicalize_bindings(values: dict[str, str]) -> dict[str, str]:
-    """Validate all six roles, return canonical texts, reject duplicates."""
+    """Validate all configured roles, return canonical texts, reject duplicates."""
     out: dict[str, str] = {}
     seen: dict[str, str] = {}
     for action, _label, _default in HOTKEY_ACTIONS:

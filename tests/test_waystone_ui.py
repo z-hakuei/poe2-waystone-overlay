@@ -153,7 +153,7 @@ class RedesignedUiTests(unittest.TestCase):
         ]
         section_controls = [
             *app.prefilter_buttons.values(), app.prefilter_regex_btn,
-            app.scan_guide_btn, app.preview_btn,
+            app.scan_guide_btn, app.preview_btn, app.pitch_cal_btn,
         ]
         self.assertEqual({b._size for b in main_commands}, {"default"})
         self.assertEqual({b._size for b in section_controls}, {"compact"})
@@ -313,6 +313,8 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertEqual(app.clear_btn._hint, "F10")
         self.assertEqual(app.scan_point_key_pills["start"]._text, "F5")
         self.assertEqual(app.scan_start_btn._hint, "F11")
+        self.assertEqual(app.hotkey_bindings["pitch"], "F9")
+        self.assertEqual(app.pitch_cal_btn._hint, "F9")
         self.assertIn("F5 / F6 / F7", app.scan_hotkey_hint_var.get())
 
         app._open_hotkey_settings()
@@ -336,6 +338,7 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(trade_auth.load_poesessid(app.session_path), token)
             app._hotkey_vars["query"].set("ctrl+f8")
             app._hotkey_vars["scan"].set("Ctrl+Shift+S")
+            app._hotkey_vars["pitch"].set("Ctrl+Alt+P")
             app._save_hotkey_dialog()
             root.update()
             self.assertIsNone(app._hotkey_window)
@@ -343,6 +346,8 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(app.hotkey_bindings["scan"], "Ctrl+Shift+S")
             self.assertEqual(app.lookup_btn._hint, "Ctrl+F8")
             self.assertEqual(app.scan_start_btn._hint, "Ctrl+Shift+S")
+            self.assertEqual(app.hotkey_bindings["pitch"], "Ctrl+Alt+P")
+            self.assertEqual(app.pitch_cal_btn._hint, "Ctrl+Alt+P")
             self.assertIn("Ctrl+Shift+S 开始", app.scan_hotkey_hint_var.get())
             saved = hotkeys.load_bindings(app.hotkey_config_path)
             self.assertEqual(saved["query"], "Ctrl+F8")
@@ -355,6 +360,8 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertEqual(app.hotkey_bindings, hotkeys.DEFAULT_BINDINGS)
         self.assertEqual(app.lookup_btn._hint, "F8")
         self.assertEqual(app.scan_start_btn._hint, "F11")
+        self.assertEqual(app.hotkey_bindings["pitch"], "F9")
+        self.assertEqual(app.pitch_cal_btn._hint, "F9")
         self.assertIsNone(app.poesessid)
         self.assertIsNone(app.worker.poesessid)
         self.assertEqual(app.login_banner_state._text, "未登录")
@@ -432,6 +439,83 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertIsNone(app.worker.poesessid)
         self.assertEqual(app.login_banner_state._text, "未登录")
         self.assertEqual(app.login_btn._text, "一键登录")
+
+    def test_pitch_calibration_button_uses_two_adjacent_points(self) -> None:
+        root, app = self.root, self.app
+        original_pitch = app.scan_pitch_var.get()
+        self.assertEqual(app.hotkey_bindings["pitch"], "F9")
+        self.assertEqual(app.pitch_cal_btn._text, "标定间距")
+        self.assertEqual(app.pitch_cal_btn._hint, "F9")
+        self.assertEqual(app.pitch_cal_btn._size, "compact")
+        self.assertIs(app.pitch_cal_btn.master, app.scan_actions)
+        self.assertLessEqual(
+            app.pitch_cal_btn.winfo_x() + app.pitch_cal_btn.winfo_width(),
+            app.preview_btn.winfo_x())
+        try:
+            app._set_scan_point("start", (100, 100))
+            app._set_scan_point("first_end", (100, 100 + 4 * 106))
+            app._set_scan_point("last_end", (100 + 2 * 106, 100 + 3 * 106))
+            app.scan_pitch_var.set("80")
+            app._scan_geometry_changed()
+            root.update()
+            self.assertNotEqual(app.scan_shape_var.get(),
+                                "将扫 2 列 = 7 格（前 1 列 4 行，最后列 3 行）")
+
+            self.click(app.pitch_cal_btn)
+            self.assertTrue(app._pitch_measure_armed)
+            self.assertEqual(app.pitch_cal_btn._text, "取消标定")
+            self.assertEqual(app.pitch_cal_btn._hint, "")
+            self.assertIn("按 F9 记第 1 点", app.scan_status_var.get())
+
+            # While a scan is running, calibration is blocked and no point is saved.
+            app.scan_active = True
+            app._capture_pitch_hotkey()
+            self.assertIsNone(app._pitch_measure_first)
+            self.assertIn("扫描进行中", app.scan_status_var.get())
+            app.scan_active = False
+
+            with mock.patch.object(wo, "get_cursor_pos", return_value=(500, 500)):
+                app._capture_pitch_hotkey()
+            self.assertEqual(app._pitch_measure_first, (500, 500))
+            self.assertIn("再按 F9 记第 2 点", app.scan_status_var.get())
+
+            # Diagonal captures are rejected, first point preserved for retry.
+            with mock.patch.object(wo, "get_cursor_pos", return_value=(560, 560)):
+                app._capture_pitch_hotkey()
+            self.assertIn("水平或垂直", app.scan_status_var.get())
+            self.assertEqual(app._pitch_measure_first, (500, 500))
+            self.assertEqual(app.scan_pitch_var.get(), "80")
+            self.assertEqual(app.pitch_cal_btn._text, "取消标定")
+
+            with mock.patch.object(wo, "get_cursor_pos", return_value=(606, 501)):
+                app._capture_pitch_hotkey()
+            self.assertEqual(app.scan_pitch_var.get(), "106")
+            self.assertIsNone(app._pitch_measure_first)
+            self.assertFalse(app._pitch_measure_armed)
+            self.assertEqual(app.pitch_cal_btn._text, "标定间距")
+            self.assertEqual(app.pitch_cal_btn._hint, "F9")
+            self.assertEqual(app.scan_shape_var.get(),
+                             "将扫 2 列 = 7 格（前 1 列 4 行，最后列 3 行）")
+            self.assertIn("已标定为 106 px", app.scan_status_var.get())
+
+            app._toggle_pitch_calibration()
+            self.assertTrue(app._pitch_measure_armed)
+            app._toggle_pitch_calibration()
+            self.assertFalse(app._pitch_measure_armed)
+            self.assertEqual(app.pitch_cal_btn._text, "标定间距")
+        finally:
+            app.scan_active = False
+            app._cancel_pitch_calibration(notify=False)
+            app.scan_pitch_var.set(original_pitch)
+            for variable in (app.scan_start_var, app.scan_end_var, app.scan_last_end_var):
+                variable.set("—")
+            app.scan_point_start = app.scan_point_first_end = app.scan_point_last_end = None
+            app._update_scan_shape()
+            app._set_scan_badge("未开始", "neutral")
+            app._sync_scan_controls()
+            app.scan_status_var.set("批量扫描未开始。")
+            app.status_var.set("就绪")
+            root.update()
 
     def test_prefilter_regex_button_copy_add_and_validation(self) -> None:
         root, app = self.root, self.app

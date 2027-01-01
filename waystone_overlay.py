@@ -548,11 +548,13 @@ class WaystoneOverlayApp:
         self.scan_events: queue.Queue = queue.Queue()
         self.scan_run_id = 0
         self._ui_serial = 0
-        # Measured on the user's PoE2 inventory at 3840x2160: ~105.5 px.
-        # Scale by screen height as the default for other resolutions.
+        # Measured at 3840x2160: ~105.5 px.  This is only a starting guess
+        # (windowed play / a custom in-game UI scale needs F9 calibration).
         vh = screen_metrics()[3] or 2160
-        self.scan_default_pitch = max(24, int(round(vh * 105.5 / 2160.0)))
+        self.scan_default_pitch = winput.estimated_grid_pitch(vh)
         self.scan_pitch_var = tk.StringVar(value=str(self.scan_default_pitch))
+        self._pitch_measure_first: tuple[int, int] | None = None
+        self._pitch_measure_armed = False
         self.scan_start_var = tk.StringVar(value="—")
         self.scan_end_var = tk.StringVar(value="—")
         self.scan_last_end_var = tk.StringVar(value="—")
@@ -901,6 +903,10 @@ class WaystoneOverlayApp:
             scan_actions, "预览格子", self._toggle_scan_preview, scale=s,
             kind="primary", size="compact")
         self.preview_btn.pack(side="right", padx=(px(8), 0))
+        self.pitch_cal_btn = wui.RoundedButton(
+            scan_actions, "标定间距", self._toggle_pitch_calibration, scale=s,
+            kind="primary", hint=self.hotkey_bindings["pitch"], size="compact")
+        self.pitch_cal_btn.pack(side="right", padx=(0, px(6)))
         self.scan_progress_badge = wui.PillLabel(
             scan_actions, "", scale=s, kind="accent", height=22, pad_x=8,
             font_size=8, bold=True)
@@ -1578,6 +1584,87 @@ class WaystoneOverlayApp:
             return None
         return p if 5.0 < p < 500.0 else None
 
+    def _sync_pitch_cal_button(self) -> None:
+        try:
+            active = self._pitch_measure_armed or self._pitch_measure_first is not None
+            self.pitch_cal_btn.set_text(
+                "取消标定" if active else "标定间距",
+                hint="" if active else self.hotkey_bindings["pitch"])
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _cancel_pitch_calibration(self, *, notify: bool = True) -> None:
+        was_active = self._pitch_measure_armed or self._pitch_measure_first is not None
+        self._pitch_measure_first = None
+        self._pitch_measure_armed = False
+        self._sync_pitch_cal_button()
+        if was_active and notify:
+            self.scan_status_var.set(
+                f"已取消间距标定，当前间距 {self.scan_pitch_var.get()} px。")
+
+    def _toggle_pitch_calibration(self) -> None:
+        """Enter/leave two-point spacing measurement from the scan button."""
+        if self._pitch_measure_armed or self._pitch_measure_first is not None:
+            self._cancel_pitch_calibration()
+            return
+        if self.scan_active:
+            self.scan_status_var.set("扫描进行中：请先停止扫描，再标定格间距。")
+            return
+        key = self.hotkey_bindings["pitch"]
+        self._pitch_measure_armed = True
+        self._pitch_measure_first = None
+        self._sync_pitch_cal_button()
+        self.scan_status_var.set(
+            f"标定格间距：把鼠标放到任一格内的任意位置，按 {key} 记第 1 点；"
+            f"移到紧邻格（右或下）的同一位置，再按 {key} 记第 2 点。"
+            "点「取消标定」可退出。")
+
+    def _capture_pitch_hotkey(self) -> None:
+        if self.scan_active:
+            self.scan_status_var.set("扫描进行中：请先停止扫描，再标定格间距。")
+            return
+        key = self.hotkey_bindings["pitch"]
+        if self._pitch_measure_first is None:
+            first = get_cursor_pos()
+            self._pitch_measure_first = first
+            self._pitch_measure_armed = True
+            self._sync_pitch_cal_button()
+            self.scan_status_var.set(
+                f"间距第 1 点已记录：({first[0]}, {first[1]})。"
+                f"请移到紧邻格（右或下）的同一位置，再按 {key} 记第 2 点；"
+                "点「取消标定」可退出。")
+            return
+        self._complete_pitch_measurement(self._pitch_measure_first, get_cursor_pos())
+
+    def _complete_pitch_measurement(self, first: tuple[int, int],
+                                    second: tuple[int, int]) -> bool:
+        try:
+            pitch = winput.measure_grid_pitch(first, second)
+        except ValueError as exc:
+            self.scan_status_var.set(
+                f"间距标定未完成：{exc} 第 1 点仍保留；"
+                f"请重按 {self.hotkey_bindings['pitch']} 记第 2 点，或点「取消标定」。")
+            return False
+        self.scan_pitch_var.set(str(pitch))
+        self._pitch_measure_first = None
+        self._pitch_measure_armed = False
+        self._sync_pitch_cal_button()
+        self._scan_geometry_changed()
+        points_ready = (self.scan_point_start is not None
+                        and self.scan_point_first_end is not None
+                        and self.scan_point_last_end is not None)
+        if points_ready:
+            self.scan_status_var.set(
+                f"格子间距已标定为 {pitch} px；当前范围：{self.scan_shape_var.get()}。")
+        else:
+            self.scan_status_var.set(
+                f"格子间距已标定为 {pitch} px。接着按 "
+                f"{self.hotkey_bindings['start']} / {self.hotkey_bindings['first_end']} / "
+                f"{self.hotkey_bindings['last_end']} 标定三个边框角。")
+        self.status_var.set(f"格子间距已标定为 {pitch} px。")
+        _log(f"pitch calibrated: p1={first} p2={second} pitch={pitch}")
+        return True
+
     def _update_scan_shape(self) -> None:
         if (self.scan_point_start is None or self.scan_point_first_end is None
                 or self.scan_point_last_end is None):
@@ -1660,6 +1747,8 @@ class WaystoneOverlayApp:
         self._set_scan_point("last_end", get_cursor_pos())
 
     def _set_scan_point(self, which: str, point: tuple[int, int]) -> None:
+        if self._pitch_measure_armed or self._pitch_measure_first is not None:
+            self._cancel_pitch_calibration(notify=False)
         x, y = int(point[0]), int(point[1])
         if which == "start":
             self.scan_point_start = (x, y)
@@ -1754,6 +1843,8 @@ class WaystoneOverlayApp:
             return
 
         # A new scan replaces the previous batch's labels.
+        if self._pitch_measure_armed or self._pitch_measure_first is not None:
+            self._cancel_pitch_calibration(notify=False)
         self._hide_scan_preview()
         for m in self.scan_markers:
             m.destroy()
@@ -2089,6 +2180,8 @@ class WaystoneOverlayApp:
 
     def clear_markers(self) -> None:
         was_scanning = self.scan_active
+        if self._pitch_measure_armed or self._pitch_measure_first is not None:
+            self._cancel_pitch_calibration(notify=False)
         self._hide_scan_preview()
         _log(f"clear_markers source callback; was_scanning={was_scanning} scan_markers={len(self.scan_markers)}")
         if was_scanning:
@@ -2123,6 +2216,7 @@ class WaystoneOverlayApp:
         ("start", "hk_start", 0x51A9),
         ("first_end", "hk_first_end", 0x51AA),
         ("last_end", "hk_last_end", 0x51AC),
+        ("pitch", "hk_pitch", 0x51AD),
         ("scan", "hk_scan", 0x51AB),
     )
 
@@ -2141,6 +2235,7 @@ class WaystoneOverlayApp:
             self.scan_start_btn.set_text(
                 "扫描中…" if self.scan_active else "开始扫描",
                 hint="" if self.scan_active else b["scan"])
+            self._sync_pitch_cal_button()
         except (AttributeError, tk.TclError):
             pass
 
@@ -2519,6 +2614,7 @@ class WaystoneOverlayApp:
             (self.hk_start, self._capture_start_hotkey),
             (self.hk_first_end, self._capture_first_end_hotkey),
             (self.hk_last_end, self._capture_last_end_hotkey),
+            (self.hk_pitch, self._capture_pitch_hotkey),
             (self.hk_scan, self._toggle_scan_hotkey),
         )
         for hk, callback in pairs:

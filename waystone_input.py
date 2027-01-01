@@ -117,6 +117,35 @@ def any_key_pressed(vk: int) -> bool:
     return bool(_user32.GetAsyncKeyState(vk) & 0x8000)
 
 
+def measure_grid_pitch(first: tuple[int, int], second: tuple[int, int]) -> int:
+    """Return cell pitch from two captures of the same spot in adjacent cells.
+
+    The points must be horizontally or vertically aligned (for example the
+    same corner of two neighbouring cells); tiny pointer jitter is tolerated.
+    A diagonal capture is rejected because it would overestimate the pitch.
+    """
+    dx = abs(int(second[0]) - int(first[0]))
+    dy = abs(int(second[1]) - int(first[1]))
+    longest, shortest = max(dx, dy), min(dx, dy)
+    if longest <= 5:
+        raise ValueError("两点距离太近，请点在相邻两格。")
+    if shortest > max(3, round(longest * 0.18)):
+        raise ValueError("两次位置要水平或垂直对齐，请点相邻格同一位置，不要斜着量。")
+    if not 5 < longest < 500:
+        raise ValueError(f"测得间距 {longest} px 超出范围（5–500 px），请只跨相邻一格。")
+    return int(longest)
+
+
+def estimated_grid_pitch(screen_height: int | None) -> int:
+    """Initial guess from the 4K-measured 105.5 px pitch.
+
+    The in-game inventory UI usually scales with render height, but this is
+    only a starting value: windowed play or a custom UI scale needs the
+    two-point ``measure_grid_pitch`` calibration instead.
+    """
+    return max(24, int(round((screen_height or 2160) * 105.5 / 2160.0)))
+
+
 def enumerate_cells(start: tuple[int, int], first_col_end: tuple[int, int],
                     last_col_end: tuple[int, int], pitch_x: float,
                     pitch_y: float | None = None) -> tuple[list[tuple[int, int]], int, int]:

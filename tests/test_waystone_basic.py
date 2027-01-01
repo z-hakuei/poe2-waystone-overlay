@@ -488,11 +488,44 @@ class HotkeyConfigTests(unittest.TestCase):
             self.assertEqual(loaded["query"], "Ctrl+Alt+Q")
             self.assertEqual(loaded["scan"], "Shift+F11")
             self.assertEqual(loaded["start"], "F5")
+            # Existing pre-v0.4.8 configs have no pitch binding: fill F9.
+            old = {"version": 1, "hotkeys": {
+                k: v for k, v in hotkeys.DEFAULT_BINDINGS.items() if k != "pitch"}}
+            path.write_text(json.dumps(old), encoding="utf-8")
+            migrated = hotkeys.load_bindings(path)
+            self.assertEqual(migrated["pitch"], "F9")
+            self.assertEqual(migrated["query"], "F8")
             path.write_text("not json", encoding="utf-8")
             self.assertEqual(hotkeys.load_bindings(path), hotkeys.DEFAULT_BINDINGS)
         finally:
             path.unlink(missing_ok=True)
             path.with_name(path.name + ".tmp").unlink(missing_ok=True)
+
+
+class PitchCalibrationMathTests(unittest.TestCase):
+    def test_default_pitch_scales_with_screen_height_as_a_starting_guess(self) -> None:
+        from waystone_input import estimated_grid_pitch
+        self.assertEqual(estimated_grid_pitch(2160), 106)
+        self.assertEqual(estimated_grid_pitch(1440), 70)
+        self.assertEqual(estimated_grid_pitch(1080), 53)
+        self.assertEqual(estimated_grid_pitch(900), 44)
+        self.assertEqual(estimated_grid_pitch(768), 38)
+        self.assertEqual(estimated_grid_pitch(None), 106)
+        self.assertEqual(estimated_grid_pitch(100), 24)  # floor guard
+
+    def test_measure_pitch_accepts_adjacent_horizontal_or_vertical_points(self) -> None:
+        from waystone_input import measure_grid_pitch
+        self.assertEqual(measure_grid_pitch((100, 100), (206, 101)), 106)
+        self.assertEqual(measure_grid_pitch((100, 100), (99, 206)), 106)
+        self.assertEqual(measure_grid_pitch((206, 101), (100, 100)), 106)
+        # Jitter tolerance on the shorter axis.
+        self.assertEqual(measure_grid_pitch((100, 100), (154, 109)), 54)
+        for bad in (((100, 100), (104, 101)),
+                    ((100, 100), (200, 200)),
+                    ((0, 0), (500, 0))):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    measure_grid_pitch(*bad)
 
 
 class ProgressFeedbackTests(unittest.TestCase):
