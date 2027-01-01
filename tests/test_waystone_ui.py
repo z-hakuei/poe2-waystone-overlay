@@ -225,43 +225,72 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertIsNone(app.poesessid)
         self.assertIsNone(app.worker.poesessid)
 
-    def test_mod_filter_controls_and_history_recording(self) -> None:
+    def test_prefilter_controls_and_candidate_only_history(self) -> None:
         root, app = self.root, self.app
-        self.assertEqual(app.mod_filter_mode, "auto")
-        self.assertEqual(app.mod_filter_buttons["auto"]._kind, "primary")
-        app._set_mod_filter("8")
+        self.assertEqual(app.prefilter_counts, {6, 7, 8})
+        self.assertEqual({b._kind for b in app.prefilter_buttons.values()}, {"primary"})
+        app._toggle_prefilter_count(6)
         root.update()
-        self.assertEqual(app.mod_filter_mode, "8")
-        self.assertEqual(app.mod_filter_buttons["8"]._kind, "primary")
-        self.assertEqual(app.mod_filter_buttons["auto"]._kind, "secondary")
-        self.assertIn("仅 8 词", app.status_var.get())
+        self.assertEqual(app.prefilter_counts, {7, 8})
+        self.assertEqual(app.prefilter_buttons[6]._kind, "secondary")
+        self.assertIn("7词、8词", app.status_var.get())
+        app._toggle_prefilter_count(6)
+        root.update()
+        self.assertEqual(app.prefilter_counts, {6, 7, 8})
 
         stats = wa.parse_waystone_text(
             (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8"))
+        low = wa.WaystoneStats(
+            tier=15, mod_count=7, pack_size=10, monster_effectiveness=13,
+            item_rarity=25, drop_chance=110, monster_rarity=18,
+            mod_count_is_exact=True)
+        self.assertTrue(app._prefilter_decision(stats).candidate)
+        self.assertFalse(app._prefilter_decision(low).candidate)
+        app.cache.clear()
+        app.scan_run_id += 1
+        sid = app.scan_run_id
+        app.scan_candidate_count = 0
+        app.scan_filtered_count = 0
         try:
+            app.scan_events.put(("item", sid, 0, 120, 120, stats, 106.0))
+            app.scan_events.put(("item", sid, 1, 260, 120, low, 106.0))
             with mock.patch.object(app.worker, "submit") as submit:
-                app._submit_or_cached(stats, None, source="测试筛选")
+                app._poll_scan_events()
                 submit.assert_called_once()
-                self.assertEqual(submit.call_args.args[2], "8")
-            rid = app.next_rid
+                rid = app.next_rid
+                self.assertEqual(submit.call_args.args, (rid, stats, "auto"))
+            self.assertEqual(app.scan_candidate_count, 1)
+            self.assertEqual(app.scan_filtered_count, 1)
+            self.assertEqual(len(app.scan_markers), 1)
+            marker = app.scan_markers[0]
+            self.assertEqual(marker._text, "候选")
+            records = wh.load_records(app.history.path)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["status"], "prefiltered")
+            self.assertFalse(records[0]["prefilter"]["candidate"])
+            self.assertEqual(records[0]["item"]["raw_text"], low.raw_text)
+            self.assertEqual(records[0]["source"], "扫描第 2 格")
+            self.assertNotIn("price", records[0])
+
             result = wa.PriceLookupResult(
                 stats=stats, mode="min", total=42, sample_size=1, median_chaos=11.0,
                 min_chaos=9.0, min_label="9 C", suggested_chaos=10.0,
-                suggested_display="10 C", median_display="11 C", min_display="9 C",
-                mod_filter="8")
+                suggested_display="10 C", median_display="11 C", min_display="9 C")
             app.worker.results.put(("ok", rid, result))
             app._drain_results()
             app._drain_results()
             records = wh.load_records(app.history.path)
-            self.assertEqual(len(records), 1)
-            self.assertEqual(records[0]["status"], "ok")
-            self.assertEqual(records[0]["mod_filter"], "8")
-            self.assertEqual(records[0]["source"], "测试筛选")
-            self.assertEqual(records[0]["item"]["raw_text"], stats.raw_text)
-            self.assertEqual(records[0]["price"]["suggested_chaos"], 10.0)
+            self.assertEqual([r["status"] for r in records], ["prefiltered", "ok"])
+            self.assertEqual(records[1]["mod_filter"], "auto")
+            self.assertEqual(records[1]["source"], "扫描第 1 格")
+            self.assertEqual(records[1]["item"]["raw_text"], stats.raw_text)
+            self.assertEqual(records[1]["price"]["suggested_chaos"], 10.0)
         finally:
-            app.mod_filter_buttons["8"].set_kind("secondary")
-            app._set_mod_filter("auto")
+            for m in list(app.scan_markers):
+                m.destroy()
+            app.scan_markers.clear()
+            app.active_jobs.clear()
+            app.active_lookups.clear()
             app.cache.clear()
             app.last_result = None
             app.result_var.set("等待查价")

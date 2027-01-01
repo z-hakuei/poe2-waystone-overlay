@@ -35,6 +35,7 @@ import trade_auth
 import waystone_api as wa
 import waystone_history as wh
 import waystone_input as winput
+import waystone_prefilter as wp
 import waystone_ui as wui
 
 APP_VERSION = "v0.4.8"
@@ -335,6 +336,7 @@ class CompactMarker:
         self._text = ""
         self._unit = ""
         self._fg = wui.GOLD
+        self._candidate = False
         self.set_pending()
         self.win.update_idletasks()
         self.win.deiconify()
@@ -401,9 +403,18 @@ class CompactMarker:
                           fill=self._fg, font=self._unit_font)
 
     def set_pending(self) -> None:
-        self._set("…", FG_DIM)
+        if self._candidate:
+            self._set("候选", GOLD)
+        else:
+            self._set("…", FG_DIM)
+
+    def set_candidate(self) -> None:
+        """Show the local prefilter mark while the price lookup is queued."""
+        self._candidate = True
+        self._set("候选", GOLD)
 
     def set_result(self, res: wa.PriceLookupResult) -> None:
+        self._candidate = False
         if res.total <= 0:
             self._set("无匹配", BLUE)
         elif res.suggested_display is not None:
@@ -537,7 +548,9 @@ class WaystoneOverlayApp:
         self._hotkey_window: tk.Toplevel | None = None
         self._web_login_proc: subprocess.Popen | None = None
         self._web_login_result: Path | None = None
-        self.mod_filter_mode = "auto"
+        self.prefilter_counts: set[int] = set(wp.DEFAULT_COUNTS)
+        self.scan_candidate_count = 0
+        self.scan_filtered_count = 0
         self.history = wh.HistoryStore(wh.history_path())
         self.active_jobs: dict[int, dict[str, Any]] = {}
         try:
@@ -681,16 +694,18 @@ class WaystoneOverlayApp:
         self.mod_note_label.pack(side="right")
         filter_row = tk.Frame(sb, bg=wui.SURFACE)
         filter_row.pack(fill="x", pady=(px(4), 0))
-        tk.Label(filter_row, text="词条筛选", bg=wui.SURFACE, fg=wui.MUTED,
+        tk.Label(filter_row, text="本地预筛", bg=wui.SURFACE, fg=wui.MUTED,
                  font=(wui.FONT_UI, 9)).pack(side="left")
-        self.mod_filter_buttons: dict[str, wui.RoundedButton] = {}
-        for mode, label in (("auto", "自动"), ("7", "仅7词"), ("8", "仅8词")):
+        self.prefilter_buttons: dict[int, wui.RoundedButton] = {}
+        for count, label in ((7, "7词"), (8, "8词"), (6, "6词补漏")):
             btn = wui.RoundedButton(
-                filter_row, label, lambda selected=mode: self._set_mod_filter(selected),
-                scale=s, kind="primary" if mode == "auto" else "secondary",
+                filter_row, label, lambda selected=count: self._toggle_prefilter_count(selected),
+                scale=s, kind="primary" if count in self.prefilter_counts else "secondary",
                 height=24, pad_x=8, font_size=9, bold=True)
             btn.pack(side="left", padx=(px(4), 0))
-            self.mod_filter_buttons[mode] = btn
+            self.prefilter_buttons[count] = btn
+        tk.Label(filter_row, text="命中历史规则才查价", bg=wui.SURFACE,
+                 fg=wui.MUTED, font=(wui.FONT_UI, 8)).pack(side="left", padx=(px(6), 0))
         wui.hairline(sb, wui.BORDER, s).pack(fill="x", pady=(px(4), px(6)))
         metrics = tk.Frame(sb, bg=wui.SURFACE)
         metrics.pack(fill="x")
@@ -1126,7 +1141,9 @@ class WaystoneOverlayApp:
 
     def _submit_or_cached(self, stats: wa.WaystoneStats, marker: Any, *,
                           force: bool = False, source: str = "") -> None:
-        mod_filter = self.mod_filter_mode
+        # Prefiltering is local; price queries always use the item's own
+        # numeric filters (auto mod count = min, never an exact override).
+        mod_filter = "auto"
         key = self._stats_key(stats, mod_filter)
         now = time.time()
         cached = self.cache.get(key)
@@ -1142,9 +1159,8 @@ class WaystoneOverlayApp:
                 _log(f"history write failed: {exc}")
             return
         self.result_var.set("查价中…")
-        filter_note = {"auto": "词条数自动", "7": "词条数精确7", "8": "词条数精确8"}[mod_filter]
         self.result_detail_var.set(
-            f"地图等级精确、其余最小值筛选、{filter_note} · "
+            "地图等级精确、其余最小值筛选 · "
             f"已排队（待查 {len(self.active_lookups) + 1} 个）")
         self.status_var.set(f"{source}：正在查价…")
         self.next_rid += 1
@@ -1197,21 +1213,30 @@ class WaystoneOverlayApp:
         self.field_vars["drop_chance"].set(compact_pct(st.drop_chance))
         self.field_vars["monster_rarity"].set(compact_pct(st.monster_rarity))
 
-    def _set_mod_filter(self, mode: str) -> None:
-        if mode not in ("auto", "7", "8"):
+    def _toggle_prefilter_count(self, count: int) -> None:
+        if count not in (6, 7, 8):
             return
-        self.mod_filter_mode = mode
-        for key, button in self.mod_filter_buttons.items():
+        if count in self.prefilter_counts:
+            self.prefilter_counts.remove(count)
+        else:
+            self.prefilter_counts.add(count)
+        for key, button in self.prefilter_buttons.items():
             try:
-                button.set_kind("primary" if key == mode else "secondary")
+                button.set_kind("primary" if key in self.prefilter_counts else "secondary")
             except tk.TclError:
                 pass
-        messages = {
-            "auto": "词条筛选：自动（跟随剪贴板识别到的词条数，作为最小值筛选）。",
-            "7": "词条筛选：仅 7 词（搜索固定要求恰好 7 个词条）。",
-            "8": "词条筛选：仅 8 词（搜索固定要求恰好 8 个词条）。",
-        }
-        self.status_var.set(messages[mode] + " 下一次查价生效。")
+        selected = "、".join(f"{n}词" for n in sorted(self.prefilter_counts))
+        if selected:
+            warning = ("；注意：关闭 6词补漏 会在历史回测里漏掉 12/54 条 ≥5C 的 6 词图。"
+                       if 6 not in self.prefilter_counts else "。")
+            self.status_var.set(
+                f"本地预筛：词数 {selected} + 历史高召回规则；命中才查价，未命中不调用 Trade2。"
+                f" 下一次批量扫描生效{warning}")
+        else:
+            self.status_var.set("本地预筛：未选任何词条数，批量扫描不会自动查价（手动重查仍可直接查）。")
+
+    def _prefilter_decision(self, stats: wa.WaystoneStats) -> wp.PrefilterDecision:
+        return wp.classify(stats, self.prefilter_counts)
 
     # ---- backpack batch scanning -------------------------------------------
     def _get_scan_pitch(self) -> float | None:
@@ -1412,6 +1437,8 @@ class WaystoneOverlayApp:
         self._ui_serial += 1
         self.scan_run_id += 1
         scan_id = self.scan_run_id
+        self.scan_candidate_count = 0
+        self.scan_filtered_count = 0
         self.scan_progress_var.set(f"0/{len(cells)}")
         self.scan_status_var.set(f"扫描中 0/{len(cells)}：自动移动鼠标 + Ctrl+Alt+C，不要动鼠标…")
         _log(f"scan start id={scan_id} cells={len(cells)} cols={cols} rows={rows} pitch={pitch}")
@@ -1524,7 +1551,27 @@ class WaystoneOverlayApp:
                         continue
                     self.last_stats = stats
                     self._show_stats(stats)
+                    decision = self._prefilter_decision(stats)
+                    _log(f"scan prefilter cell={i + 1} candidate={decision.candidate} "
+                         f"mods={stats.mod_count} allowed={decision.allowed_counts} "
+                         f"reasons={list(decision.rule_reasons)}")
+                    if not decision.candidate:
+                        self.scan_filtered_count += 1
+                        try:
+                            self.history.record_prefiltered(
+                                stats, source=f"扫描第 {i + 1} 格",
+                                reasons=decision.rule_reasons,
+                                allowed_counts=decision.allowed_counts,
+                                rule_name=wp.RULE_NAME)
+                        except Exception as exc:
+                            _log(f"history write failed: {exc}")
+                        self.scan_status_var.set(
+                            f"第 {i + 1} 格：本地预筛未命中，不查价"
+                            f"（已筛掉 {self.scan_filtered_count} 张）。")
+                        continue
+                    self.scan_candidate_count += 1
                     marker = CompactMarker(self, (cx, cy), stats, pitch)
+                    marker.set_candidate()
                     self.scan_markers.append(marker)
                     self._submit_or_cached(stats, marker, source=f"扫描第 {i + 1} 格")
                 elif kind == "done":
@@ -1537,10 +1584,14 @@ class WaystoneOverlayApp:
                     self.scan_progress_var.set(f"{identified}/{total}")
                     if status == "finished":
                         self.scan_status_var.set(
-                            f"扫描完成：{total} 格中识别 {identified} 张换界石，跳过 {skipped} 格。"
+                            f"扫描完成：{total} 格中识别 {identified} 张换界石，"
+                            f"本地预筛候选 {self.scan_candidate_count} 张（已排队查价），"
+                            f"未命中 {self.scan_filtered_count} 张（未查价），其他跳过 {skipped} 格。"
                             "查价会继续排队，价格牌陆续更新。")
                     elif status == "stopped":
-                        self.scan_status_var.set("扫描已停止；已识别的换界石仍会完成查价。")
+                        self.scan_status_var.set(
+                            f"扫描已停止；本地预筛候选 {self.scan_candidate_count} 张仍会完成查价，"
+                            f"未命中 {self.scan_filtered_count} 张不查价。")
                     elif status == "foreground_lost":
                         self.scan_status_var.set("扫描中止：游戏窗口不在前台（请保持游戏在前台、不要切换窗口）。")
                     else:

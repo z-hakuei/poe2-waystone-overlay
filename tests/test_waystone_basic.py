@@ -15,6 +15,7 @@ import hotkeys  # noqa: E402
 import trade_auth  # noqa: E402
 import waystone_api as wa  # noqa: E402
 import waystone_history as wh  # noqa: E402
+import waystone_prefilter as wp  # noqa: E402
 
 
 class NetworkRouteTests(unittest.TestCase):
@@ -307,6 +308,42 @@ class LookupHistoryTests(unittest.TestCase):
             self.assertEqual(records[2]["error"], "timeout")
         finally:
             path.unlink(missing_ok=True)
+
+
+class PrefilterTests(unittest.TestCase):
+    @staticmethod
+    def _sample() -> wa.WaystoneStats:
+        return wa.parse_waystone_text(
+            (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8"))
+
+    def test_prefilter_is_local_high_recall_and_keeps_6mod_safety_net(self) -> None:
+        st = self._sample()
+        d = wp.classify(st)  # tier15, 8词, 怪物效能 31
+        self.assertTrue(d.candidate)
+        self.assertIn("怪物效能≥31", d.rule_reasons)
+        self.assertEqual(d.allowed_counts, (6, 7, 8))
+
+        six = wa.WaystoneStats(
+            tier=16, mod_count=6, pack_size=9, monster_effectiveness=28,
+            item_rarity=13, drop_chance=90, monster_rarity=41,
+            mod_count_is_exact=True)
+        self.assertTrue(wp.classify(six).candidate)  # T16 safety net
+        self.assertFalse(wp.classify(six, allowed_counts=(7, 8)).candidate)
+
+        low = wa.WaystoneStats(
+            tier=15, mod_count=7, pack_size=10, monster_effectiveness=13,
+            item_rarity=25, drop_chance=110, monster_rarity=18,
+            mod_count_is_exact=True)
+        self.assertFalse(wp.classify(low).candidate)
+        self.assertEqual(wp.rule_reasons(low), ())
+
+        # An estimated count must not hard-reject a rule hit (avoid false negatives).
+        uncertain = wa.WaystoneStats(
+            tier=15, mod_count=3, pack_size=10, monster_effectiveness=31,
+            item_rarity=25, drop_chance=110, monster_rarity=18,
+            mod_count_is_exact=False)
+        self.assertTrue(wp.classify(uncertain, allowed_counts=(7, 8)).candidate)
+        self.assertFalse(wp.classify(self._sample(), allowed_counts=()).candidate)
 
 
 class HotkeyConfigTests(unittest.TestCase):

@@ -1,7 +1,8 @@
 """Append-only local lookup history.
 
-Every completed lookup is kept, including no-match and cached results.  The
-full copied item text is included so future reports can learn from explicit
+Every completed lookup is kept, including no-match and cached results, plus
+waystones rejected by the local prefilter (with no price, not a zero price).
+The full copied item text is included so future reports can learn from explicit
 modifier names (the older overlay.log only contains numeric attributes).
 Nothing here is uploaded; the file stays under the current Windows profile.
 """
@@ -88,6 +89,31 @@ class HistoryStore:
             "from_cache": False,
             "item": self._item(stats),
             "error": str(message)[:500],
+        })
+
+    def record_prefiltered(self, stats: Any, *, source: str = "",
+                           reasons: tuple[str, ...] = (),
+                           allowed_counts: tuple[int, ...] = (),
+                           rule_name: str = "") -> None:
+        """Keep locally rejected waystones too: the price is unknown, not zero.
+
+        This is what lets a later report check whether the prefilter missed a
+        valuable item, and lets us improve the rules using the full raw text.
+        """
+        self._append({
+            "schema": HISTORY_SCHEMA,
+            "observed_at": self._stamp(),
+            "status": "prefiltered",
+            "source": source,
+            "mod_filter": "auto",
+            "from_cache": False,
+            "item": self._item(stats),
+            "prefilter": {
+                "rule": rule_name,
+                "allowed_mod_counts": list(allowed_counts),
+                "rule_reasons": list(reasons),
+                "candidate": False,
+            },
         })
 
 
