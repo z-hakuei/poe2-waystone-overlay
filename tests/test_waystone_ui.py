@@ -135,18 +135,36 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertTrue(buttons)
             for button in buttons:
                 with self.subTest(button=button._text):
-                    self.assertEqual(button._height, wui.BUTTON_HEIGHT)
-                    self.assertEqual(button._pad_x, wui.BUTTON_PAD_X)
-                    self.assertEqual(button._main_font.cget("size"), wui.BUTTON_FONT_SIZE)
-                    self.assertEqual(button._main_font.cget("weight"), "bold")
-                    self.assertEqual(button._radius, wui.BUTTON_RADIUS)
+                    height, pad_x, font_size, radius, bold = wui.BUTTON_SPECS[button._size]
+                    self.assertEqual(button._height, round(height * button._scale))
+                    self.assertEqual(button._pad_x, round(pad_x * button._scale))
+                    self.assertEqual(button._main_font.cget("size"), font_size)
+                    self.assertEqual(button._main_font.cget("weight"),
+                                     "bold" if bold else "normal")
+                    self.assertEqual(button._radius, radius * button._scale)
 
         main_buttons = [b for b in buttons_under(root) if b.winfo_toplevel() is root]
         self.assertGreaterEqual(len(main_buttons), 14)
         assert_geometry(main_buttons)
+        # Two deliberate density tiers, not one-off sizes.
+        main_commands = [
+            app.login_btn, app.lookup_btn, app.clear_btn, app.topmost_btn,
+            app.hotkey_btn, app.trade_btn, app.scan_start_btn, app.scan_stop_btn,
+        ]
+        section_controls = [
+            *app.prefilter_buttons.values(), app.prefilter_regex_btn,
+            app.scan_guide_btn, app.preview_btn,
+        ]
+        self.assertEqual({b._size for b in main_commands}, {"default"})
+        self.assertEqual({b._size for b in section_controls}, {"compact"})
+        self.assertEqual(set(main_commands) | set(section_controls), set(main_buttons))
+        self.assertEqual(wui.BUTTON_HEIGHT, 32)
+        self.assertEqual(wui.COMPACT_BUTTON_HEIGHT, 28)
+        self.assertLess(wui.COMPACT_BUTTON_FONT_SIZE, wui.BUTTON_FONT_SIZE)
         # Initially every switchable filter is selected, so the entire main
-        # window is one filled-blue command family (off filters keep the same
-        # geometry and change only their state colour).
+        # window is one filled-blue action family; size conveys primary command
+        # vs section-local controls (off filters keep their compact geometry
+        # and only change state colour).
         self.assertEqual({b._kind for b in main_buttons}, {"primary"})
 
         try:
@@ -155,6 +173,7 @@ class RedesignedUiTests(unittest.TestCase):
             dialog_buttons = buttons_under(app._prefilter_regex_window)
             assert_geometry(dialog_buttons)
             self.assertEqual({b._kind for b in dialog_buttons}, {"primary", "secondary"})
+            self.assertEqual({b._size for b in dialog_buttons}, {"default", "compact"})
             app._prefilter_regex_window.destroy()
             app._prefilter_regex_window = None
 
@@ -170,6 +189,7 @@ class RedesignedUiTests(unittest.TestCase):
             root.update()
             guide_buttons = buttons_under(app._guide_window)
             assert_geometry(guide_buttons)
+            self.assertEqual({b._size for b in guide_buttons}, {"compact"})
         finally:
             for attr in ("_prefilter_regex_window", "_hotkey_window"):
                 dialog = getattr(app, attr, None)
@@ -186,6 +206,89 @@ class RedesignedUiTests(unittest.TestCase):
                     pass
                 app._guide_window = None
                 app._guide_photo = None
+            app.status_var.set("就绪")
+            root.update()
+
+    def test_no_visible_text_is_clipped_in_main_window_or_dialogs(self) -> None:
+        root, app = self.root, self.app
+
+        def label_text(label: tk.Label) -> str:
+            try:
+                variable = label.cget("textvariable")
+                return str(label.getvar(variable)) if variable else str(label.cget("text"))
+            except (tk.TclError, AttributeError):
+                return ""
+
+        def clipped_labels(widget: tk.Misc) -> list[tuple[int, int, str]]:
+            found: list[tuple[int, int, str]] = []
+            for child in widget.winfo_children():
+                if (isinstance(child, tk.Label) and child.winfo_width() > 0
+                        and child.winfo_reqwidth() > child.winfo_width()):
+                    found.append((child.winfo_width(), child.winfo_reqwidth(),
+                                  label_text(child)))
+                found.extend(clipped_labels(child))
+            return found
+
+        try:
+            # Worst case for the shared-width calibration cards: 4K coordinates
+            # next to the hotkey pills. Every title/value must still fit.
+            pitch = int(round(float(app.scan_pitch_var.get())))
+            app._set_scan_point("start", (3456, 1980))
+            app._set_scan_point("first_end", (3456, 1980 + 5 * pitch))
+            app._set_scan_point("last_end", (3456 + 2 * pitch, 1980 + 2 * pitch))
+            root.update()
+            self.assertEqual(clipped_labels(root), [])
+            for which, label in app.scan_point_labels.items():
+                pill = app.scan_point_key_pills[which]
+                self.assertEqual(pill.winfo_manager(), "pack", which)
+                self.assertLessEqual(
+                    label.winfo_x() + label.winfo_width(), pill.winfo_x(), which)
+            self.assertEqual(root.winfo_reqheight(), 795)
+
+            # Dialogs are checked too, not only the main screen.
+            dialogs: list[tuple[str, object, str]] = []
+            app._open_prefilter_regex_dialog()
+            root.update()
+            dialogs.append(("regex", app._prefilter_regex_window,
+                            "_prefilter_regex_window"))
+            app._open_hotkey_settings()
+            root.update()
+            dialogs.append(("hotkey", app._hotkey_window, "_hotkey_window"))
+            app._open_calibration_guide()
+            root.update()
+            dialogs.append(("guide", app._guide_window, "_guide_window"))
+            for name, dialog, _attr in dialogs:
+                self.assertTrue(dialog.winfo_exists(), name)
+                self.assertEqual(clipped_labels(dialog), [], name)
+
+            # Long custom point shortcuts shorten/drop their in-card pill
+            # instead of clipping the coordinate; the full binding stays in
+            # the scan header hint.
+            values = dict(app.hotkey_bindings)
+            values["first_end"] = "Ctrl+Shift+S"
+            values["last_end"] = "Ctrl+Alt+Shift+F12"
+            self.assertIsNone(app._apply_hotkey_bindings(values))
+            root.update()
+            self.assertEqual(clipped_labels(root), [])
+            self.assertIn("Ctrl+Shift+S", app.scan_hotkey_hint_var.get())
+        finally:
+            for attr in ("_prefilter_regex_window", "_hotkey_window", "_guide_window"):
+                window = getattr(app, attr, None)
+                if window is not None:
+                    try:
+                        window.destroy()
+                    except tk.TclError:
+                        pass
+                setattr(app, attr, None)
+            app._guide_photo = None
+            app._apply_hotkey_bindings(dict(hotkeys.DEFAULT_BINDINGS))
+            for variable in (app.scan_start_var, app.scan_end_var, app.scan_last_end_var):
+                variable.set("—")
+            app.scan_point_start = app.scan_point_first_end = app.scan_point_last_end = None
+            app._update_scan_shape()
+            app._set_scan_badge("未开始", "neutral")
+            app._sync_scan_controls()
+            app.scan_status_var.set("批量扫描未开始。")
             app.status_var.set("就绪")
             root.update()
 

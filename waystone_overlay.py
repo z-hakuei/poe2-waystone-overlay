@@ -743,14 +743,15 @@ class WaystoneOverlayApp:
         for count, label in ((7, "7词"), (8, "8词"), (6, "6词补漏")):
             btn = wui.RoundedButton(
                 filter_row, label, lambda selected=count: self._toggle_prefilter_count(selected),
-                scale=s, kind="primary" if count in self.prefilter_counts else "secondary")
+                scale=s, kind="primary" if count in self.prefilter_counts else "secondary",
+                size="compact")
             btn.pack(side="left", padx=(px(4), 0))
             self.prefilter_buttons[count] = btn
         tk.Label(filter_row, text="命中筛选规则才查价", bg=wui.SURFACE,
                  fg=wui.MUTED, font=(wui.FONT_UI, 8)).pack(side="left", padx=(px(6), 0))
         self.prefilter_regex_btn = wui.RoundedButton(
             filter_row, "预筛正则", self._open_prefilter_regex_dialog, scale=s,
-            kind="primary")
+            kind="primary", size="compact")
         self.prefilter_regex_btn.pack(side="left", padx=(px(6), 0))
         wui.hairline(sb, wui.BORDER, s).pack(fill="x", pady=(px(2), px(4)))
         metrics = tk.Frame(sb, bg=wui.SURFACE)
@@ -802,7 +803,7 @@ class WaystoneOverlayApp:
         self.scan_badge.pack(side="right", anchor="e", padx=(0, px(6)))
         self.scan_guide_btn = wui.RoundedButton(
             scan_head, "标定说明", self._open_calibration_guide, scale=s,
-            kind="primary")
+            kind="primary", size="compact")
         self.scan_guide_btn.pack(side="right", anchor="e", padx=(0, px(6)))
 
         self.scan_details = tk.Frame(scan_body, bg=wui.SURFACE)
@@ -813,7 +814,7 @@ class WaystoneOverlayApp:
         inner_w = content_w - 32
         points_row = tk.Frame(details, bg=wui.SURFACE)
         points_row.pack(fill="x")
-        point_gap = 8
+        point_gap = 4
         point_w = (inner_w - 2 * point_gap) / 3.0
         self.scan_point_labels: dict[str, tk.Label] = {}
         self.scan_point_key_pills: dict[str, wui.PillLabel] = {}
@@ -825,24 +826,27 @@ class WaystoneOverlayApp:
         for index, (which, title_text, variable) in enumerate(point_defs):
             card = wui.RoundedPanel(points_row, width=point_w, scale=s, radius=10,
                                     fill=wui.SURFACE_ALT, border="#283A50",
-                                    pad_x=10, pad_y=6)
+                                    pad_x=8, pad_y=6)
             if index:
                 card.pack(side="left", padx=(px(point_gap), 0))
             else:
                 card.pack(side="left")
             cb = card.body
-            top = tk.Frame(cb, bg=wui.SURFACE_ALT)
-            top.pack(fill="x")
-            tk.Label(top, text=title_text, bg=wui.SURFACE_ALT, fg=wui.TEXT_SOFT,
-                     font=(wui.FONT_UI, 9, "bold")).pack(side="left")
-            key_pill = wui.PillLabel(top, self.hotkey_bindings[which], scale=s, kind="key",
+            # Full-width title line: the two longer "第一列终点/最后列终点" labels
+            # used to be clipped when the hotkey pill shared this row.  The
+            # pill moves next to the coordinate below instead.
+            tk.Label(cb, text=title_text, bg=wui.SURFACE_ALT, fg=wui.TEXT_SOFT,
+                     font=(wui.FONT_UI, 9, "bold")).pack(anchor="w")
+            value_row = tk.Frame(cb, bg=wui.SURFACE_ALT)
+            value_row.pack(fill="x", pady=(px(2), 0))
+            key_pill = wui.PillLabel(value_row, self.hotkey_bindings[which], scale=s, kind="key",
                                      height=20, pad_x=6, font_size=8, bold=True)
             key_pill.pack(side="right")
             self.scan_point_key_pills[which] = key_pill
-            value_lbl = tk.Label(cb, textvariable=variable, bg=wui.SURFACE_ALT,
+            value_lbl = tk.Label(value_row, textvariable=variable, bg=wui.SURFACE_ALT,
                                  fg=wui.FAINT, anchor="w",
-                                 font=(wui.FONT_MONO, 10, "bold"))
-            value_lbl.pack(anchor="w", pady=(px(2), 0))
+                                 font=(wui.FONT_MONO, 9, "bold"))
+            value_lbl.pack(side="left", fill="x", expand=True)
             self.scan_point_labels[which] = value_lbl
             card.refresh_height()
 
@@ -895,7 +899,7 @@ class WaystoneOverlayApp:
         # the long "last column shorter" text being covered by this button.
         self.preview_btn = wui.RoundedButton(
             scan_actions, "预览格子", self._toggle_scan_preview, scale=s,
-            kind="primary")
+            kind="primary", size="compact")
         self.preview_btn.pack(side="right", padx=(px(8), 0))
         self.scan_progress_badge = wui.PillLabel(
             scan_actions, "", scale=s, kind="accent", height=22, pad_x=8,
@@ -1097,6 +1101,37 @@ class WaystoneOverlayApp:
                 value = variable.get()
                 self.scan_point_labels[which].configure(
                     fg=wui.TEXT_SOFT if value not in ("", "—") else wui.FAINT)
+            self._fit_scan_point_key_pills()
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _fit_scan_point_key_pills(self) -> None:
+        """Show the full shortcut badge, or shorten it when a long custom
+        binding or a 4K-sized coordinate would otherwise clip the value text.
+
+        The full binding always remains visible in ``scan_hotkey_hint_var``.
+        """
+        try:
+            self.root.update_idletasks()
+            for which, pill in self.scan_point_key_pills.items():
+                value_lbl = self.scan_point_labels[which]
+                row = pill.master
+                available = max(0, row.winfo_width() - value_lbl.winfo_reqwidth())
+                full = str(self.hotkey_bindings.get(which, ""))
+                pill.set(full)
+                self.root.update_idletasks()
+                if pill.winfo_reqwidth() <= available:
+                    if not pill.winfo_manager():
+                        pill.pack(side="right")
+                    continue
+                short = full.rsplit("+", 1)[-1].strip()
+                pill.set(short)
+                self.root.update_idletasks()
+                if pill.winfo_reqwidth() <= available:
+                    if not pill.winfo_manager():
+                        pill.pack(side="right")
+                elif pill.winfo_manager():
+                    pill.pack_forget()
         except (AttributeError, tk.TclError):
             pass
 
@@ -1345,7 +1380,7 @@ class WaystoneOverlayApp:
                  fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 10, "bold")).pack(side="left")
         self._prefilter_regex_copy_btn = wui.RoundedButton(
             builtin_head, "复制内置正则", self._copy_builtin_prefilter_regex,
-            scale=s, kind="secondary")
+            scale=s, kind="secondary", size="compact")
         self._prefilter_regex_copy_btn.pack(side="right")
         builtin_frame = tk.Frame(body, bg=wui.BORDER)
         builtin_frame.pack(fill="x", pady=(px(4), px(8)))
@@ -1388,7 +1423,7 @@ class WaystoneOverlayApp:
         wui.RoundedButton(buttons, "保存自定义正则", self._save_custom_prefilter_regexes,
                           scale=s, kind="primary").pack(side="left")
         wui.RoundedButton(buttons, "关闭", close_dialog, scale=s,
-                          kind="secondary").pack(
+                          kind="secondary", size="compact").pack(
                               side="left", padx=(px(4), 0))
 
     def _update_prefilter_regex_summary(self) -> None:
@@ -1525,7 +1560,7 @@ class WaystoneOverlayApp:
         tk.Label(bottom, text="点格子金色边框交点，不点图标中心。",
                  bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9)).pack(side="left")
         wui.RoundedButton(bottom, "关闭", close_guide, scale=s,
-                          kind="secondary").pack(side="right")
+                          kind="secondary", size="compact").pack(side="right")
         win.update_idletasks()
         ww, wh = win.winfo_reqwidth(), win.winfo_reqheight()
         x = self.root.winfo_rootx() + (self.root.winfo_width() - ww) // 2
@@ -2102,8 +2137,7 @@ class WaystoneOverlayApp:
             self.lookup_btn.set_text("重查", hint=b["query"])
             self.clear_btn.set_text("清除", hint=b["clear"])
             self.scan_hotkey_hint_var.set(self._scan_hotkey_hint())
-            for which, pill in self.scan_point_key_pills.items():
-                pill.set(b[which])
+            self._fit_scan_point_key_pills()
             self.scan_start_btn.set_text(
                 "扫描中…" if self.scan_active else "开始扫描",
                 hint="" if self.scan_active else b["scan"])
@@ -2228,10 +2262,10 @@ class WaystoneOverlayApp:
         wui.RoundedButton(buttons, "保存并应用", self._save_hotkey_dialog, scale=s,
                           kind="primary").pack(side="left")
         wui.RoundedButton(buttons, "恢复默认", self._reset_hotkey_dialog, scale=s,
-                          kind="secondary").pack(
+                          kind="secondary", size="compact").pack(
                               side="left", padx=(px(4), 0))
         wui.RoundedButton(buttons, "取消", close_dialog, scale=s,
-                          kind="secondary").pack(
+                          kind="secondary", size="compact").pack(
                               side="left", padx=(px(4), 0))
         tk.Label(body, text="修改会立即重新注册全部热键，并保存到：" + str(self.hotkey_config_path),
                  bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
@@ -2253,16 +2287,16 @@ class WaystoneOverlayApp:
         login_buttons = tk.Frame(body, bg=wui.BG)
         login_buttons.pack(fill="x")
         wui.RoundedButton(login_buttons, "清除登录", self._clear_poesessid, scale=s,
-                          kind="secondary").pack(
+                          kind="secondary", size="compact").pack(
                               side="left")
         manual_buttons = tk.Frame(body, bg=wui.BG)
         manual_buttons.pack(fill="x", pady=(px(6), 0))
         tk.Label(manual_buttons, text="手动备用：", bg=wui.BG, fg=wui.MUTED,
                  font=(wui.FONT_UI, 8)).pack(side="left")
         wui.RoundedButton(manual_buttons, "打开登录页", self._open_login_page, scale=s,
-                          kind="secondary").pack(side="left", padx=(px(3), 0))
+                          kind="secondary", size="compact").pack(side="left", padx=(px(3), 0))
         wui.RoundedButton(manual_buttons, "从剪贴板保存", self._save_poesessid_from_clipboard,
-                          scale=s, kind="secondary").pack(
+                          scale=s, kind="secondary", size="compact").pack(
                               side="left", padx=(px(4), 0))
 
     def _login_status_text(self) -> str:

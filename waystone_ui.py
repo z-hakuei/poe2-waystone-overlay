@@ -43,13 +43,24 @@ PRIMARY_HOVER = "#2A6BE8"
 PRIMARY_PRESSED = "#1F5FD6"
 FOCUS = "#8FC4FF"
 
-# One shared geometry for every command button (primary, secondary and state
-# toggles). Colour/kind expresses intent; size, type and shape do not drift.
+# Two deliberate density tiers share one button language (same radius, weight,
+# hover/press/focus treatment). Size expresses hierarchy: primary commands use
+# the default 32px tier; controls living inside a section use the compact
+# 28px tier. Colour/kind still expresses primary vs secondary intent.
 BUTTON_HEIGHT = 32
 BUTTON_PAD_X = 10
 BUTTON_FONT_SIZE = 10
 BUTTON_RADIUS = 8
 BUTTON_BOLD = True
+COMPACT_BUTTON_HEIGHT = 28
+COMPACT_BUTTON_PAD_X = 8
+COMPACT_BUTTON_FONT_SIZE = 9
+COMPACT_BUTTON_RADIUS = 8
+BUTTON_SPECS = {
+    "default": (BUTTON_HEIGHT, BUTTON_PAD_X, BUTTON_FONT_SIZE, BUTTON_RADIUS, BUTTON_BOLD),
+    "compact": (COMPACT_BUTTON_HEIGHT, COMPACT_BUTTON_PAD_X,
+                COMPACT_BUTTON_FONT_SIZE, COMPACT_BUTTON_RADIUS, BUTTON_BOLD),
+}
 
 # Price-unit colours: Divine (highest value) > Chaos > Exalted (lowest value).
 # Brightness/contrast follows the same order on the dark console and the
@@ -180,9 +191,10 @@ class RoundedButton(tk.Canvas):
 
     def __init__(self, parent: tk.Misc, text: str, command: Callable[[], None], *,
                  scale: float, kind: str = "secondary", hint: str = "",
-                 height: float = BUTTON_HEIGHT, pad_x: float = BUTTON_PAD_X,
-                 radius: float = BUTTON_RADIUS, font_size: int = BUTTON_FONT_SIZE,
-                 bold: bool = BUTTON_BOLD) -> None:
+                 size: str = "default") -> None:
+        if size not in BUTTON_SPECS:
+            raise ValueError(f"unknown button size tier: {size!r}")
+        height, pad_x, font_size, radius, bold = BUTTON_SPECS[size]
         self._parent_bg = _parent_bg(parent)
         super().__init__(parent, bg=self._parent_bg, highlightthickness=0, bd=0,
                          relief="flat", cursor="hand2", takefocus=1)
@@ -191,6 +203,7 @@ class RoundedButton(tk.Canvas):
         self._hint = hint
         self._command = command
         self._kind = kind
+        self._size = size
         self._height = int(round(height * scale))
         self._pad_x = int(round(pad_x * scale))
         self._radius = radius * scale
