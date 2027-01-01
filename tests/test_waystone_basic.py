@@ -102,6 +102,33 @@ class RateLimitHeaderTests(unittest.TestCase):
             (300, 21603.0, 30),
         ])
 
+    def test_account_and_ip_rules_are_both_loaded(self) -> None:
+        # Live logged-in Trade2 headers (2027-01-01): every request counts
+        # against the Account rule and the IP rules at the same time.
+        search = wa.RateLimiter()
+        search.update_from_headers({
+            "x-rate-limit-rules": "Account,Ip",
+            "x-rate-limit-account": "3:5:60",
+            "x-rate-limit-account-state": "2:5:0",
+            "x-rate-limit-ip": "8:10:60,15:60:120,60:300:1800,600:21600:3600",
+            "x-rate-limit-ip-state": "1:10:0,2:60:0,3:300:0,4:21600:0",
+        })
+        self.assertEqual(
+            [(w.limit, round(w.window, 2), len(w.times)) for w in search._windows],
+            [(3, 8.0, 2), (8, 13.0, 1), (15, 63.0, 2), (60, 303.0, 3), (600, 21603.0, 4)])
+
+        fetch = wa.RateLimiter()
+        fetch.update_from_headers({
+            "x-rate-limit-rules": "Account,Ip",
+            "x-rate-limit-account": "6:4:10",
+            "x-rate-limit-account-state": "3:4:0",
+            "x-rate-limit-ip": "12:4:60,16:12:60,100:300:300,1000:10800:1800",
+            "x-rate-limit-ip-state": "2:4:0,1:12:0,2:300:0,3:10800:0",
+        })
+        self.assertEqual(
+            [(w.limit, round(w.window, 2), len(w.times)) for w in fetch._windows],
+            [(6, 7.0, 3), (12, 7.0, 2), (16, 15.0, 1), (100, 303.0, 2), (1000, 10803.0, 3)])
+
     def test_server_state_reserves_unknown_external_usage(self) -> None:
         limiter = wa.RateLimiter(windows=((5, 10.0),), latency_compensation=0.0)
         limiter.update_from_headers({
