@@ -17,6 +17,7 @@ import datetime
 import base64
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -75,6 +76,15 @@ def session_config_path() -> Path:
         return Path(override)
     base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WaystoneOverlay"
     return base / "poesessid.dat"
+
+
+def prefilter_regex_path() -> Path:
+    """User-added prefilter regexes; an env override isolates tests."""
+    override = os.environ.get("WAYSTONE_OVERLAY_PREFILTER_REGEX")
+    if override:
+        return Path(override)
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WaystoneOverlay"
+    return base / "prefilter_regexes.json"
 
 
 def login_helper_path() -> Path:
@@ -546,6 +556,10 @@ class WaystoneOverlayApp:
         self.session_path = session_config_path()
         self.poesessid = trade_auth.load_poesessid(self.session_path)
         self._hotkey_window: tk.Toplevel | None = None
+        self._prefilter_regex_window: tk.Toplevel | None = None
+        self.prefilter_regex_path = prefilter_regex_path()
+        self.custom_prefilter_patterns: list[str] = wp.load_custom_patterns(
+            self.prefilter_regex_path)
         self._web_login_proc: subprocess.Popen | None = None
         self._web_login_result: Path | None = None
         self.prefilter_counts: set[int] = set(wp.DEFAULT_COUNTS)
@@ -608,7 +622,7 @@ class WaystoneOverlayApp:
 
         # ---- Header: waystone mark, title, live-listener switch -------------
         header = tk.Frame(r, bg=wui.BG)
-        header.pack(fill="x", padx=px(outer), pady=(px(12), 0))
+        header.pack(fill="x", padx=px(outer), pady=(px(8), 0))
         wui.WaystoneMark(header, scale=s, size=34).pack(side="left")
         title_block = tk.Frame(header, bg=wui.BG)
         title_block.pack(side="left", padx=(px(12), 0))
@@ -629,10 +643,33 @@ class WaystoneOverlayApp:
                                              label="自动监听", scale=s, font_size=10)
         self.auto_switch.pack(side="right", anchor="e")
 
+        # ---- Account callout: always visible, one-click login is the anchor --
+        self.login_banner = wui.RoundedPanel(
+            r, width=content_w, scale=s, radius=12, fill=wui.LOGIN_BG,
+            border=wui.LOGIN_BORDER, pad_x=12, pad_y=5)
+        self.login_banner.pack(fill="x", padx=px(outer), pady=(px(4), 0))
+        lb = self.login_banner.body
+        self.login_btn = wui.RoundedButton(
+            lb, "一键登录", self._start_web_login, scale=s, kind="primary",
+            height=30, pad_x=12, font_size=9, bold=True)
+        self.login_btn.pack(side="right")
+        self.login_banner_state = wui.PillLabel(
+            lb, "未登录", scale=s, kind="warning", height=24, pad_x=8,
+            font_size=8, bold=True)
+        self.login_banner_state.pack(side="left")
+        self.login_banner_desc_var = tk.StringVar(
+            value="程序内登录，自动读凭证免 F12；提高 Trade2 查询上限")
+        self.login_banner_desc = tk.Label(
+            lb, textvariable=self.login_banner_desc_var, bg=wui.LOGIN_BG,
+            fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 8), anchor="w", justify="left")
+        self.login_banner_desc.pack(side="left", padx=(px(8), px(6)))
+        self.login_banner.refresh_height()
+        self._sync_login_banner()
+
         # ---- Result hero: the one dominant visual anchor ---------------------
         hero = wui.RoundedPanel(r, width=content_w, scale=s, radius=16, fill=wui.HERO,
                                 border=wui.HERO_BORDER, pad_x=18, pad_y=9)
-        hero.pack(fill="x", padx=px(outer), pady=(px(12), 0))
+        hero.pack(fill="x", padx=px(outer), pady=(px(8), 0))
         hb = hero.body
         self.result_state_lbl = tk.Label(hb, text="准备就绪", bg=wui.HERO, fg=wui.MUTED,
                                          font=(wui.FONT_UI, 9), anchor="w")
@@ -656,7 +693,7 @@ class WaystoneOverlayApp:
 
         # ---- Command row: one filled primary, quiet alternatives ------------
         actions = tk.Frame(r, bg=wui.BG)
-        actions.pack(fill="x", padx=px(outer), pady=(px(8), 0))
+        actions.pack(fill="x", padx=px(outer), pady=(px(6), 0))
         self.lookup_btn = wui.RoundedButton(actions, "重查", self.manual_lookup, scale=s,
                                              kind="primary", hint=self.hotkey_bindings["query"], height=32,
                                              pad_x=15, bold=True)
@@ -680,8 +717,8 @@ class WaystoneOverlayApp:
 
         # ---- Parsed attributes: one quiet surface, compact typographic grid --
         stats = wui.RoundedPanel(r, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
-                                 border=wui.BORDER, pad_x=16, pad_y=9)
-        stats.pack(fill="x", padx=px(outer), pady=(px(8), 0))
+                                 border=wui.BORDER, pad_x=16, pad_y=8)
+        stats.pack(fill="x", padx=px(outer), pady=(px(6), 0))
         sb = stats.body
         stats_head = tk.Frame(sb, bg=wui.SURFACE)
         stats_head.pack(fill="x")
@@ -704,8 +741,12 @@ class WaystoneOverlayApp:
                 height=24, pad_x=8, font_size=9, bold=True)
             btn.pack(side="left", padx=(px(4), 0))
             self.prefilter_buttons[count] = btn
-        tk.Label(filter_row, text="命中历史规则才查价", bg=wui.SURFACE,
+        tk.Label(filter_row, text="命中筛选规则才查价", bg=wui.SURFACE,
                  fg=wui.MUTED, font=(wui.FONT_UI, 8)).pack(side="left", padx=(px(6), 0))
+        self.prefilter_regex_btn = wui.RoundedButton(
+            filter_row, "预筛正则…", self._open_prefilter_regex_dialog, scale=s,
+            kind="secondary", height=24, pad_x=8, font_size=9)
+        self.prefilter_regex_btn.pack(side="left", padx=(px(6), 0))
         wui.hairline(sb, wui.BORDER, s).pack(fill="x", pady=(px(4), px(6)))
         metrics = tk.Frame(sb, bg=wui.SURFACE)
         metrics.pack(fill="x")
@@ -737,9 +778,9 @@ class WaystoneOverlayApp:
 
         # ---- Bulk scan: always visible ---------------------------------------
         scan_panel = wui.RoundedPanel(r, width=content_w, scale=s, radius=14,
-                                      fill=wui.SURFACE, border=wui.BORDER,
-                                      pad_x=16, pad_y=9)
-        scan_panel.pack(fill="x", padx=px(outer), pady=(px(8), 0))
+                                     fill=wui.SURFACE, border=wui.BORDER,
+                                     pad_x=16, pad_y=8)
+        scan_panel.pack(fill="x", padx=px(outer), pady=(px(6), 0))
         self.scan_panel = scan_panel
         scan_body = scan_panel.body
         scan_head = tk.Frame(scan_body, bg=wui.SURFACE)
@@ -863,7 +904,7 @@ class WaystoneOverlayApp:
         footer = tk.Frame(r, bg=wui.BG)
         self.footer = footer
         self._footer_padx = px(outer)
-        self._footer_pady = (px(8), px(10))
+        self._footer_pady = (px(6), px(8))
         footer.pack(fill="x", padx=self._footer_padx, pady=self._footer_pady)
         dot_size = px(10)
         self.status_dot = tk.Canvas(footer, width=dot_size, height=dot_size, bg=wui.BG,
@@ -1241,7 +1282,172 @@ class WaystoneOverlayApp:
             self.status_var.set("本地预筛：未选任何词条数，批量扫描不会自动查价（手动重查仍可直接查）。")
 
     def _prefilter_decision(self, stats: wa.WaystoneStats) -> wp.PrefilterDecision:
-        return wp.classify(stats, self.prefilter_counts)
+        return wp.classify(stats, self.prefilter_counts,
+                           self.custom_prefilter_patterns)
+
+    # ---- prefilter regex dialog -------------------------------------------
+    def _open_prefilter_regex_dialog(self) -> None:
+        try:
+            if (self._prefilter_regex_window is not None
+                    and self._prefilter_regex_window.winfo_exists()):
+                self._prefilter_regex_window.deiconify()
+                self._prefilter_regex_window.lift()
+                return
+        except tk.TclError:
+            self._prefilter_regex_window = None
+        s = self._ui_scale
+        px = lambda v: int(round(v * s))  # noqa: E731
+        win = tk.Toplevel(self.root)
+        self._prefilter_regex_window = win
+        win.title("预筛正则 — 换界石悬浮查价")
+        win.configure(bg=wui.BG)
+        win.resizable(False, False)
+        win.transient(self.root)
+        try:
+            win.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+
+        def close_dialog() -> None:
+            self._prefilter_regex_window = None
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", close_dialog)
+        body = tk.Frame(win, bg=wui.BG)
+        body.pack(fill="both", expand=True, padx=px(18), pady=px(14))
+        tk.Label(body, text="预筛正则", bg=wui.BG, fg=wui.TEXT,
+                 font=(wui.FONT_UI, 14, "bold")).pack(anchor="w")
+        self._prefilter_regex_summary_var = tk.StringVar()
+        self._update_prefilter_regex_summary()
+        tk.Label(body, textvariable=self._prefilter_regex_summary_var, bg=wui.BG,
+                 fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 9, "bold")).pack(
+                     anchor="w", pady=(px(2), 0))
+        tk.Label(body,
+                 text="内置 v2.1 是按解析出的数值判断，下面显示同一规则导出的等效正则（繁體中文原文）。"
+                      "可复制后改造；自定义正则每行一条，用 Python re.search 匹配完整原文，命中即候选（不受词数开关限制）。",
+                 bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w",
+                 justify="left", wraplength=px(560)).pack(
+                     anchor="w", pady=(px(3), px(8)))
+        builtin_head = tk.Frame(body, bg=wui.BG)
+        builtin_head.pack(fill="x")
+        tk.Label(builtin_head, text="正在使用的内置预筛正则（只读）", bg=wui.BG,
+                 fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 10, "bold")).pack(side="left")
+        self._prefilter_regex_copy_btn = wui.RoundedButton(
+            builtin_head, "复制内置正则", self._copy_builtin_prefilter_regex,
+            scale=s, kind="secondary", height=26, pad_x=10, font_size=9)
+        self._prefilter_regex_copy_btn.pack(side="right")
+        builtin_frame = tk.Frame(body, bg=wui.BORDER)
+        builtin_frame.pack(fill="x", pady=(px(4), px(8)))
+        self._prefilter_regex_text = tk.Text(
+            builtin_frame, height=8, width=74, wrap="char",
+            bg="#0F1925", fg=wui.TEXT_SOFT, insertbackground=wui.TEXT,
+            relief="flat", bd=0, highlightthickness=0,
+            font=(wui.FONT_MONO, 9), padx=px(6), pady=px(5))
+        builtin_scroll = tk.Scrollbar(builtin_frame, orient="vertical",
+                                      command=self._prefilter_regex_text.yview)
+        self._prefilter_regex_text.configure(yscrollcommand=builtin_scroll.set)
+        self._prefilter_regex_text.pack(side="left", fill="both", expand=True)
+        builtin_scroll.pack(side="right", fill="y")
+        self._prefilter_regex_text.insert("1.0", wp.builtin_regex())
+        self._prefilter_regex_text.configure(state="disabled")
+
+        tk.Label(body, text="我的附加正则（每行一条；空行忽略）", bg=wui.BG,
+                 fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 10, "bold")).pack(anchor="w")
+        custom_frame = tk.Frame(body, bg=wui.BORDER)
+        custom_frame.pack(fill="x", pady=(px(4), px(6)))
+        self._custom_prefilter_regex_text = tk.Text(
+            custom_frame, height=4, width=74, wrap="char",
+            bg="#0F1925", fg=wui.TEXT, insertbackground=wui.TEXT,
+            relief="flat", bd=0, highlightthickness=0,
+            font=(wui.FONT_MONO, 9), padx=px(6), pady=px(5))
+        custom_scroll = tk.Scrollbar(custom_frame, orient="vertical",
+                                     command=self._custom_prefilter_regex_text.yview)
+        self._custom_prefilter_regex_text.configure(yscrollcommand=custom_scroll.set)
+        self._custom_prefilter_regex_text.pack(side="left", fill="both", expand=True)
+        custom_scroll.pack(side="right", fill="y")
+        self._custom_prefilter_regex_text.insert(
+            "1.0", "\n".join(self.custom_prefilter_patterns))
+        self._prefilter_regex_status_var = tk.StringVar(value="")
+        tk.Label(body, textvariable=self._prefilter_regex_status_var, bg=wui.BG,
+                 fg=wui.WARNING,
+                 font=(wui.FONT_UI, 9), anchor="w", justify="left",
+                 wraplength=px(560)).pack(anchor="w")
+        buttons = tk.Frame(body, bg=wui.BG)
+        buttons.pack(fill="x", pady=(px(6), 0))
+        wui.RoundedButton(buttons, "保存自定义正则", self._save_custom_prefilter_regexes,
+                          scale=s, kind="primary", height=30, pad_x=12,
+                          bold=True).pack(side="left")
+        wui.RoundedButton(buttons, "关闭", close_dialog, scale=s,
+                          kind="secondary", height=30, pad_x=12).pack(
+                              side="left", padx=(px(4), 0))
+
+    def _update_prefilter_regex_summary(self) -> None:
+        try:
+            self._prefilter_regex_summary_var.set(
+                f"当前生效：内置 v2.1 数值规则 + {len(self.custom_prefilter_patterns)} 条自定义正则")
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _copy_builtin_prefilter_regex(self) -> str:
+        pattern = wp.builtin_regex()
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(pattern)
+            self.root.update_idletasks()
+            self._prefilter_regex_status_var.set(
+                f"已复制内置正则（{len(pattern)} 字符）到剪贴板；自定义正则请在下方编辑后保存。")
+        except (AttributeError, tk.TclError):
+            try:
+                self._prefilter_regex_status_var.set("复制失败：系统剪贴板不可用。")
+            except (AttributeError, tk.TclError):
+                pass
+        return pattern
+
+    def _save_custom_prefilter_regexes(self) -> bool:
+        try:
+            raw = self._custom_prefilter_regex_text.get("1.0", "end-1c")
+        except (AttributeError, tk.TclError):
+            return False
+        patterns: list[str] = []
+        errors: list[str] = []
+        for lineno, line in enumerate(raw.splitlines(), 1):
+            value = line.strip()
+            if not value:
+                continue
+            try:
+                re.compile(value)
+            except re.error as exc:
+                errors.append(f"第 {lineno} 行无效：{exc}")
+                continue
+            if value not in patterns:
+                patterns.append(value)
+        if errors:
+            try:
+                self._prefilter_regex_status_var.set("未保存：" + "；".join(errors[:2]))
+            except (AttributeError, tk.TclError):
+                pass
+            return False
+        try:
+            wp.save_custom_patterns(self.prefilter_regex_path, patterns)
+        except Exception as exc:
+            try:
+                self._prefilter_regex_status_var.set(f"保存失败：{exc}")
+            except (AttributeError, tk.TclError):
+                pass
+            return False
+        self.custom_prefilter_patterns = patterns
+        self._update_prefilter_regex_summary()
+        message = f"已保存 {len(patterns)} 条自定义预筛正则；之后的扫描会直接按原文匹配，命中即候选。"
+        try:
+            self._prefilter_regex_status_var.set(message)
+            self.status_var.set(message)
+        except (AttributeError, tk.TclError):
+            pass
+        _log(f"prefilter custom regexes saved: count={len(patterns)}")
+        return True
 
     # ---- backpack batch scanning -------------------------------------------
     def _get_scan_pitch(self) -> float | None:
@@ -1559,7 +1765,8 @@ class WaystoneOverlayApp:
                     decision = self._prefilter_decision(stats)
                     _log(f"scan prefilter cell={i + 1} candidate={decision.candidate} "
                          f"mods={stats.mod_count} allowed={decision.allowed_counts} "
-                         f"reasons={list(decision.rule_reasons)}")
+                         f"reasons={list(decision.rule_reasons)} "
+                         f"custom_matches={len(decision.custom_matches)}")
                     if not decision.candidate:
                         self.scan_filtered_count += 1
                         try:
@@ -1567,7 +1774,8 @@ class WaystoneOverlayApp:
                                 stats, source=f"扫描第 {i + 1} 格",
                                 reasons=decision.rule_reasons,
                                 allowed_counts=decision.allowed_counts,
-                                rule_name=wp.RULE_NAME)
+                                rule_name=wp.RULE_NAME,
+                                custom_patterns=self.custom_prefilter_patterns)
                         except Exception as exc:
                             _log(f"history write failed: {exc}")
                         self.scan_status_var.set(
@@ -1948,19 +2156,19 @@ class WaystoneOverlayApp:
         self._login_status_var = tk.StringVar(value=self._login_status_text())
         tk.Label(body, textvariable=self._login_status_var, bg=wui.BG, fg=wui.TEXT_SOFT,
                  font=(wui.FONT_UI, 9, "bold"), anchor="w").pack(anchor="w", pady=(px(2), 0))
-        tk.Label(body,
-                 text="点「一键登录（自动读取）」会在程序内打开交易站登录窗口。"
-                      "在窗口里登录 PoE 账号，成功后会自动读取并保存登录凭证，不用按 F12 或复制 Cookie。"
-                      "登录后 Trade2 对你查询的复杂度上限会提高。下面保留手动方式作备用。",
-                 bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w", justify="left",
-                 wraplength=px(390)).pack(anchor="w", pady=(px(2), px(5)))
+        self._login_help_label = tk.Label(
+            body,
+            text="主窗口顶部的「一键登录」会在程序内打开交易站登录窗口。"
+                 "在窗口里登录 PoE 账号，成功后会自动读取并保存登录凭证，不用按 F12 或复制 Cookie。"
+                 "登录后 Trade2 对你查询的复杂度上限会提高。下面保留手动方式作备用。",
+            bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w", justify="left",
+            wraplength=px(390))
+        self._login_help_label.pack(anchor="w", pady=(px(2), px(5)))
         login_buttons = tk.Frame(body, bg=wui.BG)
         login_buttons.pack(fill="x")
-        wui.RoundedButton(login_buttons, "一键登录（自动读取）", self._start_web_login, scale=s,
-                          kind="primary", height=30, pad_x=12, bold=True).pack(side="left")
         wui.RoundedButton(login_buttons, "清除登录", self._clear_poesessid, scale=s,
                           kind="secondary", height=30, pad_x=12).pack(
-                              side="left", padx=(px(4), 0))
+                              side="left")
         manual_buttons = tk.Frame(body, bg=wui.BG)
         manual_buttons.pack(fill="x", pady=(px(6), 0))
         tk.Label(manual_buttons, text="手动备用：", bg=wui.BG, fg=wui.MUTED,
@@ -1981,6 +2189,22 @@ class WaystoneOverlayApp:
             self._login_status_var.set(self._login_status_text())
         except (AttributeError, tk.TclError):
             pass
+        self._sync_login_banner()
+
+    def _sync_login_banner(self) -> None:
+        """Keep the always-visible account callout in sync with login state."""
+        try:
+            busy = self._web_login_proc is not None and self._web_login_proc.poll() is None
+            if busy:
+                state, kind, button = "登录中", "accent", "登录中…"
+            elif self.poesessid:
+                state, kind, button = "已登录", "success", "重新登录"
+            else:
+                state, kind, button = "未登录", "warning", "一键登录"
+            self.login_banner_state.set(state, kind)
+            self.login_btn.set_text(button)
+        except (AttributeError, tk.TclError):
+            pass
 
     def _open_login_page(self) -> None:
         # Logging in with the system browser is fine; the user copies the
@@ -1997,6 +2221,7 @@ class WaystoneOverlayApp:
             self._login_status_var.set(text)
         except (AttributeError, tk.TclError):
             pass
+        self._sync_login_banner()
 
     def _start_web_login(self) -> None:
         """Open the in-app WebView2 login window; poll its temp result file."""

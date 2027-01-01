@@ -7,7 +7,12 @@ a promise that the map is worth 5C.
 """
 from __future__ import annotations
 
+import itertools
+import json
+import re
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 from typing import Iterable
 
 from waystone_api import WaystoneStats
@@ -23,10 +28,149 @@ class PrefilterDecision:
     mod_count: int | None
     mod_count_exact: bool
     allowed_counts: tuple[int, ...]
+    custom_matches: tuple[str, ...] = ()
 
 
 def _at_least(value: float | None, threshold: float) -> bool:
     return value is not None and value >= threshold
+
+
+# The exported regex reflects the numeric rule above for a Traditional Chinese
+# item copy.  It is for viewing/copying and as a starting point for custom
+# patterns; the authoritative built-in decision still uses parsed numbers.
+_ZH_TW_LABELS = {
+    "monster_rarity": "怪物稀有度",
+    "monster_effectiveness": "怪物效能",
+    "drop_chance": "換界石掉落機率",
+    "item_rarity": "物品稀有度",
+    "pack_size": "怪群大小",
+}
+_NEAR = (
+    ("monster_rarity", 51), ("monster_effectiveness", 26),
+    ("drop_chance", 115), ("item_rarity", 47), ("pack_size", 27),
+)
+_SINGLE = (
+    ("monster_rarity", 60), ("monster_effectiveness", 31),
+    ("drop_chance", 135), ("item_rarity", 55), ("pack_size", 32),
+)
+_PAIRS = (
+    ("item_rarity", 42, "monster_rarity", 42),
+    ("monster_effectiveness", 29, "item_rarity", 40),
+    ("drop_chance", 130, "monster_rarity", 42),
+    ("monster_effectiveness", 29, "drop_chance", 120),
+)
+
+
+def _ge_digits(n: int) -> str:
+    """Regex fragment for a non-negative integer >= n (up to 999+)."""
+    if n < 10:
+        return f"(?:[{n}-9]|[1-9]\\d+)"
+    if n < 100:
+        tens, ones = divmod(n, 10)
+        parts = []
+        if ones == 0:
+            parts.append(f"[{tens}-9]\\d")
+        else:
+            if ones == 9:
+                parts.append(f"{tens}9")
+            else:
+                parts.append(f"{tens}[{ones}-9]")
+            if tens < 9:
+                parts.append(f"[{tens + 1}-9]\\d")
+        parts.append(r"[1-9]\d{2,}")
+        return "(?:" + "|".join(parts) + ")"
+    if n < 1000:
+        hundreds, rest = divmod(n, 100)
+        tens, ones = divmod(rest, 10)
+        parts = []
+        if tens == 0:
+            if ones == 0:
+                parts.append(f"{hundreds}\\d\\d")
+            elif ones == 9:
+                parts.append(f"{hundreds}09")
+            else:
+                parts.append(f"{hundreds}0[{ones}-9]")
+            parts.append(f"{hundreds}[1-9]\\d")
+        else:
+            if ones == 0:
+                parts.append(f"{hundreds}{tens}\\d")
+            elif ones == 9:
+                parts.append(f"{hundreds}{tens}9")
+            else:
+                parts.append(f"{hundreds}{tens}[{ones}-9]")
+            if tens < 9:
+                parts.append(f"{hundreds}[{tens + 1}-9]\\d")
+        if hundreds < 9:
+            parts.append(f"[{hundreds + 1}-9]\\d{{2}}")
+        parts.append(r"[1-9]\d{3,}")
+        return "(?:" + "|".join(parts) + ")"
+    raise ValueError("threshold range unsupported: %r" % n)
+
+
+def _has(field: str, threshold: int) -> str:
+    return (f"(?=[\\s\\S]*{_ZH_TW_LABELS[field]}: \\+"
+            f"{_ge_digits(threshold)}%)")
+
+
+def _tier_has() -> str:
+    return f"(?=[\\s\\S]*換界石（階級\\s*{_ge_digits(16)}）)"
+
+
+@lru_cache(maxsize=1)
+def builtin_regex() -> str:
+    """Return a regex equivalent to the built-in v2.1 rule (zh-TW copy).
+
+    Python lookaheads let us express pairs without depending on the order of
+    stat lines.  The app's parsed-number rule remains authoritative; this is
+    the string shown/copied in the prefilter regex dialog.
+    """
+    parts: list[str] = []
+    parts.extend(_has(field, threshold) for field, threshold in _SINGLE)
+    parts.extend(_has(a, av) + _has(b, bv) for a, av, b, bv in _PAIRS)
+    parts.extend(_has(a, av) + _has(b, bv)
+                 for (a, av), (b, bv) in itertools.combinations(_NEAR, 2))
+    t16_secondary = [
+        _has("monster_effectiveness", 16), _has("drop_chance", 110),
+        _has("pack_size", 26), _has("monster_rarity", 48),
+        _has("item_rarity", 40)
+        + "(?:" + _has("monster_rarity", 36) + "|"
+        + _has("drop_chance", 105) + ")",
+    ]
+    parts.append("(?:" + _tier_has() + "(?:" + "|".join(t16_secondary) + "))")
+    return "(?:" + "|".join(parts) + ")"
+
+
+def load_custom_patterns(path: Path | str) -> list[str]:
+    """Load user-added regexes from a small JSON list, skipping junk."""
+    p = Path(path)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()]
+
+
+def save_custom_patterns(path: Path | str, patterns: Iterable[str]) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(list(patterns), ensure_ascii=False, indent=2),
+                 encoding="utf-8")
+
+
+def custom_matches(stats: WaystoneStats, patterns: Iterable[str]) -> tuple[str, ...]:
+    """Return the custom patterns whose re.search matches the copied text."""
+    if not stats.raw_text:
+        return ()
+    matched: list[str] = []
+    for pattern in patterns:
+        try:
+            if re.search(pattern, stats.raw_text, re.MULTILINE):
+                matched.append(pattern)
+        except re.error:
+            continue  # an invalid saved line must never break a scan
+    return tuple(matched)
 
 
 def rule_reasons(stats: WaystoneStats) -> tuple[str, ...]:
@@ -90,7 +234,8 @@ def rule_reasons(stats: WaystoneStats) -> tuple[str, ...]:
 
 
 def classify(stats: WaystoneStats,
-             allowed_counts: Iterable[int] = DEFAULT_COUNTS) -> PrefilterDecision:
+             allowed_counts: Iterable[int] = DEFAULT_COUNTS,
+             custom_patterns: Iterable[str] = ()) -> PrefilterDecision:
     """Classify locally; never performs network/API calls.
 
     Default counts are 6 (补漏), 7 and 8.  History shows that restricting to
@@ -110,10 +255,14 @@ def classify(stats: WaystoneStats,
         count_ok = True  # unknown/estimated count: rule-only fallback
     else:
         count_ok = count in allowed
+    matches = custom_matches(stats, custom_patterns)
     return PrefilterDecision(
-        candidate=bool(reasons) and count_ok,
+        # A user regex is an explicit override: it is not blocked by the
+        # built-in word-count switches.
+        candidate=(bool(reasons) and count_ok) or bool(matches),
         rule_reasons=reasons,
         mod_count=count,
         mod_count_exact=bool(stats.mod_count_is_exact),
         allowed_counts=allowed,
+        custom_matches=matches,
     )

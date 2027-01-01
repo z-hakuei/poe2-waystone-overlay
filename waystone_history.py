@@ -94,7 +94,8 @@ class HistoryStore:
     def record_prefiltered(self, stats: Any, *, source: str = "",
                            reasons: tuple[str, ...] = (),
                            allowed_counts: tuple[int, ...] = (),
-                           rule_name: str = "") -> None:
+                           rule_name: str = "",
+                           custom_patterns: tuple[str, ...] = ()) -> None:
         """Keep locally rejected waystones too: the price is unknown, not zero.
 
         This is what lets a later report check whether the prefilter missed a
@@ -113,6 +114,7 @@ class HistoryStore:
                 "allowed_mod_counts": list(allowed_counts),
                 "rule_reasons": list(reasons),
                 "candidate": False,
+                "custom_patterns": list(custom_patterns),
             },
         })
 

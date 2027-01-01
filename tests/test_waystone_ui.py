@@ -19,6 +19,7 @@ import trade_auth  # noqa: E402
 import waystone_api as wa  # noqa: E402
 import waystone_history as wh  # noqa: E402
 import waystone_overlay as wo  # noqa: E402
+import waystone_prefilter as wp  # noqa: E402
 import waystone_ui as wui  # noqa: E402
 
 
@@ -36,6 +37,7 @@ class PaletteContrastTests(unittest.TestCase):
     def test_text_and_control_contrast_tokens(self) -> None:
         pairs = [
             (wui.TEXT, wui.BG), (wui.TEXT, wui.SURFACE), (wui.TEXT_SOFT, wui.HERO),
+            (wui.TEXT_SOFT, wui.LOGIN_BG),
             (wui.MUTED, wui.BG), (wui.MUTED, wui.SURFACE), (wui.MUTED, wui.HERO),
             (wui.FAINT, wui.SURFACE), (wui.FAINT, wui.SURFACE_ALT),
             (wui.GOLD, wui.HERO), (wui.BLUE, wui.HERO), (wui.RED, wui.HERO),
@@ -68,9 +70,11 @@ class RedesignedUiTests(unittest.TestCase):
         cls.hotkey_config_file = Path(__file__).parent / f"_hotkeys_test_ui_{os.getpid()}.json"
         cls.session_file = Path(__file__).parent / f"_poesessid_test_ui_{os.getpid()}.dat"
         cls.history_file = Path(__file__).parent / f"_history_test_ui_{os.getpid()}.jsonl"
+        cls.prefilter_regex_file = Path(__file__).parent / f"_prefilter_regex_test_ui_{os.getpid()}.json"
         cls.login_profile_dir = Path(__file__).parent / f"_login_profile_test_ui_{os.getpid()}"
         shutil.rmtree(cls.login_profile_dir, ignore_errors=True)
         cls.history_file.unlink(missing_ok=True)
+        cls.prefilter_regex_file.unlink(missing_ok=True)
         for leftover in (cls.hotkey_config_file,
                          cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp"),
                          cls.session_file, cls.session_file.with_name(cls.session_file.name + ".tmp")):
@@ -79,6 +83,7 @@ class RedesignedUiTests(unittest.TestCase):
             os.environ, {"WAYSTONE_OVERLAY_HOTKEYS": str(cls.hotkey_config_file),
                          "WAYSTONE_OVERLAY_SESSION": str(cls.session_file),
                          "WAYSTONE_OVERLAY_HISTORY": str(cls.history_file),
+                         "WAYSTONE_OVERLAY_PREFILTER_REGEX": str(cls.prefilter_regex_file),
                          "WAYSTONE_OVERLAY_LOGIN_PROFILE": str(cls.login_profile_dir)})
         cls.hotkey_env.start()
         cls.patch = mock.patch.object(hotkeys.GlobalHotkey, "start", autospec=True,
@@ -103,6 +108,7 @@ class RedesignedUiTests(unittest.TestCase):
                              cls.session_file,
                              cls.session_file.with_name(cls.session_file.name + ".tmp"),
                              cls.history_file,
+                             cls.prefilter_regex_file,
                              cls.session_file.with_name("login_result.txt")):
                 leftover.unlink(missing_ok=True)
             shutil.rmtree(cls.login_profile_dir, ignore_errors=True)
@@ -117,6 +123,14 @@ class RedesignedUiTests(unittest.TestCase):
     def test_hotkeys_are_configurable_and_saved(self) -> None:
         root, app = self.root, self.app
         self.assertEqual(app.hotkey_bindings, hotkeys.DEFAULT_BINDINGS)
+        # One-click login is promoted to an always-visible main-window banner.
+        self.assertIs(app.login_btn.master, app.login_banner.body)
+        self.assertEqual(app.login_btn._text, "一键登录")
+        self.assertEqual(app.login_btn._kind, "primary")
+        self.assertEqual(app.login_banner_state._text, "未登录")
+        self.assertIn("程序内登录", app.login_banner_desc_var.get())
+        self.assertIn("免 F12", app.login_banner_desc_var.get())
+        self.assertIn("Trade2", app.login_banner_desc_var.get())
         self.assertEqual(app.lookup_btn._hint, "F8")
         self.assertEqual(app.clear_btn._hint, "F10")
         self.assertEqual(app.scan_point_key_pills["start"]._text, "F5")
@@ -130,6 +144,9 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertTrue(app._hotkey_window.winfo_exists())
             self.assertEqual(app._hotkey_vars["query"].get(), "F8")
             self.assertIn("未登录", app._login_status_var.get())
+            help_text = app._login_help_label.cget("text")
+            self.assertIn("主窗口顶部的「一键登录」", help_text)
+            self.assertIn("不用按 F12 或复制 Cookie", help_text)
             token = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
             with mock.patch.object(wo, "read_clipboard_text",
                                    return_value="foo=1; POESESSID=" + token + "; bar=2"):
@@ -162,6 +179,8 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertEqual(app.scan_start_btn._hint, "F11")
         self.assertIsNone(app.poesessid)
         self.assertIsNone(app.worker.poesessid)
+        self.assertEqual(app.login_banner_state._text, "未登录")
+        self.assertEqual(app.login_btn._text, "一键登录")
         self.assertLessEqual(root.winfo_width(), 490)
         app.status_var.set("就绪")  # leave the shared app in its initial state
 
@@ -192,6 +211,8 @@ class RedesignedUiTests(unittest.TestCase):
                 self.assertEqual(args[args.index("--profile") + 1], str(wo.login_profile_path()))
                 self.assertEqual(args[args.index("--out") + 1], str(result_path))
                 self.assertIn("登录窗口已打开", app.status_var.get())
+                self.assertEqual(app.login_banner_state._text, "登录中")
+                self.assertEqual(app.login_btn._text, "登录中…")
                 result_path.write_text("WAITING", encoding="utf-8")
                 with mock.patch.object(root, "after") as after:
                     app._poll_web_login()
@@ -205,6 +226,8 @@ class RedesignedUiTests(unittest.TestCase):
                     after.assert_not_called()
                 self.assertIsNone(app._web_login_proc)
                 self.assertIn("未返回结果", app.status_var.get())
+                self.assertEqual(app.login_banner_state._text, "未登录")
+                self.assertEqual(app.login_btn._text, "一键登录")
                 proc.returncode = None
                 app._start_web_login()
                 token = "abcdefabcdefabcdefabcdefabcdefabcdef"
@@ -215,6 +238,10 @@ class RedesignedUiTests(unittest.TestCase):
                 self.assertEqual(app.worker.poesessid, token)
                 self.assertEqual(trade_auth.load_poesessid(app.session_path), token)
                 self.assertIn("登录成功", app.status_var.get())
+                self.assertEqual(app.login_banner_state._text, "已登录")
+                self.assertEqual(app.login_btn._text, "重新登录")
+                # The explanatory banner copy stays visible after login.
+                self.assertIn("免 F12", app.login_banner_desc_var.get())
                 self.assertFalse(result_path.exists())
         finally:
             app._web_login_proc = None
@@ -224,6 +251,67 @@ class RedesignedUiTests(unittest.TestCase):
             result_path.unlink(missing_ok=True)
         self.assertIsNone(app.poesessid)
         self.assertIsNone(app.worker.poesessid)
+        self.assertEqual(app.login_banner_state._text, "未登录")
+        self.assertEqual(app.login_btn._text, "一键登录")
+
+    def test_prefilter_regex_button_copy_add_and_validation(self) -> None:
+        root, app = self.root, self.app
+        filter_row = app.prefilter_regex_btn.master
+        label_texts = [w.cget("text") for w in filter_row.winfo_children()
+                       if w.winfo_class() == "Label"]
+        self.assertIn("命中筛选规则才查价", label_texts)
+        self.assertEqual(app.prefilter_regex_btn._text, "预筛正则…")
+        self.click(app.prefilter_regex_btn)
+        root.update()
+        dialog = app._prefilter_regex_window
+        self.assertIsNotNone(dialog)
+        self.assertTrue(dialog.winfo_exists())
+        try:
+            shown = app._prefilter_regex_text.get("1.0", "end-1c")
+            self.assertEqual(shown, wp.builtin_regex())
+            self.assertIn("2.1", app._prefilter_regex_summary_var.get())
+            with mock.patch.object(root, "clipboard_clear") as clear, \
+                    mock.patch.object(root, "clipboard_append") as append, \
+                    mock.patch.object(root, "update_idletasks"):
+                self.assertEqual(app._copy_builtin_prefilter_regex(), shown)
+                clear.assert_called_once()
+                append.assert_called_once_with(shown)
+            self.assertIn("已复制", app._prefilter_regex_status_var.get())
+
+            app._custom_prefilter_regex_text.delete("1.0", "end")
+            app._custom_prefilter_regex_text.insert("1.0", "([")
+            self.assertFalse(app._save_custom_prefilter_regexes())
+            self.assertIn("未保存", app._prefilter_regex_status_var.get())
+            self.assertEqual(app.custom_prefilter_patterns, [])
+            self.assertFalse(app.prefilter_regex_path.exists())
+
+            patterns = "獨特詞\n\n冷卻[0-9]+"
+            app._custom_prefilter_regex_text.delete("1.0", "end")
+            app._custom_prefilter_regex_text.insert("1.0", patterns)
+            self.assertTrue(app._save_custom_prefilter_regexes())
+            self.assertEqual(app.custom_prefilter_patterns, ["獨特詞", "冷卻[0-9]+"])
+            self.assertEqual(wp.load_custom_patterns(app.prefilter_regex_path),
+                             ["獨特詞", "冷卻[0-9]+"])
+            self.assertIn("2 条", app._prefilter_regex_status_var.get())
+            self.assertIn("2 条", app._prefilter_regex_summary_var.get())
+            low = wa.WaystoneStats(
+                tier=15, mod_count=6, pack_size=10, monster_effectiveness=13,
+                item_rarity=25, drop_chance=110, monster_rarity=18,
+                mod_count_is_exact=True, raw_text="這張圖有獨特詞")
+            decision = app._prefilter_decision(low)
+            self.assertTrue(decision.candidate)
+            self.assertEqual(decision.custom_matches, ("獨特詞",))
+        finally:
+            try:
+                if dialog is not None and dialog.winfo_exists():
+                    dialog.destroy()
+            except tk.TclError:
+                pass
+            app._prefilter_regex_window = None
+            app.custom_prefilter_patterns = []
+            app.prefilter_regex_path.unlink(missing_ok=True)
+            app.status_var.set("就绪")
+            root.update()
 
     def test_prefilter_controls_and_candidate_only_history(self) -> None:
         root, app = self.root, self.app
@@ -345,6 +433,8 @@ class RedesignedUiTests(unittest.TestCase):
         # The scan workflow is fully visible from the start; there is no toggle.
         self.assertEqual(app.scan_details.winfo_manager(), "pack")
         self.assertLessEqual(root.winfo_reqheight(), 800)
+        self.assertGreaterEqual(app.login_banner_desc.winfo_width(),
+                                app.login_banner_desc.winfo_reqwidth())
 
         # Risk stays explicit and requires an active opt-in; the CTA keeps the uniform blue style.
         self.assertFalse(app.scan_confirm_var.get())

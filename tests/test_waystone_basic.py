@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import io
+import json
+import os
+import re
 import sys
 import time
 import unittest
@@ -385,6 +388,69 @@ class PrefilterTests(unittest.TestCase):
         # One near-high stat alone is still below the prefilter.
         one_high = st(drop_chance=115)
         self.assertFalse(wp.classify(one_high).candidate)
+
+    def test_builtin_regex_preview_matches_rule_and_custom_patterns_override_counts(self) -> None:
+        def text(tier=15, mr=18, eff=13, iir=25, drop=110, pack=10):
+            return (f"換界石（階級 {tier}）\n"
+                    f"怪物稀有度: +{mr}% (augmented)\n"
+                    f"怪物效能: +{eff}% (augmented)\n"
+                    f"物品稀有度: +{iir}% (augmented)\n"
+                    f"換界石掉落機率: +{drop}% (augmented)\n"
+                    f"怪群大小: +{pack}% (augmented)")
+
+        def stats(**kw):
+            values = dict(tier=15, mr=18, eff=13, iir=25, drop=110, pack=10)
+            values.update(kw)
+            return wa.WaystoneStats(
+                tier=values["tier"], mod_count=8, pack_size=values["pack"],
+                monster_effectiveness=values["eff"], item_rarity=values["iir"],
+                drop_chance=values["drop"], monster_rarity=values["mr"],
+                mod_count_is_exact=True, raw_text=text(**values))
+
+        pattern = wp.builtin_regex()
+        self.assertGreater(len(pattern), 1000)  # full v2.1, not the short stash v1
+        self.assertTrue(re.search(pattern, self._sample().raw_text))
+        low = stats()
+        self.assertFalse(wp.rule_reasons(low))
+        self.assertIsNone(re.search(pattern, low.raw_text))
+        short = {"monster_rarity": "mr", "monster_effectiveness": "eff",
+                 "item_rarity": "iir", "drop_chance": "drop", "pack_size": "pack"}
+        for field, threshold in wp._SINGLE:
+            over = stats(**{short[field]: threshold})
+            under = stats(**{short[field]: threshold - 1})
+            self.assertTrue(wp.rule_reasons(over), field)
+            self.assertTrue(re.search(pattern, over.raw_text), (field, threshold))
+            self.assertFalse(wp.rule_reasons(under), field)
+            self.assertIsNone(re.search(pattern, under.raw_text), (field, threshold - 1))
+        for a, av, b, bv in wp._PAIRS:
+            over = stats(**{short[a]: av, short[b]: bv})
+            under = stats(**{short[a]: av, short[b]: bv - 1})
+            self.assertTrue(wp.rule_reasons(over), (a, av, b, bv))
+            self.assertEqual(bool(re.search(pattern, over.raw_text)), bool(wp.rule_reasons(over)),
+                             (a, av, b, bv))
+            self.assertEqual(bool(re.search(pattern, under.raw_text)), bool(wp.rule_reasons(under)),
+                             (a, av, b, bv - 1))
+        t16_low = stats(tier=16, drop=90)
+        self.assertFalse(wp.rule_reasons(t16_low))
+        self.assertIsNone(re.search(pattern, t16_low.raw_text))
+
+        path = Path(__file__).parent / f"_prefilter_regex_unit_{os.getpid()}.json"
+        try:
+            path.unlink(missing_ok=True)
+            wp.save_custom_patterns(path, [r"獨特詞"])
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), [r"獨特詞"])
+            self.assertEqual(wp.load_custom_patterns(path), [r"獨特詞"])
+            custom = wp.WaystoneStats(
+                tier=15, mod_count=6, pack_size=10, monster_effectiveness=13,
+                item_rarity=25, drop_chance=110, monster_rarity=18,
+                mod_count_is_exact=True, raw_text="這張圖有獨特詞")
+            self.assertFalse(wp.classify(custom).candidate)
+            decision = wp.classify(custom, allowed_counts=(), custom_patterns=[r"獨特詞"])
+            self.assertTrue(decision.candidate)
+            self.assertEqual(decision.custom_matches, (r"獨特詞",))
+            self.assertFalse(wp.classify(custom, custom_patterns=["(["]).candidate)
+        finally:
+            path.unlink(missing_ok=True)
 
 
 class HotkeyConfigTests(unittest.TestCase):
