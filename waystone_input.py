@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import statistics
 import time
 from ctypes import wintypes
 
@@ -119,16 +120,21 @@ def any_key_pressed(vk: int) -> bool:
 def enumerate_cells(start: tuple[int, int], first_col_end: tuple[int, int],
                     last_col_end: tuple[int, int], pitch_x: float,
                     pitch_y: float | None = None) -> tuple[list[tuple[int, int]], int, int]:
-    """Return the scan area from three clicked cell centres (column-major order).
+    """Return the snapped scan grid from three cell-border corner anchors.
 
-    Three points determine a last-column-ragged scan area:
-      * ``start``         = top-left cell centre
-      * ``first_col_end`` = bottom cell centre of the first/left column
-        (sets the number of rows for every normal/middle column);
-      * ``last_col_end``  = the bottom cell centre of the LAST column.  Its x
-        gives the column count, and its y gives how far the last column is
-        scanned (the last column starts at the top row and stops at this cell).
+    Three border intersections determine a last-column-ragged scan area:
+      * ``start``         = top-left corner of the top-left cell
+      * ``first_col_end`` = bottom-left corner of the bottom cell of the first column
+      * ``last_col_end``  = bottom-right corner of the bottom cell of the LAST column
+        (the last column starts at the top row and stops at this row).
         It need not be on the same row as first_col_end.
+
+    Border intersections are much easier to hit than the centre of an icon-
+    covered cell.  The configured cell pitch decides the row/column counts;
+    the grid origin is estimated as the median of the compatible corner
+    positions, and every scan coordinate is generated on that even-pitch
+    lattice.  A slightly-off capture therefore cannot skew the spacing or
+    push later columns/rows off their cells.
 
     Columns before the last are full-height.  The last column is truncated to
     ``last_rows`` cells; it may be shorter (or longer) than the first column.
@@ -145,17 +151,19 @@ def enumerate_cells(start: tuple[int, int], first_col_end: tuple[int, int],
     x1, y1 = int(first_col_end[0]), int(first_col_end[1])
     x2, y2 = int(last_col_end[0]), int(last_col_end[1])
     if abs(x1 - x0) > pitch_x * 0.6:
-        raise ValueError("第一列终点应与起点在同一列（都放在格子中心）")
-    if y1 < y0 - pitch_y * 0.5:
-        raise ValueError("第一列终点应在起点下方（第一列最下面一格）")
-    if x2 < x0 - pitch_x * 0.5:
-        raise ValueError("最后列终点应在起点右侧")
-    if y2 < y0 - pitch_y * 0.5:
-        raise ValueError("最后列终点应在起点下方或同一行（最后列从顶行开始向下扫）")
-
-    cols = max(1, int(round((x2 - x0) / pitch_x)) + 1)
-    first_rows = max(1, int(round((y1 - y0) / pitch_y)) + 1)
-    last_rows = max(1, int(round((y2 - y0) / pitch_y)) + 1)
+        raise ValueError("第一列终点应与起点在同一列（对准格子左下角）")
+    raw_cols = (x2 - x0) / pitch_x
+    raw_rows = (y1 - y0) / pitch_y
+    raw_last_rows = (y2 - y0) / pitch_y
+    if raw_cols < 0.5:
+        raise ValueError("最后列终点应在起点右侧（对准格子右下角）")
+    if raw_rows < 0.5:
+        raise ValueError("第一列终点应在起点下方（第一列最下面一格的左下角）")
+    if raw_last_rows < 0.5:
+        raise ValueError("最后列终点应在起点下方（最后列最下面一格的右下角）")
+    cols = int(round(raw_cols))
+    first_rows = int(round(raw_rows))
+    last_rows = int(round(raw_last_rows))
     if cols == 1:
         # The only column is also the last column: its endpoint defines its height.
         rows = last_rows
@@ -165,16 +173,18 @@ def enumerate_cells(start: tuple[int, int], first_col_end: tuple[int, int],
         total = (cols - 1) * first_rows + last_rows
     if cols > 40 or rows > 40 or last_rows > 40 or total > 400:
         raise ValueError("扫描范围过大，请检查格子间距或三个标定点")
-    # Calibrate spacing from the clicked centres: the bottom of normal columns
-    # lands on first_col_end, and the right column lands on x2.
-    step_x = (x2 - x0) / (cols - 1) if cols > 1 else 0.0
-    if cols == 1:
-        step_y = (y2 - y0) / (last_rows - 1) if last_rows > 1 else 0.0
-    else:
-        step_y = (y1 - y0) / (first_rows - 1) if first_rows > 1 else 0.0
+    # Snap to the configured lattice instead of interpolating raw hotkey
+    # captures.  One corner area slightly off is outvoted by the other anchors
+    # via the median; spacing stays at the known pitch (no accumulated drift).
+    x_estimates: list[float] = [x0, x1, x2 - cols * pitch_x]
+    y_estimates: list[float] = [y0, y1 - first_rows * pitch_y,
+                                y2 - last_rows * pitch_y]
+    origin_x = float(statistics.median(x_estimates))
+    origin_y = float(statistics.median(y_estimates))
     cells: list[tuple[int, int]] = []
     for c in range(cols):           # outer: left -> right
         column_rows = last_rows if c == cols - 1 else first_rows
         for r in range(column_rows):  # inner: top -> bottom
-            cells.append((int(round(x0 + c * step_x)), int(round(y0 + r * step_y))))
+            cells.append((int(round(origin_x + (c + 0.5) * pitch_x)),
+                          int(round(origin_y + (r + 0.5) * pitch_y))))
     return cells, cols, rows

@@ -322,24 +322,50 @@ class RedesignedUiTests(unittest.TestCase):
         self.click(app.scan_confirm_cb)
         self.assertTrue(app.scan_confirm_var.get())
         self.assertEqual(app.scan_start_btn._kind, "primary")  # uniform style
-        app._set_scan_point("start", (10, 20))
-        app._set_scan_point("first_end", (10, 120))
-        app._set_scan_point("last_end", (210, 120))
+        pitch = int(round(float(app.scan_pitch_var.get())))
+        x0, y0 = 10, 20
+        x_last = round(x0 + 3 * pitch)
+        y_first = round(y0 + 2 * pitch)
+        y_last_one_row = round(y0 + pitch)
+        app._set_scan_point("start", (x0, y0))
+        app._set_scan_point("first_end", (x0, y_first))
+        app._set_scan_point("last_end", (x_last, y_first))
         root.update()
-        self.assertEqual(app.scan_start_var.get(), "(10, 20)")
-        self.assertEqual(app.scan_end_var.get(), "(10, 120)")
-        self.assertEqual(app.scan_last_end_var.get(), "(210, 120)")
+        self.assertEqual(app.scan_start_var.get(), f"({x0}, {y0})")
+        self.assertEqual(app.scan_end_var.get(), f"({x0}, {y_first})")
+        self.assertEqual(app.scan_last_end_var.get(), f"({x_last}, {y_first})")
         self.assertEqual(app.scan_shape_var.get(), "将扫 3 列 × 2 行 = 6 格")
         # F7 on the top row shortens ONLY the last column (2 rows in first columns, 1 last).
-        app._set_scan_point("last_end", (210, 20))
+        app._set_scan_point("last_end", (x_last, y_last_one_row))
         root.update()
         self.assertEqual(app.scan_shape_var.get(),
                          "将扫 3 列 = 5 格（前 2 列 2 行，最后列 1 行）")
-        app._set_scan_point("last_end", (210, 120))
+        app._set_scan_point("last_end", (x_last, y_first))
         root.update()
         self.assertEqual(app.scan_badge._text, "已标定 3/3")
         self.assertEqual(app.scan_badge._kind, "success")
         self.assertEqual(app.scan_start_btn._kind, "primary")
+
+        # The calibration overlay shows the snapped centres; any recapture or
+        # hide hides it again, so it can never be confused with result badges.
+        app._toggle_scan_preview()
+        root.update()
+        self.assertIsNotNone(app.scan_preview)
+        self.assertEqual(app.preview_btn._text, "隐藏预览")
+        self.assertEqual(app.scan_preview.win.attributes("-transparentcolor"),
+                         wo.TRANSPARENT_KEY)
+        self.assertEqual(len(app.scan_preview.canvas.find_all()), 6 * 3)
+        self.assertIn("6 格", app.scan_status_var.get())
+        app._toggle_scan_preview()
+        root.update()
+        self.assertIsNone(app.scan_preview)
+        self.assertEqual(app.preview_btn._text, "预览格子")
+        app._toggle_scan_preview()
+        root.update()
+        self.assertIsNotNone(app.scan_preview)
+        app._set_scan_point("last_end", (x_last, y_first))
+        root.update()
+        self.assertIsNone(app.scan_preview)
 
         # A running scan swaps the primary emphasis to progress/stop, with text feedback too.
         app.scan_active = True

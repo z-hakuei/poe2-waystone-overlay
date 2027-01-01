@@ -582,48 +582,62 @@ Can be used in a Map Device, allowing you to enter a Map. Waystones can only be 
 
     def test_batch_cell_order_is_top_to_bottom_then_left_to_right(self) -> None:
         from waystone_input import enumerate_cells
-        # start = top-left, end of first column = bottom-left, end of last column = bottom-right
-        cells, cols, rows = enumerate_cells((100, 100), (100, 200), (300, 200), 100)
+        # start = top-left corner, first end = bottom-left corner of the
+        # first column, last end = bottom-right corner of the last cell.
+        cells, cols, rows = enumerate_cells((100, 100), (100, 300), (400, 300), 100)
         self.assertEqual((cols, rows), (3, 2))
         self.assertEqual(cells, [
-            (100, 100), (100, 200),
-            (200, 100), (200, 200),
-            (300, 100), (300, 200),
+            (150, 150), (150, 250),
+            (250, 150), (250, 250),
+            (350, 150), (350, 250),
         ])
 
     def test_three_point_same_row_is_one_row_across_all_columns(self) -> None:
         from waystone_input import enumerate_cells
-        cells, cols, rows = enumerate_cells((100, 100), (100, 100), (300, 100), 100)
+        cells, cols, rows = enumerate_cells((100, 100), (100, 200), (400, 200), 100)
         self.assertEqual((cols, rows), (3, 1))
-        self.assertEqual(cells, [(100, 100), (200, 100), (300, 100)])
+        self.assertEqual(cells, [(150, 150), (250, 150), (350, 150)])
 
     def test_last_column_stops_at_its_endpoint_not_first_column_height(self) -> None:
         from waystone_input import enumerate_cells
-        # First column is 3 rows tall; last-column endpoint is on the TOP row.
-        # Only the last column is shortened (to that 1 row); earlier columns stay 3 rows.
-        cells, cols, rows = enumerate_cells((100, 100), (100, 300), (300, 100), 100)
+        # First column is 3 rows tall; last-column bottom is the TOP row.
+        cells, cols, rows = enumerate_cells((100, 100), (100, 400), (400, 200), 100)
         self.assertEqual((cols, rows), (3, 3))
         self.assertEqual(cells, [
-            (100, 100), (100, 200), (100, 300),
-            (200, 100), (200, 200), (200, 300),
-            (300, 100),
+            (150, 150), (150, 250), (150, 350),
+            (250, 150), (250, 250), (250, 350),
+            (350, 150),
         ])
 
     def test_last_column_may_stop_on_a_middle_row(self) -> None:
         from waystone_input import enumerate_cells
-        cells, cols, rows = enumerate_cells((100, 100), (100, 300), (300, 200), 100)
+        cells, cols, rows = enumerate_cells((100, 100), (100, 400), (400, 300), 100)
         self.assertEqual((cols, rows), (3, 3))
         self.assertEqual(cells, [
-            (100, 100), (100, 200), (100, 300),
-            (200, 100), (200, 200), (200, 300),
-            (300, 100), (300, 200),
+            (150, 150), (150, 250), (150, 350),
+            (250, 150), (250, 250), (250, 350),
+            (350, 150), (350, 250),
         ])
 
     def test_single_column_height_uses_its_last_endpoint(self) -> None:
         from waystone_input import enumerate_cells
-        cells, cols, rows = enumerate_cells((100, 100), (100, 300), (100, 200), 100)
+        cells, cols, rows = enumerate_cells((100, 100), (100, 300), (200, 300), 100)
         self.assertEqual((cols, rows), (1, 2))
-        self.assertEqual(cells, [(100, 100), (100, 200)])
+        self.assertEqual(cells, [(150, 150), (150, 250)])
+
+    def test_corner_anchors_snap_to_pitch_and_ignore_small_missanchor(self) -> None:
+        from waystone_input import enumerate_cells
+        # Ideal borders: start (100,100), first bottom y=400, last right x=400,
+        # last bottom y=300.  Rough captures are off by a few pixels.
+        cells, cols, rows = enumerate_cells((100, 100), (94, 394), (408, 306), 100)
+        self.assertEqual((cols, rows), (3, 3))
+        self.assertEqual(cells, [
+            (150, 150), (150, 250), (150, 350),
+            (250, 150), (250, 250), (250, 350),
+            (350, 150), (350, 250),
+        ])
+        self.assertEqual(cells[1][1] - cells[0][1], 100)
+        self.assertEqual(cells[3][0] - cells[0][0], 100)
 
 
 if __name__ == "__main__":

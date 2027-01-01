@@ -249,6 +249,52 @@ def compact_pct(v: float | int | None) -> str:
     return f"{f:.1f}".rstrip("0").rstrip(".") + "%"
 
 
+class ScanPreviewOverlay:
+    """Click-through yellow rings at the centres the scanner would use."""
+
+    def __init__(self, app: "WaystoneOverlayApp", cells: list[tuple[int, int]],
+                 pitch: float) -> None:
+        self.app = app
+        self.win = tk.Toplevel(app.root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg=TRANSPARENT_KEY)
+        self.win.attributes("-transparentcolor", TRANSPARENT_KEY)
+        radius = max(8, int(round(float(pitch) * 0.16)))
+        pad = radius + 3
+        left = min(x for x, _ in cells) - pad
+        top = min(y for _, y in cells) - pad
+        right = max(x for x, _ in cells) + pad
+        bottom = max(y for _, y in cells) + pad
+        w = max(1, right - left)
+        h = max(1, bottom - top)
+        self.canvas = tk.Canvas(self.win, width=w, height=h, bg=TRANSPARENT_KEY,
+                                highlightthickness=0, bd=0, relief="flat")
+        self.canvas.pack()
+        line_w = max(2, int(round(1.5 * float(getattr(app, "_ui_scale", 1.0)))))
+        color = "#FFD166"
+        for cx, cy in cells:
+            x, y = cx - left, cy - top
+            self.canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
+                                    outline=color, width=line_w)
+            self.canvas.create_line(x - radius - 4, y, x + radius + 4, y,
+                                    fill=color, width=line_w)
+            self.canvas.create_line(x, y - radius - 4, x, y + radius + 4,
+                                    fill=color, width=line_w)
+        self.win.geometry(f"{w}x{h}{left:+d}{top:+d}")
+        self.win.update_idletasks()
+        self.win.deiconify()
+        self.win.update_idletasks()
+        set_clickthrough(self.win)
+
+    def destroy(self) -> None:
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
 class CompactMarker:
     """Transparent, text-only price badge for a scanned inventory cell.
 
@@ -465,6 +511,7 @@ class WaystoneOverlayApp:
         self.scan_point_first_end: tuple[int, int] | None = None
         self.scan_point_last_end: tuple[int, int] | None = None
         self.scan_active = False
+        self.scan_preview: ScanPreviewOverlay | None = None
         self.scan_thread: threading.Thread | None = None
         self.scan_stop = threading.Event()
         self.scan_events: queue.Queue = queue.Queue()
@@ -706,9 +753,9 @@ class WaystoneOverlayApp:
         self.scan_point_labels: dict[str, tk.Label] = {}
         self.scan_point_key_pills: dict[str, wui.PillLabel] = {}
         point_defs = [
-            ("start", "起点", self.scan_start_var),
-            ("first_end", "第一列终点", self.scan_end_var),
-            ("last_end", "最后列终点", self.scan_last_end_var),
+            ("start", "起点 · 左上角", self.scan_start_var),
+            ("first_end", "第一列终点 · 左下角", self.scan_end_var),
+            ("last_end", "最后列终点 · 右下角", self.scan_last_end_var),
         ]
         for index, (which, title_text, variable) in enumerate(point_defs):
             card = wui.RoundedPanel(points_row, width=point_w, scale=s, radius=10,
@@ -746,8 +793,12 @@ class WaystoneOverlayApp:
         self.pitch_entry.pack(side="left", padx=(px(8), px(5)), ipady=px(3))
         tk.Label(settings, text="px", bg=wui.SURFACE, fg=wui.MUTED,
                  font=(wui.FONT_UI, 9)).pack(side="left")
-        self.pitch_entry.bind("<KeyRelease>", lambda _e: self._update_scan_shape())
-        self.pitch_entry.bind("<FocusOut>", lambda _e: self._update_scan_shape())
+        self.preview_btn = wui.RoundedButton(settings, "预览格子", self._toggle_scan_preview,
+                                              scale=s, kind="secondary", height=26,
+                                              pad_x=8, font_size=9, bold=True)
+        self.preview_btn.pack(side="left", padx=(px(8), 0))
+        self.pitch_entry.bind("<KeyRelease>", lambda _e: self._scan_geometry_changed())
+        self.pitch_entry.bind("<FocusOut>", lambda _e: self._scan_geometry_changed())
         self.scan_shape_label = tk.Label(settings, textvariable=self.scan_shape_var,
                                          bg=wui.SURFACE, fg=wui.MUTED, anchor="e",
                                          justify="right", font=(wui.FONT_UI, 9))
@@ -1193,9 +1244,51 @@ class WaystoneOverlayApp:
         except Exception as exc:
             self.scan_shape_var.set(f"范围错误：{exc}")
 
+    def _hide_scan_preview(self) -> None:
+        if self.scan_preview is not None:
+            self.scan_preview.destroy()
+            self.scan_preview = None
+        try:
+            self.preview_btn.set_text("预览格子")
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _scan_geometry_changed(self) -> None:
+        self._hide_scan_preview()
+        self._update_scan_shape()
+
+    def _toggle_scan_preview(self) -> None:
+        if self.scan_preview is not None:
+            self._hide_scan_preview()
+            self.scan_status_var.set("已隐藏格子预览。")
+            return
+        if (self.scan_point_start is None or self.scan_point_first_end is None
+                or self.scan_point_last_end is None):
+            self.scan_status_var.set("请先完成三点标定，再预览格子中心。")
+            return
+        pitch = self._get_scan_pitch()
+        if pitch is None:
+            self.scan_status_var.set("格子间距无效（5–500 px）。")
+            return
+        try:
+            cells, cols, rows = winput.enumerate_cells(
+                self.scan_point_start, self.scan_point_first_end,
+                self.scan_point_last_end, pitch)
+            self.scan_preview = ScanPreviewOverlay(self, cells, pitch)
+        except Exception as exc:
+            self.scan_status_var.set(f"无法显示格子预览：{exc}")
+            return
+        try:
+            self.preview_btn.set_text("隐藏预览")
+        except (AttributeError, tk.TclError):
+            pass
+        self.scan_status_var.set(
+            f"黄色十字 = app 将发送 Ctrl+Alt+C 的格子中心（{len(cells)} 格）；确认后再开始。")
+
     @staticmethod
     def _point_label(which: str) -> str:
-        return {"start": "起点", "first_end": "第一列终点", "last_end": "最后列终点"}.get(which, which)
+        return {"start": "起点（左上角）", "first_end": "第一列终点（左下角）",
+                "last_end": "最后列终点（右下角）"}.get(which, which)
 
     def _capture_start_hotkey(self) -> None:
         self._ui_serial += 1
@@ -1222,6 +1315,7 @@ class WaystoneOverlayApp:
             self.scan_last_end_var.set(f"({x}, {y})")
         else:
             return
+        self._hide_scan_preview()
         self._update_scan_shape()
         count = sum(p is not None for p in (self.scan_point_start, self.scan_point_first_end,
                                             self.scan_point_last_end))
@@ -1283,7 +1377,8 @@ class WaystoneOverlayApp:
             self.scan_status_var.set(
                 f"请先记录三个点：{self.hotkey_bindings['start']} 起点(左上)、"
                 f"{self.hotkey_bindings['first_end']} 第一列终点(左下)、"
-                f"{self.hotkey_bindings['last_end']} 最后列终点(右下)，都点在格子中心。")
+                f"{self.hotkey_bindings['last_end']} 最后列终点(右下)，"
+                "都对准格子边框的交点，不是格子中心。")
             return
         pitch = self._get_scan_pitch()
         if pitch is None:
@@ -1302,6 +1397,7 @@ class WaystoneOverlayApp:
             return
 
         # A new scan replaces the previous batch's labels.
+        self._hide_scan_preview()
         for m in self.scan_markers:
             m.destroy()
         self.scan_markers.clear()
@@ -1608,6 +1704,7 @@ class WaystoneOverlayApp:
 
     def clear_markers(self) -> None:
         was_scanning = self.scan_active
+        self._hide_scan_preview()
         _log(f"clear_markers source callback; was_scanning={was_scanning} scan_markers={len(self.scan_markers)}")
         if was_scanning:
             self.scan_stop.set()
@@ -1624,6 +1721,7 @@ class WaystoneOverlayApp:
             m.destroy()
         self.scan_markers.clear()
         self.active_lookups.clear()
+        self.active_jobs.clear()
         self.scan_progress_var.set("")
         if was_scanning:
             self.scan_status_var.set("扫描已停止，全部悬浮标记已清除。")
@@ -1645,7 +1743,7 @@ class WaystoneOverlayApp:
 
     def _scan_hotkey_hint(self) -> str:
         b = self.hotkey_bindings
-        return (f"{b['start']} / {b['first_end']} / {b['last_end']} 标定三点"
+        return (f"{b['start']} / {b['first_end']} / {b['last_end']} 标定边框角"
                 f" · {b['scan']} 开始")
 
     def _refresh_hotkey_ui(self) -> None:
@@ -2045,6 +2143,7 @@ class WaystoneOverlayApp:
                     self._web_login_result.unlink()
                 except OSError:
                     pass
+            self._hide_scan_preview()
             for m in self.scan_markers:
                 m.destroy()
             self.root.destroy()
