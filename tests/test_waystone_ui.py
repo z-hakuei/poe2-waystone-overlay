@@ -89,6 +89,9 @@ class RedesignedUiTests(unittest.TestCase):
         cls.patch = mock.patch.object(hotkeys.GlobalHotkey, "start", autospec=True,
                                       return_value=True)
         cls.patch.start()
+        # Never play real audio while the test suite records point captures.
+        cls.sound_patch = mock.patch.object(wo, "play_soft_chime", return_value=True)
+        cls.sound_patch.start()
         wo.enable_dpi_awareness()
         cls.root = tk.Tk()
         # Exercise the 100% DPI layout (logical == pixel) independent of host DPI.
@@ -102,6 +105,7 @@ class RedesignedUiTests(unittest.TestCase):
             cls.app.close()
         finally:
             cls.patch.stop()
+            cls.sound_patch.stop()
             cls.hotkey_env.stop()
             for leftover in (cls.hotkey_config_file,
                              cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp"),
@@ -452,6 +456,7 @@ class RedesignedUiTests(unittest.TestCase):
                                 app.pitch_entry.winfo_x() + app.pitch_entry.winfo_width())
         self.assertLessEqual(app.pitch_cal_btn.winfo_x() + app.pitch_cal_btn.winfo_width(),
                              app.scan_shape_label.winfo_x())
+        wo.play_soft_chime.reset_mock()
         try:
             app._set_scan_point("start", (100, 100))
             app._set_scan_point("first_end", (100, 100 + 4 * 106))
@@ -459,6 +464,7 @@ class RedesignedUiTests(unittest.TestCase):
             app.scan_pitch_var.set("80")
             app._scan_geometry_changed()
             root.update()
+            self.assertEqual(wo.play_soft_chime.call_count, 3)
             self.assertNotEqual(app.scan_shape_var.get(),
                                 "将扫 2列7格（前1列4行，末列3行）")
 

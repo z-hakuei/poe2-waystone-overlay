@@ -106,6 +106,33 @@ def calibration_guide_path() -> Path:
     return Path(__file__).resolve().parent / "assets" / "waystone-calibration-guide.png"
 
 
+def alert_sound_path() -> Path:
+    """Soft two-note chime bundled with the app; env override helps tests."""
+    override = os.environ.get("WAYSTONE_OVERLAY_ALERT_SOUND")
+    if override:
+        return Path(override)
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "waystone-chime.wav"
+    return Path(__file__).resolve().parent / "assets" / "waystone-chime.wav"
+
+
+def play_soft_chime() -> bool:
+    """Play the mellow E5→C5 chime asynchronously instead of Tk's sharp bell."""
+    path = alert_sound_path()
+    if not path.is_file():
+        _log(f"alert chime missing: {path}")
+        return False
+    try:
+        import winsound
+        winsound.PlaySound(
+            str(path),
+            winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        return True
+    except Exception as exc:
+        _log(f"alert chime playback failed: {exc}")
+        return False
+
+
 def login_profile_path() -> Path:
     """WebView2 profile used by the embedded login window."""
     override = os.environ.get("WAYSTONE_OVERLAY_LOGIN_PROFILE")
@@ -1782,10 +1809,7 @@ class WaystoneOverlayApp:
             self._set_scan_badge(f"已标定 {count}/3", "success" if count == 3 else "accent")
         self._sync_scan_controls()
         self.scan_status_var.set(f"{self._point_label(which)}已记录：({x},{y})")
-        try:
-            self.root.bell()
-        except Exception:
-            pass
+        play_soft_chime()
         _log(f"scan point {which}=({x},{y})")
 
     def _start_scan_from_button(self) -> None:

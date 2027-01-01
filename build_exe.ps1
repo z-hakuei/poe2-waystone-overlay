@@ -43,6 +43,7 @@ try {
     }
     if (-not (Test-Path (Join-Path $dist "WaystoneLogin.exe"))) { throw "WaystoneLogin.exe missing from dist" }
     if (-not (Test-Path (Join-Path $dist "waystone-calibration-guide.png"))) { throw "waystone-calibration-guide.png missing from dist" }
+    if (-not (Test-Path (Join-Path $dist "waystone-chime.wav"))) { throw "waystone-chime.wav missing from dist" }
     Write-Host "Built: $(Join-Path $appDir 'dist\WaystoneOverlay\WaystoneOverlay.exe')"
 } finally {
     Pop-Location

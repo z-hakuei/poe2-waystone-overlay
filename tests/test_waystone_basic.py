@@ -528,6 +528,44 @@ class PitchCalibrationMathTests(unittest.TestCase):
                     measure_grid_pitch(*bad)
 
 
+class AlertSoundTests(unittest.TestCase):
+    def test_bundled_chime_is_soft_and_played_asynchronously(self) -> None:
+        import math
+        import wave
+        from array import array
+        from unittest import mock
+        import waystone_overlay as wo
+
+        path = Path(__file__).resolve().parents[1] / "assets" / "waystone-chime.wav"
+        self.assertTrue(path.is_file())
+        with wave.open(str(path), "rb") as wav:
+            self.assertEqual(wav.getnchannels(), 1)
+            self.assertEqual(wav.getsampwidth(), 2)
+            self.assertEqual(wav.getframerate(), 48_000)
+            frames = wav.getnframes()
+            self.assertAlmostEqual(frames / 48_000, 0.82, places=2)
+            samples = array("h")
+            samples.frombytes(wav.readframes(frames))
+        if sys.byteorder == "big":
+            samples.byteswap()
+        peak = max(abs(value) for value in samples) / 32768.0
+        rms = math.sqrt(sum(value * value for value in samples) / len(samples)) / 32768.0
+        # A gentle two-tone chime: audible but well below a full-scale beep.
+        self.assertGreater(peak, 0.08)
+        self.assertLessEqual(peak, 0.30)
+        self.assertGreater(rms, 0.01)
+        self.assertLessEqual(rms, 0.12)
+        self.assertEqual(wo.alert_sound_path(), path)
+        import winsound
+        with mock.patch("winsound.PlaySound") as play:
+            self.assertTrue(wo.play_soft_chime())
+            args = play.call_args.args
+            self.assertEqual(args[0], str(path))
+            self.assertTrue(args[1] & winsound.SND_FILENAME)
+            self.assertTrue(args[1] & winsound.SND_ASYNC)
+            self.assertTrue(args[1] & winsound.SND_NODEFAULT)
+
+
 class ProgressFeedbackTests(unittest.TestCase):
     def test_limiter_reports_the_blocking_window_and_wait(self) -> None:
         limiter = wa.RateLimiter(windows=((2, 5.0),), latency_compensation=0.0)
