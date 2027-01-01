@@ -861,15 +861,19 @@ class WaystoneOverlayApp:
             bg="#0F1925", fg=wui.TEXT, insertbackground=wui.TEXT, relief="flat",
             bd=0, highlightthickness=max(1, px(1)), highlightbackground="#354B62",
             highlightcolor=wui.FOCUS, font=(wui.FONT_MONO, 10, "bold"))
-        self.pitch_entry.pack(side="left", padx=(px(8), px(5)), ipady=px(3))
+        self.pitch_entry.pack(side="left", padx=(px(6), px(3)), ipady=px(3))
         tk.Label(settings, text="px", bg=wui.SURFACE, fg=wui.MUTED,
                  font=(wui.FONT_UI, 9)).pack(side="left")
+        self.pitch_cal_btn = wui.RoundedButton(
+            settings, "标定间距", self._toggle_pitch_calibration, scale=s,
+            kind="primary", hint=self.hotkey_bindings["pitch"], size="compact")
+        self.pitch_cal_btn.pack(side="left", padx=(px(4), 0))
         self.pitch_entry.bind("<KeyRelease>", lambda _e: self._scan_geometry_changed())
         self.pitch_entry.bind("<FocusOut>", lambda _e: self._scan_geometry_changed())
         self.scan_shape_label = tk.Label(settings, textvariable=self.scan_shape_var,
                                          bg=wui.SURFACE, fg=wui.MUTED, anchor="e",
-                                         justify="right", font=(wui.FONT_UI, 9),
-                                         wraplength=int(round((inner_w - 124) * s)))
+                                         justify="right", font=(wui.FONT_UI, 9))
+        self.scan_shape_label.bind("<Configure>", self._fit_scan_shape_wrap)
         self.scan_shape_label.pack(side="right", fill="x", expand=True)
 
         risk = wui.RoundedPanel(details, width=inner_w, scale=s, radius=10,
@@ -903,10 +907,6 @@ class WaystoneOverlayApp:
             scan_actions, "预览格子", self._toggle_scan_preview, scale=s,
             kind="primary", size="compact")
         self.preview_btn.pack(side="right", padx=(px(8), 0))
-        self.pitch_cal_btn = wui.RoundedButton(
-            scan_actions, "标定间距", self._toggle_pitch_calibration, scale=s,
-            kind="primary", hint=self.hotkey_bindings["pitch"], size="compact")
-        self.pitch_cal_btn.pack(side="right", padx=(0, px(6)))
         self.scan_progress_badge = wui.PillLabel(
             scan_actions, "", scale=s, kind="accent", height=22, pad_x=8,
             font_size=8, bold=True)
@@ -1684,9 +1684,22 @@ class WaystoneOverlayApp:
                 self.scan_shape_var.set(f"将扫 {cols} 列 × {rows} 行 = {total} 格")
             else:
                 self.scan_shape_var.set(
-                    f"将扫 {cols} 列 = {total} 格（前 {cols - 1} 列 {rows} 行，最后列 {last_rows} 行）")
+                    f"将扫 {cols}列{total}格（前{cols - 1}列{rows}行，末列{last_rows}行）")
         except Exception as exc:
             self.scan_shape_var.set(f"范围错误：{exc}")
+
+    def _fit_scan_shape_wrap(self, event: Any = None) -> None:
+        """Keep the right-aligned scan summary inside the remaining row width."""
+        try:
+            width = int(event.width) if event is not None else self.scan_shape_label.winfo_width()
+            if width < 20:
+                return
+            target = max(60, width - 2)
+            current = int(str(self.scan_shape_label.cget("wraplength")))
+            if abs(current - target) > 1:
+                self.scan_shape_label.configure(wraplength=target)
+        except (AttributeError, tk.TclError, TypeError, ValueError):
+            pass
 
     def _hide_scan_preview(self) -> None:
         if self.scan_preview is not None:
