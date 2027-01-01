@@ -691,7 +691,7 @@ class RedesignedUiTests(unittest.TestCase):
 
     def test_redesigned_ui_flow(self) -> None:
         root, app = self.root, self.app
-        self.assertEqual(root.title(), "换界石悬浮查价 v0.4.8")
+        self.assertEqual(root.title(), "换界石悬浮查价 v0.5.0")
         self.assertFalse(hasattr(app, "markers"))
         self.assertFalse(hasattr(app, "_scan_expanded"))
         self.assertFalse(hasattr(app, "scan_toggle_btn"))

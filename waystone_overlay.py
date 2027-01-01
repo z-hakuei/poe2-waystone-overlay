@@ -39,7 +39,7 @@ import waystone_input as winput
 import waystone_prefilter as wp
 import waystone_ui as wui
 
-APP_VERSION = "v0.4.8"
+APP_VERSION = "v0.5.0"
 APP_TITLE = f"换界石悬浮查价 {APP_VERSION}"
 CACHE_TTL = 300.0
 POLL_MS = 160

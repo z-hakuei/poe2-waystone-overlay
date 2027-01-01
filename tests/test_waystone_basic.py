@@ -488,7 +488,7 @@ class HotkeyConfigTests(unittest.TestCase):
             self.assertEqual(loaded["query"], "Ctrl+Alt+Q")
             self.assertEqual(loaded["scan"], "Shift+F11")
             self.assertEqual(loaded["start"], "F5")
-            # Existing pre-v0.4.8 configs have no pitch binding: fill F9.
+            # Existing pre-v0.5.0 configs have no pitch binding: fill F9.
             old = {"version": 1, "hotkeys": {
                 k: v for k, v in hotkeys.DEFAULT_BINDINGS.items() if k != "pitch"}}
             path.write_text(json.dumps(old), encoding="utf-8")
