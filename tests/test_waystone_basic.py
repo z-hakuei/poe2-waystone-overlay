@@ -543,7 +543,7 @@ class AlertSoundTests(unittest.TestCase):
             self.assertEqual(wav.getsampwidth(), 2)
             self.assertEqual(wav.getframerate(), 48_000)
             frames = wav.getnframes()
-            self.assertAlmostEqual(frames / 48_000, 0.82, places=2)
+            self.assertAlmostEqual(frames / 48_000, 0.78, places=2)
             samples = array("h")
             samples.frombytes(wav.readframes(frames))
         if sys.byteorder == "big":

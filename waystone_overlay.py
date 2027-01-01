@@ -117,7 +117,7 @@ def alert_sound_path() -> Path:
 
 
 def play_soft_chime() -> bool:
-    """Play the mellow E5→C5 chime asynchronously instead of Tk's sharp bell."""
+    """Play the chosen light kalimba chime asynchronously instead of Tk's bell."""
     path = alert_sound_path()
     if not path.is_file():
         _log(f"alert chime missing: {path}")
