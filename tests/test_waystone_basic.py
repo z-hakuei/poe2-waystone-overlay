@@ -327,8 +327,22 @@ class PrefilterTests(unittest.TestCase):
             tier=16, mod_count=6, pack_size=9, monster_effectiveness=28,
             item_rarity=13, drop_chance=90, monster_rarity=41,
             mod_count_is_exact=True)
-        self.assertTrue(wp.classify(six).candidate)  # T16 safety net
+        self.assertTrue(wp.classify(six).candidate)  # T16 + secondary qualifier
         self.assertFalse(wp.classify(six, allowed_counts=(7, 8)).candidate)
+        plain_t16 = wa.WaystoneStats(
+            tier=16, mod_count=6, pack_size=10, monster_effectiveness=13,
+            item_rarity=25, drop_chance=90, monster_rarity=23,
+            mod_count_is_exact=True)
+        self.assertFalse(wp.classify(plain_t16).candidate)
+        self.assertEqual(wp.rule_reasons(plain_t16), ())
+        # A T16 high-value case that no other rule catches still qualifies via
+        # its secondary monster-rarity roll (48).
+        t16_rarity = wa.WaystoneStats(
+            tier=16, mod_count=6, pack_size=7, monster_effectiveness=15,
+            item_rarity=26, drop_chance=95, monster_rarity=48,
+            mod_count_is_exact=True)
+        self.assertTrue(wp.classify(t16_rarity).candidate)
+        self.assertIn("T16+且命中次要门槛", wp.rule_reasons(t16_rarity))
 
         low = wa.WaystoneStats(
             tier=15, mod_count=7, pack_size=10, monster_effectiveness=13,

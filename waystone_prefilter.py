@@ -12,7 +12,7 @@ from typing import Iterable
 
 from waystone_api import WaystoneStats
 
-RULE_NAME = "历史高召回规则 v2 2027-01-01 (含组合)"
+RULE_NAME = "历史高召回规则 v2.1 2027-01-01 (含组合)"
 DEFAULT_COUNTS: frozenset[int] = frozenset({6, 7, 8})
 
 
@@ -32,8 +32,20 @@ def _at_least(value: float | None, threshold: float) -> bool:
 def rule_reasons(stats: WaystoneStats) -> tuple[str, ...]:
     """Return human-readable reasons the historical high-recall rule hit."""
     reasons: list[str] = []
-    if stats.tier >= 16:
-        reasons.append("T16+")
+    # T16 is a weak signal by itself: only 51/138 T16 entries in the full
+    # history had median >=5C.  Require a secondary qualifier instead of
+    # sending every T16 to a price lookup.  These lower bars were mined on the
+    # T16-only subset (29 high T16 that no other rule caught vs 87 low T16):
+    # they catch every valuable T16 in history with only 12 low T16.
+    if stats.tier >= 16 and (
+            _at_least(stats.monster_effectiveness, 16)
+            or _at_least(stats.drop_chance, 110)
+            or _at_least(stats.pack_size, 26)
+            or (_at_least(stats.item_rarity, 40)
+                and (_at_least(stats.monster_rarity, 36)
+                     or _at_least(stats.drop_chance, 105)))
+            or _at_least(stats.monster_rarity, 48)):
+        reasons.append("T16+且命中次要门槛")
     if _at_least(stats.monster_rarity, 60):
         reasons.append("怪物稀有度≥60")
     if _at_least(stats.monster_effectiveness, 31):

@@ -369,6 +369,12 @@ class RedesignedUiTests(unittest.TestCase):
         root.update()
         self.assertEqual(app.scan_shape_var.get(),
                          "将扫 3 列 = 5 格（前 2 列 2 行，最后列 1 行）")
+        # Regression: this was the longest shape text; the shape label must
+        # fit its full request instead of painting underneath Preview.
+        self.assertGreaterEqual(app.scan_shape_label.winfo_width(),
+                                app.scan_shape_label.winfo_reqwidth())
+        self.assertIs(app.preview_btn.master, app.scan_actions)
+        self.assertIsNot(app.preview_btn.master, app.scan_shape_label.master)
         app._set_scan_point("last_end", (x_last, y_first))
         root.update()
         self.assertEqual(app.scan_badge._text, "已标定 3/3")
@@ -408,6 +414,9 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertEqual(app.scan_start_btn._text, "扫描中…")
         self.assertEqual(app.scan_progress_badge.winfo_manager(), "pack")
         self.assertEqual(app.scan_progress_badge._text, "2/6")
+        self.assertLessEqual(
+            app.scan_progress_badge.winfo_x() + app.scan_progress_badge.winfo_width(),
+            app.preview_btn.winfo_x())
         self.assertEqual(app.scan_status_label.cget("fg"), wui.BLUE)
 
         app.scan_active = False

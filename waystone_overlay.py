@@ -808,15 +808,12 @@ class WaystoneOverlayApp:
         self.pitch_entry.pack(side="left", padx=(px(8), px(5)), ipady=px(3))
         tk.Label(settings, text="px", bg=wui.SURFACE, fg=wui.MUTED,
                  font=(wui.FONT_UI, 9)).pack(side="left")
-        self.preview_btn = wui.RoundedButton(settings, "预览格子", self._toggle_scan_preview,
-                                              scale=s, kind="secondary", height=26,
-                                              pad_x=8, font_size=9, bold=True)
-        self.preview_btn.pack(side="left", padx=(px(8), 0))
         self.pitch_entry.bind("<KeyRelease>", lambda _e: self._scan_geometry_changed())
         self.pitch_entry.bind("<FocusOut>", lambda _e: self._scan_geometry_changed())
         self.scan_shape_label = tk.Label(settings, textvariable=self.scan_shape_var,
                                          bg=wui.SURFACE, fg=wui.MUTED, anchor="e",
-                                         justify="right", font=(wui.FONT_UI, 9))
+                                         justify="right", font=(wui.FONT_UI, 9),
+                                         wraplength=int(round((inner_w - 124) * s)))
         self.scan_shape_label.pack(side="right", fill="x", expand=True)
 
         risk = wui.RoundedPanel(details, width=inner_w, scale=s, radius=10,
@@ -834,6 +831,7 @@ class WaystoneOverlayApp:
         risk.refresh_height()
 
         scan_actions = tk.Frame(details, bg=wui.SURFACE)
+        self.scan_actions = scan_actions
         scan_actions.pack(fill="x", pady=(px(6), 0))
         self.scan_start_btn = wui.RoundedButton(
             scan_actions, "开始扫描", self._start_scan_from_button, scale=s,
@@ -843,6 +841,13 @@ class WaystoneOverlayApp:
             scan_actions, "停止", self.stop_scan, scale=s, kind="primary",
             height=32, pad_x=15, bold=True)
         self.scan_stop_btn.pack(side="left", padx=(px(6), 0))
+        # Review action lives with the start/stop commands, not in the
+        # calibration row: keeping the whole row for the shape summary avoids
+        # the long "last column shorter" text being covered by this button.
+        self.preview_btn = wui.RoundedButton(
+            scan_actions, "预览格子", self._toggle_scan_preview, scale=s,
+            kind="secondary", height=32, pad_x=12, font_size=9, bold=True)
+        self.preview_btn.pack(side="right", padx=(px(8), 0))
         self.scan_progress_badge = wui.PillLabel(
             scan_actions, "", scale=s, kind="accent", height=22, pad_x=8,
             font_size=8, bold=True)
