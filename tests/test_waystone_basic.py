@@ -345,6 +345,33 @@ class PrefilterTests(unittest.TestCase):
         self.assertTrue(wp.classify(uncertain, allowed_counts=(7, 8)).candidate)
         self.assertFalse(wp.classify(self._sample(), allowed_counts=()).candidate)
 
+    def test_composite_rules_cover_moderate_double_high_cases(self) -> None:
+        # Not only the effectiveness+item-rarity example: generic two-of-five
+        # near-threshold synergy and other mined pairs must also qualify.
+        def st(**kw):
+            base = dict(tier=15, mod_count=8, pack_size=10, monster_effectiveness=13,
+                        item_rarity=25, drop_chance=110, monster_rarity=18,
+                        mod_count_is_exact=True)
+            base.update(kw)
+            return wa.WaystoneStats(**base)
+
+        eff_iir = st(monster_effectiveness=29, item_rarity=40)
+        self.assertTrue(wp.classify(eff_iir).candidate)
+        self.assertIn("怪物效能≥29且物品稀有度≥40", wp.rule_reasons(eff_iir))
+
+        near_pair = st(item_rarity=47, drop_chance=115)  # two near-high stats
+        reasons = wp.rule_reasons(near_pair)
+        self.assertTrue(any(r.startswith("双高协同：") for r in reasons))
+        self.assertTrue(wp.classify(near_pair).candidate)
+
+        another_direction = st(monster_rarity=42, drop_chance=130)
+        self.assertTrue(wp.classify(another_direction).candidate)
+        self.assertIn("掉落機率≥130且怪物稀有度≥42", wp.rule_reasons(another_direction))
+
+        # One near-high stat alone is still below the prefilter.
+        one_high = st(drop_chance=115)
+        self.assertFalse(wp.classify(one_high).candidate)
+
 
 class HotkeyConfigTests(unittest.TestCase):
     def test_parse_plain_and_modified_hotkeys(self) -> None:
