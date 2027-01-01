@@ -120,6 +120,75 @@ class RedesignedUiTests(unittest.TestCase):
         # process the queued Tk events without relying on a private method
         tk._default_root.update()
 
+    def test_button_system_is_uniform_across_main_window_and_dialogs(self) -> None:
+        root, app = self.root, self.app
+
+        def buttons_under(widget: tk.Misc) -> list[wui.RoundedButton]:
+            found: list[wui.RoundedButton] = []
+            for child in widget.winfo_children():
+                if isinstance(child, wui.RoundedButton):
+                    found.append(child)
+                found.extend(buttons_under(child))
+            return found
+
+        def assert_geometry(buttons: list[wui.RoundedButton]) -> None:
+            self.assertTrue(buttons)
+            for button in buttons:
+                with self.subTest(button=button._text):
+                    self.assertEqual(button._height, wui.BUTTON_HEIGHT)
+                    self.assertEqual(button._pad_x, wui.BUTTON_PAD_X)
+                    self.assertEqual(button._main_font.cget("size"), wui.BUTTON_FONT_SIZE)
+                    self.assertEqual(button._main_font.cget("weight"), "bold")
+                    self.assertEqual(button._radius, wui.BUTTON_RADIUS)
+
+        main_buttons = [b for b in buttons_under(root) if b.winfo_toplevel() is root]
+        self.assertGreaterEqual(len(main_buttons), 14)
+        assert_geometry(main_buttons)
+        # Initially every switchable filter is selected, so the entire main
+        # window is one filled-blue command family (off filters keep the same
+        # geometry and change only their state colour).
+        self.assertEqual({b._kind for b in main_buttons}, {"primary"})
+
+        try:
+            app._open_prefilter_regex_dialog()
+            root.update()
+            dialog_buttons = buttons_under(app._prefilter_regex_window)
+            assert_geometry(dialog_buttons)
+            self.assertEqual({b._kind for b in dialog_buttons}, {"primary", "secondary"})
+            app._prefilter_regex_window.destroy()
+            app._prefilter_regex_window = None
+
+            app._open_hotkey_settings()
+            root.update()
+            hotkey_buttons = buttons_under(app._hotkey_window)
+            assert_geometry(hotkey_buttons)
+            self.assertEqual({b._kind for b in hotkey_buttons}, {"primary", "secondary"})
+            app._hotkey_window.destroy()
+            app._hotkey_window = None
+
+            app._open_calibration_guide()
+            root.update()
+            guide_buttons = buttons_under(app._guide_window)
+            assert_geometry(guide_buttons)
+        finally:
+            for attr in ("_prefilter_regex_window", "_hotkey_window"):
+                dialog = getattr(app, attr, None)
+                if dialog is not None:
+                    try:
+                        dialog.destroy()
+                    except tk.TclError:
+                        pass
+                    setattr(app, attr, None)
+            if app._guide_window is not None:
+                try:
+                    app._guide_window.destroy()
+                except tk.TclError:
+                    pass
+                app._guide_window = None
+                app._guide_photo = None
+            app.status_var.set("就绪")
+            root.update()
+
     def test_hotkeys_are_configurable_and_saved(self) -> None:
         root, app = self.root, self.app
         self.assertEqual(app.hotkey_bindings, hotkeys.DEFAULT_BINDINGS)
@@ -267,7 +336,7 @@ class RedesignedUiTests(unittest.TestCase):
         label_texts = [w.cget("text") for w in filter_row.winfo_children()
                        if w.winfo_class() == "Label"]
         self.assertIn("命中筛选规则才查价", label_texts)
-        self.assertEqual(app.prefilter_regex_btn._text, "预筛正则…")
+        self.assertEqual(app.prefilter_regex_btn._text, "预筛正则")
         self.click(app.prefilter_regex_btn)
         root.update()
         dialog = app._prefilter_regex_window
@@ -324,7 +393,7 @@ class RedesignedUiTests(unittest.TestCase):
         root, app = self.root, self.app
         self.assertEqual(app.scan_guide_btn._text, "标定说明")
         self.assertIs(app.scan_guide_btn.master, app.scan_badge.master)
-        self.assertEqual(app.scan_guide_btn._kind, "secondary")
+        self.assertEqual(app.scan_guide_btn._kind, "primary")
         self.assertLessEqual(
             app.scan_guide_btn.winfo_x() + app.scan_guide_btn.winfo_width(),
             app.scan_badge.winfo_x())

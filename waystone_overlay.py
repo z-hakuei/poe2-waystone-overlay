@@ -662,8 +662,7 @@ class WaystoneOverlayApp:
         self.login_banner.pack(fill="x", padx=px(outer), pady=(px(4), 0))
         lb = self.login_banner.body
         self.login_btn = wui.RoundedButton(
-            lb, "一键登录", self._start_web_login, scale=s, kind="primary",
-            height=32, pad_x=15, bold=True)
+            lb, "一键登录", self._start_web_login, scale=s, kind="primary")
         self.login_btn.pack(side="right")
         self.login_banner_state = wui.PillLabel(
             lb, "未登录", scale=s, kind="warning", height=24, pad_x=8,
@@ -707,30 +706,25 @@ class WaystoneOverlayApp:
         actions = tk.Frame(r, bg=wui.BG)
         actions.pack(fill="x", padx=px(outer), pady=(px(6), 0))
         self.lookup_btn = wui.RoundedButton(actions, "重查", self.manual_lookup, scale=s,
-                                             kind="primary", hint=self.hotkey_bindings["query"], height=32,
-                                             pad_x=15, bold=True)
+                                             kind="primary", hint=self.hotkey_bindings["query"])
         self.lookup_btn.pack(side="left")
         self.clear_btn = wui.RoundedButton(actions, "清除", self.clear_markers, scale=s,
-                                            kind="primary", hint=self.hotkey_bindings["clear"], height=32,
-                                            pad_x=15, bold=True)
+                                            kind="primary", hint=self.hotkey_bindings["clear"])
         self.clear_btn.pack(side="left", padx=(px(4), 0))
         self.topmost_btn = wui.RoundedButton(actions, "窗口置顶", self._toggle_topmost,
-                                              scale=s, kind="primary", height=32,
-                                              pad_x=15, bold=True)
+                                              scale=s, kind="primary")
         self.topmost_btn.pack(side="left", padx=(px(4), 0))
         self.hotkey_btn = wui.RoundedButton(actions, "设置", self._open_hotkey_settings,
-                                             scale=s, kind="primary", height=32,
-                                             pad_x=10, bold=True)
+                                             scale=s, kind="primary")
         self.hotkey_btn.pack(side="left", padx=(px(4), 0))
         self.trade_btn = wui.RoundedButton(actions, "打开 Trade2", self.open_trade_url,
-                                            scale=s, kind="primary", height=32,
-                                            pad_x=15, bold=True)
+                                            scale=s, kind="primary")
         self.trade_btn.pack(side="right")
 
         # ---- Parsed attributes: one quiet surface, compact typographic grid --
         stats = wui.RoundedPanel(r, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
                                  border=wui.BORDER, pad_x=16, pad_y=8)
-        stats.pack(fill="x", padx=px(outer), pady=(px(6), 0))
+        stats.pack(fill="x", padx=px(outer), pady=(px(4), 0))
         sb = stats.body
         stats_head = tk.Frame(sb, bg=wui.SURFACE)
         stats_head.pack(fill="x")
@@ -742,24 +736,23 @@ class WaystoneOverlayApp:
                                        font=(wui.FONT_UI, 8))
         self.mod_note_label.pack(side="right")
         filter_row = tk.Frame(sb, bg=wui.SURFACE)
-        filter_row.pack(fill="x", pady=(px(4), 0))
+        filter_row.pack(fill="x", pady=(px(2), 0))
         tk.Label(filter_row, text="本地预筛", bg=wui.SURFACE, fg=wui.MUTED,
                  font=(wui.FONT_UI, 9)).pack(side="left")
         self.prefilter_buttons: dict[int, wui.RoundedButton] = {}
         for count, label in ((7, "7词"), (8, "8词"), (6, "6词补漏")):
             btn = wui.RoundedButton(
                 filter_row, label, lambda selected=count: self._toggle_prefilter_count(selected),
-                scale=s, kind="primary" if count in self.prefilter_counts else "secondary",
-                height=24, pad_x=8, font_size=9, bold=True)
+                scale=s, kind="primary" if count in self.prefilter_counts else "secondary")
             btn.pack(side="left", padx=(px(4), 0))
             self.prefilter_buttons[count] = btn
         tk.Label(filter_row, text="命中筛选规则才查价", bg=wui.SURFACE,
                  fg=wui.MUTED, font=(wui.FONT_UI, 8)).pack(side="left", padx=(px(6), 0))
         self.prefilter_regex_btn = wui.RoundedButton(
-            filter_row, "预筛正则…", self._open_prefilter_regex_dialog, scale=s,
-            kind="secondary", height=24, pad_x=8, font_size=9)
+            filter_row, "预筛正则", self._open_prefilter_regex_dialog, scale=s,
+            kind="primary")
         self.prefilter_regex_btn.pack(side="left", padx=(px(6), 0))
-        wui.hairline(sb, wui.BORDER, s).pack(fill="x", pady=(px(4), px(6)))
+        wui.hairline(sb, wui.BORDER, s).pack(fill="x", pady=(px(2), px(4)))
         metrics = tk.Frame(sb, bg=wui.SURFACE)
         metrics.pack(fill="x")
         for col in range(4):
@@ -809,7 +802,7 @@ class WaystoneOverlayApp:
         self.scan_badge.pack(side="right", anchor="e", padx=(0, px(6)))
         self.scan_guide_btn = wui.RoundedButton(
             scan_head, "标定说明", self._open_calibration_guide, scale=s,
-            kind="secondary", height=26, pad_x=10, font_size=9, bold=True)
+            kind="primary")
         self.scan_guide_btn.pack(side="right", anchor="e", padx=(0, px(6)))
 
         self.scan_details = tk.Frame(scan_body, bg=wui.SURFACE)
@@ -892,18 +885,17 @@ class WaystoneOverlayApp:
         scan_actions.pack(fill="x", pady=(px(6), 0))
         self.scan_start_btn = wui.RoundedButton(
             scan_actions, "开始扫描", self._start_scan_from_button, scale=s,
-            kind="primary", hint=self.hotkey_bindings["scan"], height=32, pad_x=15, bold=True)
+            kind="primary", hint=self.hotkey_bindings["scan"])
         self.scan_start_btn.pack(side="left")
         self.scan_stop_btn = wui.RoundedButton(
-            scan_actions, "停止", self.stop_scan, scale=s, kind="primary",
-            height=32, pad_x=15, bold=True)
+            scan_actions, "停止", self.stop_scan, scale=s, kind="primary")
         self.scan_stop_btn.pack(side="left", padx=(px(6), 0))
         # Review action lives with the start/stop commands, not in the
         # calibration row: keeping the whole row for the shape summary avoids
         # the long "last column shorter" text being covered by this button.
         self.preview_btn = wui.RoundedButton(
             scan_actions, "预览格子", self._toggle_scan_preview, scale=s,
-            kind="secondary", height=32, pad_x=12, font_size=9, bold=True)
+            kind="primary")
         self.preview_btn.pack(side="right", padx=(px(8), 0))
         self.scan_progress_badge = wui.PillLabel(
             scan_actions, "", scale=s, kind="accent", height=22, pad_x=8,
@@ -1353,7 +1345,7 @@ class WaystoneOverlayApp:
                  fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 10, "bold")).pack(side="left")
         self._prefilter_regex_copy_btn = wui.RoundedButton(
             builtin_head, "复制内置正则", self._copy_builtin_prefilter_regex,
-            scale=s, kind="secondary", height=26, pad_x=10, font_size=9)
+            scale=s, kind="secondary")
         self._prefilter_regex_copy_btn.pack(side="right")
         builtin_frame = tk.Frame(body, bg=wui.BORDER)
         builtin_frame.pack(fill="x", pady=(px(4), px(8)))
@@ -1394,10 +1386,9 @@ class WaystoneOverlayApp:
         buttons = tk.Frame(body, bg=wui.BG)
         buttons.pack(fill="x", pady=(px(6), 0))
         wui.RoundedButton(buttons, "保存自定义正则", self._save_custom_prefilter_regexes,
-                          scale=s, kind="primary", height=30, pad_x=12,
-                          bold=True).pack(side="left")
+                          scale=s, kind="primary").pack(side="left")
         wui.RoundedButton(buttons, "关闭", close_dialog, scale=s,
-                          kind="secondary", height=30, pad_x=12).pack(
+                          kind="secondary").pack(
                               side="left", padx=(px(4), 0))
 
     def _update_prefilter_regex_summary(self) -> None:
@@ -1533,8 +1524,8 @@ class WaystoneOverlayApp:
         bottom.pack(fill="x", pady=(px(6), 0))
         tk.Label(bottom, text="点格子金色边框交点，不点图标中心。",
                  bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9)).pack(side="left")
-        wui.RoundedButton(bottom, "关闭", close_guide, scale=s, kind="secondary",
-                          height=30, pad_x=12, font_size=9).pack(side="right")
+        wui.RoundedButton(bottom, "关闭", close_guide, scale=s,
+                          kind="secondary").pack(side="right")
         win.update_idletasks()
         ww, wh = win.winfo_reqwidth(), win.winfo_reqheight()
         x = self.root.winfo_rootx() + (self.root.winfo_width() - ww) // 2
@@ -2235,12 +2226,12 @@ class WaystoneOverlayApp:
         buttons = tk.Frame(body, bg=wui.BG)
         buttons.pack(fill="x")
         wui.RoundedButton(buttons, "保存并应用", self._save_hotkey_dialog, scale=s,
-                          kind="primary", height=30, pad_x=12, bold=True).pack(side="left")
+                          kind="primary").pack(side="left")
         wui.RoundedButton(buttons, "恢复默认", self._reset_hotkey_dialog, scale=s,
-                          kind="secondary", height=30, pad_x=12).pack(
+                          kind="secondary").pack(
                               side="left", padx=(px(4), 0))
         wui.RoundedButton(buttons, "取消", close_dialog, scale=s,
-                          kind="secondary", height=30, pad_x=12).pack(
+                          kind="secondary").pack(
                               side="left", padx=(px(4), 0))
         tk.Label(body, text="修改会立即重新注册全部热键，并保存到：" + str(self.hotkey_config_path),
                  bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
@@ -2262,16 +2253,16 @@ class WaystoneOverlayApp:
         login_buttons = tk.Frame(body, bg=wui.BG)
         login_buttons.pack(fill="x")
         wui.RoundedButton(login_buttons, "清除登录", self._clear_poesessid, scale=s,
-                          kind="secondary", height=30, pad_x=12).pack(
+                          kind="secondary").pack(
                               side="left")
         manual_buttons = tk.Frame(body, bg=wui.BG)
         manual_buttons.pack(fill="x", pady=(px(6), 0))
         tk.Label(manual_buttons, text="手动备用：", bg=wui.BG, fg=wui.MUTED,
                  font=(wui.FONT_UI, 8)).pack(side="left")
         wui.RoundedButton(manual_buttons, "打开登录页", self._open_login_page, scale=s,
-                          kind="secondary", height=26, pad_x=9).pack(side="left", padx=(px(3), 0))
+                          kind="secondary").pack(side="left", padx=(px(3), 0))
         wui.RoundedButton(manual_buttons, "从剪贴板保存", self._save_poesessid_from_clipboard,
-                          scale=s, kind="secondary", height=26, pad_x=9).pack(
+                          scale=s, kind="secondary").pack(
                               side="left", padx=(px(4), 0))
 
     def _login_status_text(self) -> str:

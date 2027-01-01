@@ -43,6 +43,14 @@ PRIMARY_HOVER = "#2A6BE8"
 PRIMARY_PRESSED = "#1F5FD6"
 FOCUS = "#8FC4FF"
 
+# One shared geometry for every command button (primary, secondary and state
+# toggles). Colour/kind expresses intent; size, type and shape do not drift.
+BUTTON_HEIGHT = 32
+BUTTON_PAD_X = 10
+BUTTON_FONT_SIZE = 10
+BUTTON_RADIUS = 8
+BUTTON_BOLD = True
+
 # Price-unit colours: Divine (highest value) > Chaos > Exalted (lowest value).
 # Brightness/contrast follows the same order on the dark console and the
 # transparent in-game badges.  The letter itself always remains visible too.
@@ -172,8 +180,9 @@ class RoundedButton(tk.Canvas):
 
     def __init__(self, parent: tk.Misc, text: str, command: Callable[[], None], *,
                  scale: float, kind: str = "secondary", hint: str = "",
-                 height: float = 36, pad_x: float = 14, radius: float = 8,
-                 font_size: int = 10, bold: bool = False) -> None:
+                 height: float = BUTTON_HEIGHT, pad_x: float = BUTTON_PAD_X,
+                 radius: float = BUTTON_RADIUS, font_size: int = BUTTON_FONT_SIZE,
+                 bold: bool = BUTTON_BOLD) -> None:
         self._parent_bg = _parent_bg(parent)
         super().__init__(parent, bg=self._parent_bg, highlightthickness=0, bd=0,
                          relief="flat", cursor="hand2", takefocus=1)
