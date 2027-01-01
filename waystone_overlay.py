@@ -33,6 +33,7 @@ from typing import Any
 import hotkeys
 import trade_auth
 import waystone_api as wa
+import waystone_history as wh
 import waystone_input as winput
 import waystone_ui as wui
 
@@ -405,20 +406,21 @@ class LookupWorker:
         self.thread = threading.Thread(target=self._run, name="WaystoneLookupWorker", daemon=True)
         self.thread.start()
 
-    def submit(self, rid: int, stats: wa.WaystoneStats) -> None:
-        self.jobs.put((rid, stats))
+    def submit(self, rid: int, stats: wa.WaystoneStats, mod_filter: str = "auto") -> None:
+        self.jobs.put((rid, stats, mod_filter))
 
     def _run(self) -> None:
         rates = wa.CurrencyRates(wa.LEAGUE)
         http = wa.Trade2Http(league=wa.LEAGUE, cookie_provider=lambda: self.poesessid)
         while True:
-            rid, stats = self.jobs.get()
+            rid, stats, mod_filter = self.jobs.get()
             limit_retries = 0
             while True:
                 try:
                     res = wa.lookup_waystone(
                         stats, league=wa.LEAGUE, rates=rates, http=http,
-                        progress=lambda message: self.results.put(("progress", rid, message)))
+                        progress=lambda message: self.results.put(("progress", rid, message)),
+                        mod_filter=mod_filter)
                     self.results.put(("ok", rid, res))
                     break
                 except wa.TradeRateLimitError as exc:
@@ -488,6 +490,9 @@ class WaystoneOverlayApp:
         self._hotkey_window: tk.Toplevel | None = None
         self._web_login_proc: subprocess.Popen | None = None
         self._web_login_result: Path | None = None
+        self.mod_filter_mode = "auto"
+        self.history = wh.HistoryStore(wh.history_path())
+        self.active_jobs: dict[int, dict[str, Any]] = {}
         try:
             # A previous crash might have left the short-lived transfer file.
             self.session_path.with_name("login_result.txt").unlink(missing_ok=True)
@@ -627,6 +632,18 @@ class WaystoneOverlayApp:
                                        bg=wui.SURFACE, fg=wui.WARNING,
                                        font=(wui.FONT_UI, 8))
         self.mod_note_label.pack(side="right")
+        filter_row = tk.Frame(sb, bg=wui.SURFACE)
+        filter_row.pack(fill="x", pady=(px(4), 0))
+        tk.Label(filter_row, text="词条筛选", bg=wui.SURFACE, fg=wui.MUTED,
+                 font=(wui.FONT_UI, 9)).pack(side="left")
+        self.mod_filter_buttons: dict[str, wui.RoundedButton] = {}
+        for mode, label in (("auto", "自动"), ("7", "仅7词"), ("8", "仅8词")):
+            btn = wui.RoundedButton(
+                filter_row, label, lambda selected=mode: self._set_mod_filter(selected),
+                scale=s, kind="primary" if mode == "auto" else "secondary",
+                height=24, pad_x=8, font_size=9, bold=True)
+            btn.pack(side="left", padx=(px(4), 0))
+            self.mod_filter_buttons[mode] = btn
         wui.hairline(sb, wui.BORDER, s).pack(fill="x", pady=(px(4), px(6)))
         metrics = tk.Frame(sb, bg=wui.SURFACE)
         metrics.pack(fill="x")
@@ -1048,17 +1065,18 @@ class WaystoneOverlayApp:
 
     # ---- lookup orchestration ---------------------------------------------
     @staticmethod
-    def _stats_key(st: wa.WaystoneStats) -> tuple:
+    def _stats_key(st: wa.WaystoneStats, mod_filter: str = "auto") -> tuple:
         def r(v: float | None) -> float | None:
             return None if v is None else round(v, 2)
         # revives is not part of the Trade2 query, so it is not part of the cache key.
         return (st.tier, st.mod_count, r(st.pack_size),
                 r(st.monster_effectiveness), r(st.item_rarity),
-                r(st.drop_chance), r(st.monster_rarity))
+                r(st.drop_chance), r(st.monster_rarity), mod_filter)
 
     def _submit_or_cached(self, stats: wa.WaystoneStats, marker: Any, *,
                           force: bool = False, source: str = "") -> None:
-        key = self._stats_key(stats)
+        mod_filter = self.mod_filter_mode
+        key = self._stats_key(stats, mod_filter)
         now = time.time()
         cached = self.cache.get(key)
         if not force and cached is not None and now - cached[0] < CACHE_TTL:
@@ -1067,19 +1085,26 @@ class WaystoneOverlayApp:
                 marker.set_result(res)
             self._show_result(res)
             self.status_var.set(f"{source}：使用 {int(now - cached[0])} 秒前的缓存结果。")
+            try:
+                self.history.record_result(res, source=source, from_cache=True)
+            except Exception as exc:
+                _log(f"history write failed: {exc}")
             return
         self.result_var.set("查价中…")
+        filter_note = {"auto": "词条数自动", "7": "词条数精确7", "8": "词条数精确8"}[mod_filter]
         self.result_detail_var.set(
-            f"地图等级精确、其余最小值筛选 · 已排队（待查 {len(self.active_lookups) + 1} 个）")
+            f"地图等级精确、其余最小值筛选、{filter_note} · "
+            f"已排队（待查 {len(self.active_lookups) + 1} 个）")
         self.status_var.set(f"{source}：正在查价…")
         self.next_rid += 1
         rid = self.next_rid
         self.active_lookups[rid] = marker
+        self.active_jobs[rid] = {"stats": stats, "source": source, "mod_filter": mod_filter}
         _log(f"lookup submitted rid={rid} source={source!r} "
              f"tier={stats.tier} mods={stats.mod_count} pack={stats.pack_size} "
              f"eff={stats.monster_effectiveness} iir={stats.item_rarity} "
              f"bonus={stats.drop_chance} mrarity={stats.monster_rarity} revives={stats.revives}")
-        self.worker.submit(rid, stats)
+        self.worker.submit(rid, stats, mod_filter)
 
     def _start_lookup(self, text: str, anchor: tuple[int, int], *, source: str, force: bool = False) -> None:
         try:
@@ -1120,6 +1145,22 @@ class WaystoneOverlayApp:
         self.field_vars["rarity"].set(compact_pct(st.item_rarity))
         self.field_vars["drop_chance"].set(compact_pct(st.drop_chance))
         self.field_vars["monster_rarity"].set(compact_pct(st.monster_rarity))
+
+    def _set_mod_filter(self, mode: str) -> None:
+        if mode not in ("auto", "7", "8"):
+            return
+        self.mod_filter_mode = mode
+        for key, button in self.mod_filter_buttons.items():
+            try:
+                button.set_kind("primary" if key == mode else "secondary")
+            except tk.TclError:
+                pass
+        messages = {
+            "auto": "词条筛选：自动（跟随剪贴板识别到的词条数，作为最小值筛选）。",
+            "7": "词条筛选：仅 7 词（搜索固定要求恰好 7 个词条）。",
+            "8": "词条筛选：仅 8 词（搜索固定要求恰好 8 个词条）。",
+        }
+        self.status_var.set(messages[mode] + " 下一次查价生效。")
 
     # ---- backpack batch scanning -------------------------------------------
     def _get_scan_pitch(self) -> float | None:
@@ -1472,6 +1513,7 @@ class WaystoneOverlayApp:
                     self.status_var.set(msg[:160])
                     continue
                 marker = self.active_lookups.pop(rid, None)
+                job = self.active_jobs.pop(rid, None) or {}
                 if kind == "ok":
                     res: wa.PriceLookupResult = payload
                     _log(f"lookup done rid={rid} mode={res.mode} total={res.total} "
@@ -1479,8 +1521,13 @@ class WaystoneOverlayApp:
                     self.last_result = res
                     if marker is not None and marker.alive:
                         marker.set_result(res)
-                    self.cache[self._stats_key(res.stats)] = (time.time(), res)
+                    self.cache[self._stats_key(res.stats, res.mod_filter)] = (time.time(), res)
                     self._show_result(res)
+                    try:
+                        self.history.record_result(res, source=str(job.get("source", "")),
+                                                   from_cache=False)
+                    except Exception as exc:
+                        _log(f"history write failed: {exc}")
                     if res.total == 0:
                         self.status_var.set("没有符合条件的挂单。")
                     else:
@@ -1490,6 +1537,13 @@ class WaystoneOverlayApp:
                     _log(f"lookup error rid={rid}: {msg}")
                     if marker is not None and marker.alive:
                         marker.set_error(msg)
+                    if job.get("stats") is not None:
+                        try:
+                            self.history.record_error(
+                                job["stats"], source=str(job.get("source", "")),
+                                mod_filter=str(job.get("mod_filter", "auto")), message=msg)
+                        except Exception as exc:
+                            _log(f"history write failed: {exc}")
                     self.result_var.set("查价失败")
                     self.result_detail_var.set(msg[:200])
                     self.status_var.set("查价失败：" + msg[:160])

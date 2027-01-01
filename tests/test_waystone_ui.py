@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hotkeys  # noqa: E402
 import trade_auth  # noqa: E402
 import waystone_api as wa  # noqa: E402
+import waystone_history as wh  # noqa: E402
 import waystone_overlay as wo  # noqa: E402
 import waystone_ui as wui  # noqa: E402
 
@@ -66,8 +67,10 @@ class RedesignedUiTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.hotkey_config_file = Path(__file__).parent / f"_hotkeys_test_ui_{os.getpid()}.json"
         cls.session_file = Path(__file__).parent / f"_poesessid_test_ui_{os.getpid()}.dat"
+        cls.history_file = Path(__file__).parent / f"_history_test_ui_{os.getpid()}.jsonl"
         cls.login_profile_dir = Path(__file__).parent / f"_login_profile_test_ui_{os.getpid()}"
         shutil.rmtree(cls.login_profile_dir, ignore_errors=True)
+        cls.history_file.unlink(missing_ok=True)
         for leftover in (cls.hotkey_config_file,
                          cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp"),
                          cls.session_file, cls.session_file.with_name(cls.session_file.name + ".tmp")):
@@ -75,6 +78,7 @@ class RedesignedUiTests(unittest.TestCase):
         cls.hotkey_env = mock.patch.dict(
             os.environ, {"WAYSTONE_OVERLAY_HOTKEYS": str(cls.hotkey_config_file),
                          "WAYSTONE_OVERLAY_SESSION": str(cls.session_file),
+                         "WAYSTONE_OVERLAY_HISTORY": str(cls.history_file),
                          "WAYSTONE_OVERLAY_LOGIN_PROFILE": str(cls.login_profile_dir)})
         cls.hotkey_env.start()
         cls.patch = mock.patch.object(hotkeys.GlobalHotkey, "start", autospec=True,
@@ -98,6 +102,7 @@ class RedesignedUiTests(unittest.TestCase):
                              cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp"),
                              cls.session_file,
                              cls.session_file.with_name(cls.session_file.name + ".tmp"),
+                             cls.history_file,
                              cls.session_file.with_name("login_result.txt")):
                 leftover.unlink(missing_ok=True)
             shutil.rmtree(cls.login_profile_dir, ignore_errors=True)
@@ -219,6 +224,51 @@ class RedesignedUiTests(unittest.TestCase):
             result_path.unlink(missing_ok=True)
         self.assertIsNone(app.poesessid)
         self.assertIsNone(app.worker.poesessid)
+
+    def test_mod_filter_controls_and_history_recording(self) -> None:
+        root, app = self.root, self.app
+        self.assertEqual(app.mod_filter_mode, "auto")
+        self.assertEqual(app.mod_filter_buttons["auto"]._kind, "primary")
+        app._set_mod_filter("8")
+        root.update()
+        self.assertEqual(app.mod_filter_mode, "8")
+        self.assertEqual(app.mod_filter_buttons["8"]._kind, "primary")
+        self.assertEqual(app.mod_filter_buttons["auto"]._kind, "secondary")
+        self.assertIn("仅 8 词", app.status_var.get())
+
+        stats = wa.parse_waystone_text(
+            (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8"))
+        try:
+            with mock.patch.object(app.worker, "submit") as submit:
+                app._submit_or_cached(stats, None, source="测试筛选")
+                submit.assert_called_once()
+                self.assertEqual(submit.call_args.args[2], "8")
+            rid = app.next_rid
+            result = wa.PriceLookupResult(
+                stats=stats, mode="min", total=42, sample_size=1, median_chaos=11.0,
+                min_chaos=9.0, min_label="9 C", suggested_chaos=10.0,
+                suggested_display="10 C", median_display="11 C", min_display="9 C",
+                mod_filter="8")
+            app.worker.results.put(("ok", rid, result))
+            app._drain_results()
+            app._drain_results()
+            records = wh.load_records(app.history.path)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["status"], "ok")
+            self.assertEqual(records[0]["mod_filter"], "8")
+            self.assertEqual(records[0]["source"], "测试筛选")
+            self.assertEqual(records[0]["item"]["raw_text"], stats.raw_text)
+            self.assertEqual(records[0]["price"]["suggested_chaos"], 10.0)
+        finally:
+            app.mod_filter_buttons["8"].set_kind("secondary")
+            app._set_mod_filter("auto")
+            app.cache.clear()
+            app.last_result = None
+            app.result_var.set("等待查价")
+            app.result_detail_var.set("指向换界石，在游戏里按 Ctrl+C")
+            app.status_var.set("就绪")
+            root.update()
+            app.history.path.unlink(missing_ok=True)
 
     def test_redesigned_ui_flow(self) -> None:
         root, app = self.root, self.app

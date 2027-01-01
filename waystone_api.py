@@ -326,7 +326,7 @@ def parse_waystone_text(text: str) -> WaystoneStats:
 # Trade2 query + price summary
 # ---------------------------------------------------------------------------
 
-def build_search_payload(stats: WaystoneStats) -> dict[str, Any]:
+def build_search_payload(stats: WaystoneStats, *, mod_filter: str = "auto") -> dict[str, Any]:
     """Build the official Trade2 search payload using ONLY the requested numeric fields.
 
     Per user request, ``map_tier`` is an **exact match** (min == max == tier);
@@ -352,11 +352,20 @@ def build_search_payload(stats: WaystoneStats) -> dict[str, Any]:
         if value is not None:
             map_filters[filter_id] = {"min": int(value)}
     stat_filters: list[dict[str, Any]] = []
-    if stats.mod_count is not None:
+    if mod_filter in ("7", "8"):
+        # Explicit exact filter for the now-common "7/8-mod map" searches.
+        wanted = int(mod_filter)
+        stat_filters.append({
+            "id": "pseudo.pseudo_number_of_affix_mods",
+            "value": {"min": wanted, "max": wanted},
+        })
+    elif mod_filter == "auto" and stats.mod_count is not None:
         stat_filters.append({
             "id": "pseudo.pseudo_number_of_affix_mods",
             "value": {"min": stats.mod_count},
         })
+    elif mod_filter != "auto":
+        raise ValueError(f"unknown mod_filter: {mod_filter!r}")
     return {
         "query": {
             "status": {"option": "securable"},
@@ -751,6 +760,7 @@ class PriceLookupResult:
     min_display: str | None = None
     suggested_chaos: float | None = None
     suggested_display: str | None = None
+    mod_filter: str = "auto"
 
 
 def lookup_waystone(
@@ -761,12 +771,13 @@ def lookup_waystone(
     http: Trade2Http | None = None,
     max_summary: int = 10,
     progress: Callable[[str], None] | None = None,
+    mod_filter: str = "auto",
 ) -> PriceLookupResult:
     """Search with exact map tier and minimum-only other numeric filters."""
     http = http or Trade2Http(league=league)
     rates = rates or CurrencyRates(league=league)
 
-    payload = build_search_payload(stats)
+    payload = build_search_payload(stats, mod_filter=mod_filter)
     resp = http.search(payload, progress=progress)
     total = int(resp.get("total") or 0)
     qid = str(resp.get("id") or "")
@@ -781,7 +792,7 @@ def lookup_waystone(
     if total == 0:
         return PriceLookupResult(stats=stats, mode="none", total=0, sample_size=0,
                                  median_chaos=None, min_chaos=None, min_label=None,
-                                 listings=[], trade_url=url)
+                                 listings=[], trade_url=url, mod_filter=mod_filter)
 
     if progress is not None:
         progress("取价完成，正在计算参考价…")
@@ -807,7 +818,8 @@ def lookup_waystone(
                              median_chaos=med, min_chaos=mn, min_label=min_label,
                              listings=listings, trade_url=url,
                              median_display=median_display, min_display=min_display,
-                             suggested_chaos=suggested, suggested_display=suggested_display)
+                             suggested_chaos=suggested, suggested_display=suggested_display,
+                             mod_filter=mod_filter)
 
 
 if __name__ == "__main__":

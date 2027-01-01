@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hotkeys  # noqa: E402
 import trade_auth  # noqa: E402
 import waystone_api as wa  # noqa: E402
+import waystone_history as wh  # noqa: E402
 
 
 class NetworkRouteTests(unittest.TestCase):
@@ -233,6 +234,79 @@ class PriceDisplayTests(unittest.TestCase):
         self.assertEqual(res.min_display, "0.8 E")
         self.assertEqual(res.suggested_display, "0.8 E")
         self.assertEqual(res.suggested_chaos, 0.4)
+
+
+class ModFilterTests(unittest.TestCase):
+    @staticmethod
+    def _stats() -> wa.WaystoneStats:
+        return wa.parse_waystone_text(
+            (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8"))
+
+    def test_exact_7_and_8_mod_filters_override_parsed_count(self) -> None:
+        st = self._stats()  # sample parses as 8 modifiers
+        auto = wa.build_search_payload(st)["query"]["stats"][0]["filters"][0]["value"]
+        self.assertEqual(auto, {"min": 8})
+        for wanted in (7, 8):
+            value = wa.build_search_payload(
+                st, mod_filter=str(wanted))["query"]["stats"][0]["filters"][0]["value"]
+            self.assertEqual(value, {"min": wanted, "max": wanted})
+        with self.assertRaises(ValueError):
+            wa.build_search_payload(st, mod_filter="6")
+
+    def test_lookup_uses_selected_exact_filter(self) -> None:
+        class StubHttp:
+            def __init__(self) -> None:
+                self.payload = None
+
+            def search(self, payload, progress=None):
+                self.payload = payload
+                return {"total": 0, "id": "q1", "result": []}
+
+            def fetch(self, ids, query_id, progress=None):
+                raise AssertionError("no fetch expected for empty result")
+
+        http = StubHttp()
+        st = self._stats()
+        res = wa.lookup_waystone(st, rates=PriceDisplayTests._rates(), http=http, mod_filter="7")
+        self.assertEqual(res.mod_filter, "7")
+        value = http.payload["query"]["stats"][0]["filters"][0]["value"]
+        self.assertEqual(value, {"min": 7, "max": 7})
+
+
+class LookupHistoryTests(unittest.TestCase):
+    def test_history_keeps_raw_item_text_price_and_failed_lookup(self) -> None:
+        path = Path(__file__).parent / "_history_test_basic.jsonl"
+        path.unlink(missing_ok=True)
+        try:
+            stats = wa.parse_waystone_text(
+                (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8"))
+            listings = [{"amount": 9.0, "currency": "chaos", "chaos": 9.0,
+                         "label": "9 C", "chaos_label": "9 C"}]
+            result = wa.PriceLookupResult(
+                stats=stats, mode="min", total=42, sample_size=1,
+                median_chaos=11.0, min_chaos=9.0, min_label="9 C", listings=listings,
+                suggested_chaos=10.0, suggested_display="10 C",
+                median_display="11 C", min_display="9 C", mod_filter="8")
+            store = wh.HistoryStore(path)
+            store.record_result(result, source="扫描第 3 格")
+            store.record_result(result, source="Ctrl+C", from_cache=True)
+            store.record_error(stats, source="Ctrl+C", mod_filter="7", message="timeout")
+            records = wh.load_records(path)
+            self.assertEqual(len(records), 3)
+            first = records[0]
+            self.assertEqual(first["status"], "ok")
+            self.assertEqual(first["mod_filter"], "8")
+            self.assertEqual(first["source"], "扫描第 3 格")
+            self.assertEqual(first["item"]["raw_text"], stats.raw_text)
+            self.assertEqual(first["item"]["mod_count"], 8)
+            self.assertEqual(first["price"]["suggested_chaos"], 10.0)
+            self.assertEqual(first["price"]["listings"], listings)
+            self.assertEqual(records[1]["from_cache"], True)
+            self.assertEqual(records[2]["status"], "error")
+            self.assertEqual(records[2]["item"]["raw_text"], stats.raw_text)
+            self.assertEqual(records[2]["error"], "timeout")
+        finally:
+            path.unlink(missing_ok=True)
 
 
 class HotkeyConfigTests(unittest.TestCase):
