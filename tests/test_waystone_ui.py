@@ -6,6 +6,7 @@ exercise the drawn controls with Tk events and verify layout/state feedback.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tkinter as tk
 import unittest
@@ -65,13 +66,16 @@ class RedesignedUiTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.hotkey_config_file = Path(__file__).parent / f"_hotkeys_test_ui_{os.getpid()}.json"
         cls.session_file = Path(__file__).parent / f"_poesessid_test_ui_{os.getpid()}.dat"
+        cls.login_profile_dir = Path(__file__).parent / f"_login_profile_test_ui_{os.getpid()}"
+        shutil.rmtree(cls.login_profile_dir, ignore_errors=True)
         for leftover in (cls.hotkey_config_file,
                          cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp"),
                          cls.session_file, cls.session_file.with_name(cls.session_file.name + ".tmp")):
             leftover.unlink(missing_ok=True)
         cls.hotkey_env = mock.patch.dict(
             os.environ, {"WAYSTONE_OVERLAY_HOTKEYS": str(cls.hotkey_config_file),
-                         "WAYSTONE_OVERLAY_SESSION": str(cls.session_file)})
+                         "WAYSTONE_OVERLAY_SESSION": str(cls.session_file),
+                         "WAYSTONE_OVERLAY_LOGIN_PROFILE": str(cls.login_profile_dir)})
         cls.hotkey_env.start()
         cls.patch = mock.patch.object(hotkeys.GlobalHotkey, "start", autospec=True,
                                       return_value=True)
@@ -93,8 +97,10 @@ class RedesignedUiTests(unittest.TestCase):
             for leftover in (cls.hotkey_config_file,
                              cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp"),
                              cls.session_file,
-                             cls.session_file.with_name(cls.session_file.name + ".tmp")):
+                             cls.session_file.with_name(cls.session_file.name + ".tmp"),
+                             cls.session_file.with_name("login_result.txt")):
                 leftover.unlink(missing_ok=True)
+            shutil.rmtree(cls.login_profile_dir, ignore_errors=True)
 
     @staticmethod
     def click(widget: tk.Canvas) -> None:
@@ -153,6 +159,66 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertIsNone(app.worker.poesessid)
         self.assertLessEqual(root.winfo_width(), 490)
         app.status_var.set("就绪")  # leave the shared app in its initial state
+
+    def test_one_click_web_login_flow(self) -> None:
+        root, app = self.root, self.app
+
+        class DummyProc:
+            def __init__(self) -> None:
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self) -> None:
+                self.returncode = 1
+
+        proc = DummyProc()
+        result_path = app.session_path.with_name("login_result.txt")
+        result_path.unlink(missing_ok=True)
+        try:
+            with mock.patch.object(wo, "login_helper_path",
+                                   return_value=Path(__file__).resolve()), \
+                    mock.patch.object(wo.subprocess, "Popen", return_value=proc) as popen:
+                app._start_web_login()
+                popen.assert_called_once()
+                args = popen.call_args.args[0]
+                self.assertEqual(args[0], str(Path(__file__).resolve()))
+                self.assertEqual(args[args.index("--profile") + 1], str(wo.login_profile_path()))
+                self.assertEqual(args[args.index("--out") + 1], str(result_path))
+                self.assertIn("登录窗口已打开", app.status_var.get())
+                result_path.write_text("WAITING", encoding="utf-8")
+                with mock.patch.object(root, "after") as after:
+                    app._poll_web_login()
+                    after.assert_called_once()
+                self.assertIs(app._web_login_proc, proc)
+                # If the helper dies while its result still says WAITING, the
+                # app must notice instead of polling forever.
+                proc.returncode = 1
+                with mock.patch.object(root, "after") as after:
+                    app._poll_web_login()
+                    after.assert_not_called()
+                self.assertIsNone(app._web_login_proc)
+                self.assertIn("未返回结果", app.status_var.get())
+                proc.returncode = None
+                app._start_web_login()
+                token = "abcdefabcdefabcdefabcdefabcdefabcdef"
+                result_path.write_text("OK:" + token, encoding="utf-8")
+                app._poll_web_login()
+                self.assertIsNone(app._web_login_proc)
+                self.assertEqual(app.poesessid, token)
+                self.assertEqual(app.worker.poesessid, token)
+                self.assertEqual(trade_auth.load_poesessid(app.session_path), token)
+                self.assertIn("登录成功", app.status_var.get())
+                self.assertFalse(result_path.exists())
+        finally:
+            app._web_login_proc = None
+            app._web_login_result = None
+            app._clear_poesessid()
+            root.update()
+            result_path.unlink(missing_ok=True)
+        self.assertIsNone(app.poesessid)
+        self.assertIsNone(app.worker.poesessid)
 
     def test_redesigned_ui_flow(self) -> None:
         root, app = self.root, self.app

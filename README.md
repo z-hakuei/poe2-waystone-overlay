@@ -11,14 +11,17 @@ PoE2 国际服用的独立 Windows 桌面悬浮小工具。
 ## v0.4.8 改了什么（交易站登录 + 建议标价 + 删除旧式单独大牌）
 
 - **背景**：2026-12-30 起国际服 Trade2 调低了**未登录查询的复杂度上限**，返回 `400 Query is too complex … Logging in will increase this limit.`。参考 [ExileAppraiser v0.9.13](https://github.com/Hsiung-Shao/exile-appraiser/blob/main/docs/release-notes/v0.9.13.md) 的处理：不精简查询条件，改为登录 PoE 账号提高上限。
-- 主窗口原来的「热键设置」按钮改名为「设置」，弹窗里新增 **「交易站登录」**：
-  1. 点「打开登录页」，在默认浏览器登录 `pathofexile.com` 的 PoE 账号；
-  2. 按 `F12` → `Application` → `Cookies` → 选 `https://www.pathofexile.com` → 复制 `POESESSID` 的**值**；
-  3. 回本工具点「从剪贴板保存」。也可以复制 `POESESSID=...` 的 Cookie 行或包含它的 JSON，程序会自己提取。 
+- 主窗口原来的「热键设置」按钮改名为「设置」，弹窗里有 **「交易站登录」**，现在的主流程是真正的**一键登录**：
+  1. 点 **「一键登录（自动读取）」**：程序直接打开自己的内嵌 WebView2 登录窗口；
+  2. 在窗口里登录 `pathofexile.com` 的 PoE 账号；
+  3. 登录成功后窗口自动检测到登录态并关闭，程序自动取出 `POESESSID`、用 DPAPI 保存，下一次查价直接带上。**不需要 F12、不需要复制 Cookie、不需要再点保存。**
+  - 登录窗口里仍留有一个「我已登录，完成」兜底按钮：若官网页面结构变化导致自动检测没反应过来，登录后点它一次即可。
+  - 用户名和密码只输入在 WebView2 里的官网登录页；本程序不读取、不保存密码，只读取登录后的 `POESESSID`。
+  - 需要系统安装 Microsoft Edge WebView2 Runtime（Windows 11 通常自带）。内嵌登录窗口是标准 WinForms + WebView2 小助手 `WaystoneLogin.exe`，随压缩包一起分发；`login_host/` 下有源码、构建脚本和 WebView2 SDK 许可证。
+- 保留 **手动备用**：在登录区下面的「手动备用」仍可点「打开登录页」→ 在默认浏览器登录 → F12 复制 `POESESSID` →「从剪贴板保存」。
 - 保存后 Trade2 的 search / fetch 请求都会带 `Cookie: POESESSID=…`；服务端若返回 `Account` 限流规则，我们已有的响应头限流器也会一起遵守。免登录请求的功能保留，不登录仍可查（若没触发 too complex）。
-- 凭证只通过 **Windows DPAPI（当前 Windows 用户）加密**后保存在 `%LOCALAPPDATA%\WaystoneOverlay\poesessid.dat`，不写日志，也不会上传到别的地方；填错/失效可在同一处点「清除登录」。重启后仍会加载。
+- 凭证只通过 **Windows DPAPI（当前 Windows 用户）加密**后保存在 `%LOCALAPPDATA%\WaystoneOverlay\poesessid.dat`，不写日志，也不会上传到别的地方；内嵌登录窗口的 WebView2 资料保存在 `%LOCALAPPDATA%\WaystoneOverlay\webview2-login`。点「清除登录」会同时删除 DPAPI 凭证和这个内嵌窗口资料（会退出应用内登录态）。重启后仍会加载已保存凭证。
 - 出现 `Query is too complex` 时：未登录会提示到「设置 → 交易站登录」登录后按 F8 重试；已保存凭证则提示登录可能已过期。
-- 注意：这个版本是**复制 Cookie 的手动登录**（不需要本程序内嵌浏览器）；登录页必须在自己的浏览器登录后才能取得 `POESESSID`，该值是账号会话凭证，不要发给别人。
 - **彻底删除旧式单独大牌**：以前的深色圆角「单图价格牌」整块删掉（不是隐藏）。Ctrl+C、Ctrl+Q（游戏复制键）、重查热键、Ctrl+Alt+C 都遵守同一规则：光标在某格已扫描小牌内 → 刷新那块小牌；否则**只更新主窗口**，不生成任何单独悬浮牌。点「清除」会删掉所有格子小牌；之后要更新格子数字，需要重新扫描。
 - **标价改为「建议挂单价」**：原来的大号数字是最低 10 笔挂单的**中位数**（偏难卖），最低价又可能是一条异常/探底挂单。现在取最低 10 条 Chaos 等值升序后的 **25% 分位（线性插值）**：通常落在第 3 低附近，比中位低、比最低高。例如实测的一组 `10,10,11,11,11,12,12,12,12,12 C`：建议 **11 C**，最低 10 C，中位 11.5 C。若有一条 1C 异常、其余都 100C，25% 分位仍是 100C，不会被单条捡漏价拖下去。
   - 主窗口大号答案是 `建议 11 C`，小标题「建议挂单价 · 低端四分位」；副行同时写 `最低 … · 中位 … · 共 N 笔`，方便自己微调。
@@ -51,7 +54,7 @@ PoE2 国际服用的独立 Windows 桌面悬浮小工具。
 - [Awakened PoE Trade](https://github.com/SnosMe/awakened-poe-trade) / [ExileAppraiser](https://github.com/Hsiung-Shao/exile-appraiser) 的开源实现（以及 [omaexiled 的移植笔记](https://github.com/ultrakorne/omaexiled/blob/a41ca63c199a382262a564ac83bd7e7e697fa8a9/docs/port-notes/05-trade-api-and-price-sources.md)）都是同一路：初值 1 次/5 秒 → 每次响应读 `X-Rate-Limit-*` 和 `*-State` → 只排真实额度 → 加延迟补偿（Exile 默认 2 秒；本工具 v0.4.7 用 3 秒）→ 429 按 `Retry-After` 等 → 缓存。**没有找到合法、能突破 GGG 额度的固定间隔技巧。**
 - 论坛上的 [PoE2 整页仓库查价工具](https://www.pathofexile.com/forum/view-thread/4031986/page/1#p26937790) 也说一整页可能要 20+ 分钟，因为要留在限流额度内。PoE2 官方回应过：第三方工具、游戏内搜索和网页市集共用同一份 API 限流。
 - 因此最快的合法做法就是：不浪费请求（缓存/相同条件复用、429 立即让整个队列停）、用满服务端给的额度（动态窗口 + 搜索/取价分开）、不超限。本项目 v0.4.7 已照这套做；今天的日志里 17 分钟发出 104 次搜索（约 6.2 次/分钟），已经贴着 `30 次/300 秒`（6 次/分钟）的上限。再快只会更频繁 429。
-- 登录态 `POESESSID` 在旧 PoE1 官方帖里能把部分搜索额度改记在账号上并让 IP 额度翻倍；但 PoE2 论坛也有账号级长限流的报告，把 Cookie 交给第三方工具又有安全风险，所以这个版本**没有**自动读取或保存登录 Cookie。
+- 登录态 `POESESSID` 在旧 PoE1 官方帖里能把部分搜索额度改记在账号上并让 IP 额度翻倍；但 PoE2 论坛也有账号级长限流的报告。v0.4.8 起由应用自己的 WebView2 登录窗口读取同会话的 `POESESSID` 并只在本机 DPAPI 保存；不读取密码、不上传、不写日志。
 
 ## v0.4.6 改了什么（价格单位自动换算 + 颜色分级）
 
@@ -105,7 +108,7 @@ PoE2 国际服用的独立 Windows 桌面悬浮小工具。
 - **完整状态反馈**：等待查价、查询中、参考价、没有匹配、查询失败各有独立的文字与色调；底部状态行显示具体原因与下一步（如热键被占用时仍可用的按钮）。批量扫描的已标定/扫描中/已完成/已停止/出错均有徽标反馈。
 - **自绘控件、保留全部功能**：圆角按钮/开关/复选框全部用标准库 `tkinter` 绘制（新文件 `waystone_ui.py`，无新增运行依赖），支持 hover、按下、键盘焦点环；不改解析、查询、热键、鼠标自动化、缓存等逻辑。
 - **悬浮价格牌同步新配色**：单图价格牌改为深色表面 + 冷色细边框，保留大号暖金价格；批量小价格牌保持 v0.3.4 的透明文字样式。
-- **验证**：v0.4.0 当时 12 个离线测试全过，并在 100% 与 200% DPI 下检查窗口尺寸与控件对齐；当前 v0.4.8 本地版共 39 个离线测试全过。
+- **验证**：v0.4.0 当时 12 个离线测试全过，并在 100% 与 200% DPI 下检查窗口尺寸与控件对齐；当前 v0.4.8 本地版共 40 个离线测试全过。
 
 ## v0.3.4 改了什么
 
@@ -212,12 +215,14 @@ PoE2 国际服用的独立 Windows 桌面悬浮小工具。
 - `waystone_ui.py`：Fluent 风格配色 token 与自绘控件（`RoundedPanel`、`RoundedButton`、`PillLabel`、`ToggleSwitch`、`CheckRow`、`WaystoneMark`）；仅用标准库。
 - `waystone_api.py`：解析（8 个数值中的 7 个参与查询，revives 解析但不查询）、地图阶级精确 + 其余 min-only 查询，缺词条 None 不填。
 - `trade_auth.py`：POESESSID 从剪贴板/Cookie 行提取，用 Windows DPAPI 加密保存/读取/清除。
+- `login_host/WaystoneLogin.cs`：WinForms + WebView2 的内嵌登录窗口；在网页登录后自动轮询同会话的 `POESESSID`，结果写入临时文件并关闭；有「我已登录，完成」兜底按钮。
+- `login_host/lib/`：Microsoft.Web.WebView2.Core/WinForms 1.0.4402.50、x64 `WebView2Loader.dll` 及 `WEBVIEW2_LICENSE.txt`（来自 NuGet 包，随程序分发）。
 - `waystone_input.py`：Win32 输入、`enumerate_cells` 三点区域（前 N-1 列按第一列长度，最后一列按 F7 终点行截断；列优先）。
 - `hotkeys.py`：RegisterHotKey 热键线程。
 - `tests/sample_waystone.txt`、`tests/sample_waystone_zh_tw.txt`：英文样例与本次完整繁體中文样例。
 - `tests/test_waystone_basic.py`：35 个离线测试（含缺词条省略、不查 revives、最后一列按 F7 终点行截断、单列用例、坏代理自动直连回退、响应头限流规则与状态对齐、429 全局冷却、E/C/D 单位阈值、建议价 25% 分位、热键解析/去重/保存读取、等待原因与阶段进度回调、POESESSID 提取/DPAPI 往返/Cookie 发送/too complex 登录提示）。
-- `tests/test_waystone_ui.py`：4 个界面测试（颜色对比度、D>C>E 价格配色、设置弹窗的热键保存与登录凭证保存/清除、真实 Tk 窗口的始终显示、统一按钮样式、风险确认、键盘操作、结果状态、透明价格牌与宽度回归）。
-- `build_exe.ps1`：PyInstaller onedir 打包脚本（不要改回 onefile，受限环境会因 `%TEMP%` 权限失败）。
+- `tests/test_waystone_ui.py`：5 个界面测试（颜色对比度、D>C>E 价格配色、设置弹窗的热键保存与登录凭证保存/清除、一键登录结果文件流程、真实 Tk 窗口的始终显示、统一按钮样式、风险确认、键盘操作、结果状态、透明价格牌与宽度回归）。
+- `build_exe.ps1`：先编译 `login_host`，再 PyInstaller onedir 打包，并把登录助手和 WebView2 DLL 复制到 dist（不要改回 onefile，受限环境会因 `%TEMP%` 权限失败）。
 
 ```powershell
 cd apps\poe2-waystone-overlay

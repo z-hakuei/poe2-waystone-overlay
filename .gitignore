@@ -5,4 +5,5 @@ build/
 dist/
 research/
 tests/pyi_tmp/
+login_host/bin/
 .venv/

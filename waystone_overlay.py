@@ -14,8 +14,11 @@ from __future__ import annotations
 
 import ctypes
 import datetime
+import base64
 import os
 import queue
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -70,6 +73,24 @@ def session_config_path() -> Path:
         return Path(override)
     base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WaystoneOverlay"
     return base / "poesessid.dat"
+
+
+def login_helper_path() -> Path:
+    """Path to the WebView2-based login window bundled next to the exe."""
+    if getattr(sys, "frozen", False):
+        frozen_path = Path(sys.executable).resolve().parent / "WaystoneLogin.exe"
+        if frozen_path.exists():
+            return frozen_path
+    return Path(__file__).resolve().parent / "login_host" / "bin" / "WaystoneLogin.exe"
+
+
+def login_profile_path() -> Path:
+    """WebView2 profile used by the embedded login window."""
+    override = os.environ.get("WAYSTONE_OVERLAY_LOGIN_PROFILE")
+    if override:
+        return Path(override)
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WaystoneOverlay"
+    return base / "webview2-login"
 
 
 # Windows extended window style constants
@@ -465,6 +486,13 @@ class WaystoneOverlayApp:
         self.session_path = session_config_path()
         self.poesessid = trade_auth.load_poesessid(self.session_path)
         self._hotkey_window: tk.Toplevel | None = None
+        self._web_login_proc: subprocess.Popen | None = None
+        self._web_login_result: Path | None = None
+        try:
+            # A previous crash might have left the short-lived transfer file.
+            self.session_path.with_name("login_result.txt").unlink(missing_ok=True)
+        except OSError:
+            pass
 
         self.worker = LookupWorker(self.poesessid)
         self._build_ui()
@@ -1713,20 +1741,26 @@ class WaystoneOverlayApp:
         tk.Label(body, textvariable=self._login_status_var, bg=wui.BG, fg=wui.TEXT_SOFT,
                  font=(wui.FONT_UI, 9, "bold"), anchor="w").pack(anchor="w", pady=(px(2), 0))
         tk.Label(body,
-                 text="登录后 Trade2 对你查询的复杂度上限会提高。点「打开登录页」在浏览器登录 PoE 账号，"
-                      "按 F12 → Application → Cookies → 复制 POESESSID 的值，"
-                      "回来点「从剪贴板保存」。只需复制 POESESSID 的值，不要把密码告诉任何人。",
+                 text="点「一键登录（自动读取）」会在程序内打开交易站登录窗口。"
+                      "在窗口里登录 PoE 账号，成功后会自动读取并保存登录凭证，不用按 F12 或复制 Cookie。"
+                      "登录后 Trade2 对你查询的复杂度上限会提高。下面保留手动方式作备用。",
                  bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w", justify="left",
                  wraplength=px(390)).pack(anchor="w", pady=(px(2), px(5)))
         login_buttons = tk.Frame(body, bg=wui.BG)
         login_buttons.pack(fill="x")
-        wui.RoundedButton(login_buttons, "打开登录页", self._open_login_page, scale=s,
+        wui.RoundedButton(login_buttons, "一键登录（自动读取）", self._start_web_login, scale=s,
                           kind="primary", height=30, pad_x=12, bold=True).pack(side="left")
-        wui.RoundedButton(login_buttons, "从剪贴板保存", self._save_poesessid_from_clipboard,
-                          scale=s, kind="primary", height=30, pad_x=12, bold=True).pack(
-                              side="left", padx=(px(4), 0))
         wui.RoundedButton(login_buttons, "清除登录", self._clear_poesessid, scale=s,
                           kind="secondary", height=30, pad_x=12).pack(
+                              side="left", padx=(px(4), 0))
+        manual_buttons = tk.Frame(body, bg=wui.BG)
+        manual_buttons.pack(fill="x", pady=(px(6), 0))
+        tk.Label(manual_buttons, text="手动备用：", bg=wui.BG, fg=wui.MUTED,
+                 font=(wui.FONT_UI, 8)).pack(side="left")
+        wui.RoundedButton(manual_buttons, "打开登录页", self._open_login_page, scale=s,
+                          kind="secondary", height=26, pad_x=9).pack(side="left", padx=(px(3), 0))
+        wui.RoundedButton(manual_buttons, "从剪贴板保存", self._save_poesessid_from_clipboard,
+                          scale=s, kind="secondary", height=26, pad_x=9).pack(
                               side="left", padx=(px(4), 0))
 
     def _login_status_text(self) -> str:
@@ -1750,33 +1784,157 @@ class WaystoneOverlayApp:
         except Exception as exc:
             self.status_var.set(f"打不开浏览器：{exc}")
 
-    def _save_poesessid_from_clipboard(self) -> None:
-        raw = read_clipboard_text()
-        token = trade_auth.extract_poesessid(raw)
-        if token is None:
-            text = "剪贴板里没有有效的 POESESSID：要复制 16 位以上的值，或包含 POESESSID=… 的 Cookie 行。"
-            try:
-                self._login_status_var.set(text)
-            except (AttributeError, tk.TclError):
-                pass
-            self.status_var.set(text)
+    def _set_login_status_text(self, text: str) -> None:
+        try:
+            self._login_status_var.set(text)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _start_web_login(self) -> None:
+        """Open the in-app WebView2 login window; poll its temp result file."""
+        if self._web_login_proc is not None and self._web_login_proc.poll() is None:
+            self.status_var.set("登录窗口已经打开了，请在里面完成登录。")
             return
+        helper = login_helper_path()
+        if not helper.exists():
+            text = ("一键登录组件缺失：请保留压缩包里的 WaystoneLogin.exe、Microsoft.Web.WebView2.*.dll "
+                    "和 WebView2Loader.dll，与主程序放在一起。")
+            self._set_login_status_text(text)
+            self.status_var.set(text)
+            _log(f"web login helper missing: {helper}")
+            return
+        result_path = self.session_path.with_name("login_result.txt")
+        try:
+            result_path.unlink()
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            _log(f"web login result cleanup failed: {exc}")
+        try:
+            self._web_login_proc = subprocess.Popen(
+                [str(helper), "--profile", str(login_profile_path()), "--out", str(result_path)],
+                cwd=str(helper.parent), stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as exc:
+            text = f"打不开登录窗口：{exc}"
+            self._set_login_status_text(text)
+            self.status_var.set(text)
+            _log(f"web login launch failed: {exc}")
+            return
+        self._web_login_result = result_path
+        text = "登录窗口已打开：请在窗口中登录 PoE 账号，登录成功后会自动完成并关闭。"
+        self._set_login_status_text(text)
+        self.status_var.set(text)
+        _log("web login window opened")
+        self.root.after(400, self._poll_web_login)
+
+    def _poll_web_login(self) -> None:
+        proc = self._web_login_proc
+        result = self._web_login_result
+        if proc is None or result is None:
+            return
+        text = ""
+        try:
+            if result.exists():
+                text = result.read_text(encoding="utf-8").strip()
+        except Exception as exc:
+            _log(f"web login result read failed: {exc}")
+        if text == "WAITING":
+            if proc.poll() is None:
+                self.root.after(400, self._poll_web_login)
+                return
+            text = ""
+        if text.startswith("OK:"):
+            token = text[3:].strip()
+            self._web_login_proc = None
+            self._web_login_result = None
+            try:
+                result.unlink()
+            except OSError:
+                pass
+            if trade_auth.extract_poesessid(token) is None:
+                message = "登录窗口返回了无效凭证，请重试。"
+                self._set_login_status_text(message)
+                self.status_var.set(message)
+                _log("web login returned invalid token")
+            else:
+                self._apply_poesessid(token, "embedded WebView2 login")
+            return
+        if text:
+            if text == "CANCELLED":
+                message = "已关闭登录窗口，未保存登录。"
+            elif text == "TIMEOUT":
+                message = "等待登录超时，请重新点「一键登录」。"
+            elif text.startswith("ERROR:"):
+                try:
+                    detail = base64.b64decode(text.split(":", 1)[1]).decode("utf-8", "replace")
+                except Exception:
+                    detail = text
+                message = "登录窗口启动失败：" + detail.splitlines()[0][:200]
+            else:
+                message = "登录窗口返回了意外结果，请重试。"
+            self._web_login_proc = None
+            self._web_login_result = None
+            try:
+                result.unlink()
+            except OSError:
+                pass
+            self._set_login_status_text(message)
+            self.status_var.set(message)
+            _log(f"web login ended: {text.split(':', 1)[0]}")
+            return
+        if proc.poll() is not None:
+            self._web_login_proc = None
+            self._web_login_result = None
+            message = "登录窗口未返回结果就退出了，请重新点「一键登录」。"
+            self._set_login_status_text(message)
+            self.status_var.set(message)
+            _log("web login process exited without result")
+            return
+        self.root.after(400, self._poll_web_login)
+
+    def _apply_poesessid(self, token: str, source: str) -> None:
         self.poesessid = token
         self.worker.poesessid = token
         try:
             trade_auth.save_poesessid(self.session_path, token)
             place = "已用 Windows DPAPI 加密保存"
+            stored = True
         except Exception as exc:
             place = f"本次运行生效，但保存失败：{exc}"
+            stored = False
         self._refresh_login_status()
-        self.status_var.set(f"交易站登录凭证已更新（{place}），下一次查价会带上登录态。")
-        _log("poesessid updated from clipboard; stored with DPAPI" if "失败" not in place
-             else f"poesessid updated in memory; store failed")
+        self.status_var.set(f"交易站登录成功，凭证已更新（{place}），下一次查价会带上登录态。")
+        _log(f"poesessid updated from {source}; stored with DPAPI" if stored
+             else f"poesessid updated in memory from {source}; store failed")
+
+    def _save_poesessid_from_clipboard(self) -> None:
+        raw = read_clipboard_text()
+        token = trade_auth.extract_poesessid(raw)
+        if token is None:
+            text = "剪贴板里没有有效的 POESESSID：要复制 16 位以上的值，或包含 POESESSID=… 的 Cookie 行。"
+            self._set_login_status_text(text)
+            self.status_var.set(text)
+            return
+        self._apply_poesessid(token, "clipboard")
 
     def _clear_poesessid(self) -> None:
+        if self._web_login_proc is not None:
+            if self._web_login_proc.poll() is None:
+                self._web_login_proc.terminate()
+            self._web_login_proc = None
+        if self._web_login_result is not None:
+            try:
+                self._web_login_result.unlink()
+            except OSError:
+                pass
+            self._web_login_result = None
         self.poesessid = None
         self.worker.poesessid = None
         trade_auth.clear_poesessid(self.session_path)
+        # Also discard the embedded browser's saved session so the next
+        # one-click login really asks for a fresh PoE login.
+        shutil.rmtree(login_profile_path(), ignore_errors=True)
         self._refresh_login_status()
         self.status_var.set("已清除交易站登录凭证，改回匿名查询。")
         _log("poesessid cleared")
@@ -1826,6 +1984,13 @@ class WaystoneOverlayApp:
         try:
             self.scan_stop.set()
             self._stop_hotkeys()
+            if self._web_login_proc is not None and self._web_login_proc.poll() is None:
+                self._web_login_proc.terminate()
+            if self._web_login_result is not None:
+                try:
+                    self._web_login_result.unlink()
+                except OSError:
+                    pass
             for m in self.scan_markers:
                 m.destroy()
             self.root.destroy()
