@@ -1129,7 +1129,7 @@ class RedesignedUiTests(unittest.TestCase):
         try:
             shown = app._prefilter_regex_text.get("1.0", "end-1c")
             self.assertEqual(shown, wp.builtin_regex())
-            self.assertIn("2.1", app._prefilter_regex_summary_var.get())
+            self.assertIn("2.2", app._prefilter_regex_summary_var.get())
             with mock.patch.object(root, "clipboard_clear") as clear, \
                     mock.patch.object(root, "clipboard_append") as append, \
                     mock.patch.object(root, "update_idletasks"):
@@ -1881,9 +1881,11 @@ class RedesignedUiTests(unittest.TestCase):
         app.scan_markers.remove(marker)
         marker.destroy()
 
-    def test_t14_t16_maps_are_highlighted_for_stash_even_when_prefilter_rejects(self) -> None:
+    def test_t14_t16_maps_are_highlighted_for_stash_rejected_or_candidate(self) -> None:
         root, app = self.root, self.app
         saved_filtered = app.scan_filtered_count
+        saved_candidate = app.scan_candidate_count
+        saved_marker_count = len(app.scan_markers)
         saved_last_stats = app.last_stats
         saved_pitch = app._craft_pitch
 
@@ -1939,7 +1941,8 @@ class RedesignedUiTests(unittest.TestCase):
             overlay.destroy()
             self.assertFalse(overlay.alive)
 
-            # Non-candidates are normally silent; T14/T16 must still be marked.
+            # T14 is rejected locally but still highlighted; T16 is now a
+            # direct v2.2 candidate and keeps the same stash marking.
             app._craft_pitch = 100.0
             for tier, index, cell in ((14, 0, (420, 300)), (16, 1, (540, 300))):
                 stats = wa.WaystoneStats(
@@ -1947,17 +1950,28 @@ class RedesignedUiTests(unittest.TestCase):
                     monster_effectiveness=None, item_rarity=None,
                     drop_chance=None, monster_rarity=None,
                     mod_count_is_exact=True, rarity="rare", corrupted=True)
-                with mock.patch.object(app.history, "record_prefiltered") as recorded:
-                    self.assertFalse(app._prefilter_decision(stats).candidate)
-                    app._queue_crafted_price(wc.CraftEvent(
-                        "price", index=index, total=2, stats=stats, cell=cell))
-                    recorded.assert_called_once()
-                    root.update()
-                    self.assertIsNotNone(app.tier_highlight)
-                    self.assertIn(cell, app.tier_highlight.items)
+                if tier == 14:
+                    with mock.patch.object(app.history, "record_prefiltered") as recorded:
+                        self.assertFalse(app._prefilter_decision(stats).candidate)
+                        app._queue_crafted_price(wc.CraftEvent(
+                            "price", index=index, total=2, stats=stats, cell=cell))
+                        recorded.assert_called_once()
+                else:
+                    with mock.patch.object(app.history, "record_prefiltered") as recorded, \
+                            mock.patch.object(app, "_submit_or_cached",
+                                              return_value=("queued", 7777)) as submitted:
+                        self.assertTrue(app._prefilter_decision(stats).candidate)
+                        app._queue_crafted_price(wc.CraftEvent(
+                            "price", index=index, total=2, stats=stats, cell=cell))
+                        recorded.assert_not_called()
+                        submitted.assert_called_once()
+                root.update()
+                self.assertIsNotNone(app.tier_highlight)
+                self.assertIn(cell, app.tier_highlight.items)
             self.assertEqual(app.tier_highlight.items,
                              {(420, 300): 14, (540, 300): 16})
-            self.assertEqual(app.scan_filtered_count, saved_filtered + 2)
+            self.assertEqual(app.scan_filtered_count, saved_filtered + 1)
+            self.assertEqual(app.scan_candidate_count, saved_candidate + 1)
             self.assertEqual(labels(app.tier_highlight),
                              [("T14", "#4ADFFF"), ("T16", "#FF9F43")])
             # A T15 map keeps its normal prefilter/candidate-only behaviour.
@@ -1970,7 +1984,11 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertNotIn((660, 300), app.tier_highlight.items)
         finally:
             app._clear_tier_highlights()
+            for marker in list(app.scan_markers[saved_marker_count:]):
+                marker.destroy()
+            del app.scan_markers[saved_marker_count:]
             app.scan_filtered_count = saved_filtered
+            app.scan_candidate_count = saved_candidate
             app.last_stats = saved_last_stats
             app._craft_pitch = saved_pitch
             root.update()

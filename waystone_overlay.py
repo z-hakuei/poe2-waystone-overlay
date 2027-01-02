@@ -2420,7 +2420,7 @@ class WaystoneOverlayApp:
                  fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 9, "bold")).pack(
                      anchor="w", pady=(px(2), 0))
         tk.Label(body,
-                 text="内置 v2.1 是按解析出的数值判断，下面显示同一规则导出的等效正则（繁體中文原文）。"
+                 text="内置 v2.2 是按解析出的数值判断（所有 T16+ 直接入选），下面显示同一规则导出的等效正则（繁體中文原文）。"
                       "可复制后改造；自定义正则每行一条，用 Python re.search 匹配完整原文，命中即候选（不受词数开关限制）。",
                  bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w",
                  justify="left", wraplength=px(560)).pack(
@@ -2480,7 +2480,7 @@ class WaystoneOverlayApp:
     def _update_prefilter_regex_summary(self) -> None:
         try:
             self._prefilter_regex_summary_var.set(
-                f"当前生效：内置 v2.1 数值规则 + {len(self.custom_prefilter_patterns)} 条自定义正则")
+                f"当前生效：内置 v2.2 数值规则 + {len(self.custom_prefilter_patterns)} 条自定义正则")
         except (AttributeError, tk.TclError):
             pass
 

@@ -1,9 +1,10 @@
 """Local, zero-API-call prefilter for valuable waystone candidates.
 
-The rule is deliberately high-recall and is based on the 2027-01-01 history
-report (see waystone-history-report-2027-01-01.md).  It is only a coarse
-candidate mark: a candidate still has to be price-checked, and a match is not
-a promise that the map is worth 5C.
+The rule is deliberately high-recall.  v2.1 came from the 2027-01-01 history
+report; v2.2 (2027-01-02) keeps its stat/pair rules and makes every T16+ map a
+direct candidate after new labels showed all sampled T16 maps were >=3C.  It
+is only a coarse candidate mark: a candidate still has to be price-checked,
+and a match is not a promise of a particular selling price.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from typing import Iterable
 
 from waystone_api import WaystoneStats
 
-RULE_NAME = "历史高召回规则 v2.1 2027-01-01 (含组合)"
+RULE_NAME = "历史高召回规则 v2.2 2027-01-02 (T16全收+含组合)"
 DEFAULT_COUNTS: frozenset[int] = frozenset({6, 7, 8})
 
 
@@ -118,7 +119,7 @@ def _tier_has() -> str:
 
 @lru_cache(maxsize=1)
 def builtin_regex() -> str:
-    """Return a regex equivalent to the built-in v2.1 rule (zh-TW copy).
+    """Return a regex equivalent to the built-in v2.2 rule (zh-TW copy).
 
     Python lookaheads let us express pairs without depending on the order of
     stat lines.  The app's parsed-number rule remains authoritative; this is
@@ -129,14 +130,11 @@ def builtin_regex() -> str:
     parts.extend(_has(a, av) + _has(b, bv) for a, av, b, bv in _PAIRS)
     parts.extend(_has(a, av) + _has(b, bv)
                  for (a, av), (b, bv) in itertools.combinations(_NEAR, 2))
-    t16_secondary = [
-        _has("monster_effectiveness", 16), _has("drop_chance", 110),
-        _has("pack_size", 26), _has("monster_rarity", 48),
-        _has("item_rarity", 40)
-        + "(?:" + _has("monster_rarity", 36) + "|"
-        + _has("drop_chance", 105) + ")",
-    ]
-    parts.append("(?:" + _tier_has() + "(?:" + "|".join(t16_secondary) + "))")
+    # v2.2: every T16+ map is a candidate by tier alone.  The 2027-01-02
+    # sample had 104 unique T16 maps at >=3C (min 3C, median 4C); the old
+    # conditional T16 branch missed the 38 plain T16 maps that had no
+    # secondary stat qualifier.
+    parts.append(_tier_has())
     return "(?:" + "|".join(parts) + ")"
 
 
@@ -176,20 +174,11 @@ def custom_matches(stats: WaystoneStats, patterns: Iterable[str]) -> tuple[str, 
 def rule_reasons(stats: WaystoneStats) -> tuple[str, ...]:
     """Return human-readable reasons the historical high-recall rule hit."""
     reasons: list[str] = []
-    # T16 is a weak signal by itself: only 51/138 T16 entries in the full
-    # history had median >=5C.  Require a secondary qualifier instead of
-    # sending every T16 to a price lookup.  These lower bars were mined on the
-    # T16-only subset (29 high T16 that no other rule caught vs 87 low T16):
-    # they catch every valuable T16 in history with only 12 low T16.
-    if stats.tier >= 16 and (
-            _at_least(stats.monster_effectiveness, 16)
-            or _at_least(stats.drop_chance, 110)
-            or _at_least(stats.pack_size, 26)
-            or (_at_least(stats.item_rarity, 40)
-                and (_at_least(stats.monster_rarity, 36)
-                     or _at_least(stats.drop_chance, 105)))
-            or _at_least(stats.monster_rarity, 48)):
-        reasons.append("T16+且命中次要门槛")
+    # v2.2: T16+ is now a direct catch-all.  New 2027-01-02 labels showed the
+    # old secondary-stat gate missed 38 plain T16 maps, all worth >=3C
+    # (3-4C), while every sampled T16 was >=3C (104/104 unique texts).
+    if stats.tier >= 16:
+        reasons.append("T16+直接入选")
     if _at_least(stats.monster_rarity, 60):
         reasons.append("怪物稀有度≥60")
     if _at_least(stats.monster_effectiveness, 31):

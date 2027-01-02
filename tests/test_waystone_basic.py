@@ -393,22 +393,26 @@ class PrefilterTests(unittest.TestCase):
             tier=16, mod_count=6, pack_size=9, monster_effectiveness=28,
             item_rarity=13, drop_chance=90, monster_rarity=41,
             mod_count_is_exact=True)
-        self.assertTrue(wp.classify(six).candidate)  # T16 + secondary qualifier
+        # v2.2: every T16 is a direct candidate regardless of secondary stats.
+        self.assertTrue(wp.classify(six).candidate)
+        self.assertIn("T16+直接入选", wp.rule_reasons(six))
         self.assertFalse(wp.classify(six, allowed_counts=(7, 8)).candidate)
         plain_t16 = wa.WaystoneStats(
             tier=16, mod_count=6, pack_size=10, monster_effectiveness=13,
             item_rarity=25, drop_chance=90, monster_rarity=23,
             mod_count_is_exact=True)
-        self.assertFalse(wp.classify(plain_t16).candidate)
-        self.assertEqual(wp.rule_reasons(plain_t16), ())
-        # A T16 high-value case that no other rule catches still qualifies via
-        # its secondary monster-rarity roll (48).
+        # A plain T16 with no secondary-stat qualifier used to be missed; new
+        # labels showed these are still 3-4C, so T16 alone now qualifies.
+        self.assertTrue(wp.classify(plain_t16).candidate)
+        self.assertEqual(wp.rule_reasons(plain_t16), ("T16+直接入选",))
+        # Higher T16 maps also keep the direct reason alongside any matched
+        # stat rules.
         t16_rarity = wa.WaystoneStats(
             tier=16, mod_count=6, pack_size=7, monster_effectiveness=15,
             item_rarity=26, drop_chance=95, monster_rarity=48,
             mod_count_is_exact=True)
         self.assertTrue(wp.classify(t16_rarity).candidate)
-        self.assertIn("T16+且命中次要门槛", wp.rule_reasons(t16_rarity))
+        self.assertIn("T16+直接入选", wp.rule_reasons(t16_rarity))
 
         low = wa.WaystoneStats(
             tier=15, mod_count=7, pack_size=10, monster_effectiveness=13,
@@ -471,7 +475,7 @@ class PrefilterTests(unittest.TestCase):
                 mod_count_is_exact=True, raw_text=text(**values))
 
         pattern = wp.builtin_regex()
-        self.assertGreater(len(pattern), 1000)  # full v2.1, not the short stash v1
+        self.assertGreater(len(pattern), 1000)  # full v2.2 builtin, not the short stash v1
         self.assertTrue(re.search(pattern, self._sample().raw_text))
         low = stats()
         self.assertFalse(wp.rule_reasons(low))
@@ -494,8 +498,12 @@ class PrefilterTests(unittest.TestCase):
             self.assertEqual(bool(re.search(pattern, under.raw_text)), bool(wp.rule_reasons(under)),
                              (a, av, b, bv - 1))
         t16_low = stats(tier=16, drop=90)
-        self.assertFalse(wp.rule_reasons(t16_low))
-        self.assertIsNone(re.search(pattern, t16_low.raw_text))
+        self.assertEqual(wp.rule_reasons(t16_low), ("T16+直接入选",))
+        self.assertIsNotNone(re.search(pattern, t16_low.raw_text))
+        # A low-stat T15 still misses; the new unconditional branch is T16+
+        # only, not a blanket tier cutoff for every nearby tier.
+        self.assertFalse(wp.rule_reasons(stats(tier=15, drop=90)))
+        self.assertIsNone(re.search(pattern, stats(tier=15, drop=90).raw_text))
 
         path = Path(__file__).parent / f"_prefilter_regex_unit_{os.getpid()}.json"
         try:
