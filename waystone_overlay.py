@@ -547,13 +547,17 @@ class CompactMarker:
 
 
 class TierHighlightOverlay:
-    """Click-through coloured frame + "存仓" tag for T14 / T16 map cells.
+    """Click-through transparent T14 / T16 labels with outlined lettering.
 
-    One transparent Toplevel holds every highlighted cell in the current scan
-    or craft pass, so showing dozens of T14/T16 maps does not create dozens of
-    windows.  The frame follows the calibrated cell boundary and leaves the
-    item artwork, its price badge and the mouse click-through untouched.
+    The tier mark uses the same text-only treatment as the price badges below
+    the cell: a coloured display face with a dark 8-way outline on a fully
+    transparent canvas, no box, no border and no filled tag.  One Toplevel
+    holds every label in the current scan/craft pass.  The label sits in the
+    upper half of the cell so a candidate's price badge still fits below it.
     """
+
+    _OUTLINE = CompactMarker._OUTLINE
+    _Y_OFFSET = -0.28  # fraction of cell pitch above the centre
 
     def __init__(self, app: "WaystoneOverlayApp") -> None:
         self.app = app
@@ -562,8 +566,8 @@ class TierHighlightOverlay:
         self.alive = True
         self.win: tk.Toplevel | None = None
         self.canvas: tk.Canvas | None = None
-        self._font = tkfont.Font(root=app.root, family=wui.FONT_UI,
-                                 size=8, weight="bold")
+        self._font = tkfont.Font(root=app.root, family=wui.FONT_DISPLAY,
+                                 size=12, weight="bold")
 
     def add(self, cell_center: tuple[int, int], tier: int, pitch: float) -> bool:
         if not self.alive or int(tier) not in TIER_HIGHLIGHT_COLORS:
@@ -578,16 +582,27 @@ class TierHighlightOverlay:
         if not self.items or self.pitch <= 0 or not self.alive:
             return
         s = max(1.0, float(getattr(self.app, "_ui_scale", 1.0)))
-        half = self.pitch * 0.48
-        margin = max(4, int(round(4 * s)))
-        lefts = [cx - half for cx, _cy in self.items]
-        tops = [cy - half for _cx, cy in self.items]
-        rights = [cx + half for cx, _cy in self.items]
-        bottoms = [cy + half for _cx, cy in self.items]
-        left = int(round(min(lefts) - margin))
-        top = int(round(min(tops) - margin))
-        right = int(round(max(rights) + margin))
-        bottom = int(round(max(bottoms) + margin))
+        outline = max(1, int(round(1.5 * s)))
+        margin = max(2, int(round(2 * s)))
+        line_h = self._font.metrics("linespace")
+        labels: list[tuple[int, int, str, str]] = []
+        for (cx, cy), tier in self.items.items():
+            color = TIER_HIGHLIGHT_COLORS.get(tier)
+            if color is None:
+                continue
+            text = f"T{tier}"
+            labels.append((int(round(cx)),
+                           int(round(cy + self._Y_OFFSET * self.pitch)),
+                           text, color))
+        if not labels:
+            return
+        widths = [self._font.measure(text) for _cx, _cy, text, _color in labels]
+        left = min(cx - width // 2 for (cx, _cy, _t, _c), width
+                   in zip(labels, widths)) - outline - margin
+        top = min(cy - line_h // 2 for _cx, cy, _t, _c in labels) - outline - margin
+        right = max(cx + (width + 1) // 2 for (cx, _cy, _t, _c), width
+                    in zip(labels, widths)) + outline + margin
+        bottom = max(cy + (line_h + 1) // 2 for _cx, cy, _t, _c in labels) + outline + margin
         width, height = max(1, right - left), max(1, bottom - top)
         if self.win is None or self.canvas is None:
             win = tk.Toplevel(self.app.root)
@@ -603,34 +618,15 @@ class TierHighlightOverlay:
         canvas = self.canvas
         canvas.delete("all")
         canvas.configure(width=width, height=height)
-        frame = max(2, int(round(2.2 * s)))
-        halo_px = max(1, int(round(1.3 * s)))
-        label_pad_x = max(4, int(round(4 * s)))
-        label_pad_y = max(1, int(round(1.5 * s)))
-        line = max(1, int(round(s)))
-        for (cx, cy), tier in self.items.items():
-            color = TIER_HIGHLIGHT_COLORS.get(tier)
-            if color is None:
-                continue
-            x1 = cx - half - left
-            y1 = cy - half - top
-            x2 = cx + half - left
-            y2 = cy + half - top
-            # Dark halo first so the coloured outline stays legible over bright
-            # map icons; only the outline and compact tag are opaque.
-            canvas.create_rectangle(x1, y1, x2, y2, outline="#071018",
-                                    width=frame + 2 * halo_px)
-            canvas.create_rectangle(x1, y1, x2, y2, outline=color, width=frame)
-            text = f"T{tier} 存仓"
-            tw = self._font.measure(text)
-            th = self._font.metrics("linespace")
-            lx = int(round(x1 + frame + halo_px + 1))
-            ly = int(round(y1 + frame + halo_px + 1))
-            canvas.create_rectangle(
-                lx, ly, lx + tw + 2 * label_pad_x, ly + th + 2 * label_pad_y,
-                fill="#0B1724", outline=color, width=line)
-            canvas.create_text(lx + label_pad_x, ly + label_pad_y, text=text,
-                               anchor="nw", fill=color, font=self._font)
+        for cx, cy, text, color in labels:
+            lx, ly = cx - left, cy - top
+            # Exact same 8-way dark text outline + fill treatment as the price
+            # badge; nothing opaque is drawn behind the glyphs.
+            for dx, dy in self._OUTLINE:
+                canvas.create_text(lx + dx * outline, ly + dy * outline, text=text,
+                                   anchor="center", fill=wui.BG, font=self._font)
+            canvas.create_text(lx, ly, text=text, anchor="center", fill=color,
+                               font=self._font)
         if self.win is None:
             return
         self.win.geometry(f"{width}x{height}{left:+d}{top:+d}")
@@ -2705,7 +2701,7 @@ class WaystoneOverlayApp:
                     ("p", f"1. 先标定：{hk['start']} / {hk['first_end']} / {hk['last_end']} 标地图范围；{hk['orb_alchemy']} / {hk['orb_exalt']} / {hk['orb_vaal']} 记录点金石、崇高石、瓦尔宝珠的位置。只需做一次。"),
                     ("p", f"2. 自动制图：按 {hk['craft']} 展开「自动制图并标价」→ 勾选一次高风险确认（本次运行有效）→ 点「开始制图并标价」→ 切回游戏后不要动鼠标。再按 {hk['craft']} 停止。"),
                     ("p", f"3. 只查价：按 {hk['scan']} 扫描已有地图，不消耗通货、不改变物品。单张：鼠标指向地图按 Ctrl+C；按 {hk['query']} 重查。按 {hk['clear']} 停止/清除标记。"),
-                    ("p", "T14 / T16 地图会用橙 / 青色的边框标出「存仓」，没通过预筛也会显示，方便挑出来放进仓库。"),
+                    ("p", "T14 / T16 地图会用橙 / 青色的透明描边文字直接标出 T14 / T16，不加边框；没通过预筛也会显示，方便挑出来放进仓库。"),
                     ("warn", "自动制图会真实消耗通货、改变物品，并可能违反 GGG 第三方工具政策导致封号。第一次请只放少量地图试跑。"),
                     ("note", "下面是可以按需再查的详细说明。"),
                 ],
@@ -2727,8 +2723,8 @@ class WaystoneOverlayApp:
                 "title": "T14 / T16 高亮",
                 "accent": False,
                 "blocks": [
-                    ("lead", "扫描或制图识别到 T14 / T16 时，会用对应颜色的边框和「存仓」字样标出。T14 是橙色，T16 是青色；是否通过预筛都会标，通过预筛的还会同时显示价格牌。"),
-                    ("p", f"高亮只覆盖格子边框和小标签，不挡鼠标点击，也不会改变物品。按 {hk['clear']} /「清除」或开始新一轮时消失。T15 等其他阶级不会加「存仓」高亮。"),
+                    ("lead", "扫描或制图识别到 T14 / T16 时，会在格子上方显示橙色 T14 或青色 T16。它和下方价格牌一样是透明背景 + 深色字体描边，只显示 T 阶，不加边框、不加底框，也不挡鼠标点击。"),
+                    ("p", f"是否通过预筛都会标，通过预筛的还会同时显示下方价格牌。按 {hk['clear']} /「清除」或开始新一轮时消失。T15 等其他阶级不会加这种标识，物品本身不会被改变。"),
                 ],
             },
             {

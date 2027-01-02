@@ -1237,7 +1237,7 @@ class RedesignedUiTests(unittest.TestCase):
             quick = text[quick_pos:detail_pos]
             self.assertLess(len(quick), 600)
             for needle in ("符合配方的换界石自动做成可出售的地图", "先标定", "自动制图",
-                           "只查价", "T14 / T16", "存仓", "高风险", "F4"):
+                           "只查价", "T14 / T16", "透明描边文字", "高风险", "F4"):
                 self.assertIn(needle, quick)
             for needle in (
                     "高风险", "点金石", "崇高石", "瓦尔宝珠", "开始制图并标价",
@@ -1838,10 +1838,12 @@ class RedesignedUiTests(unittest.TestCase):
         saved_last_stats = app.last_stats
         saved_pitch = app._craft_pitch
 
-        def labels(overlay: wo.TierHighlightOverlay) -> list[str]:
+        def labels(overlay: wo.TierHighlightOverlay) -> list[tuple[str, str]]:
             canvas = overlay.canvas
-            return [str(canvas.itemcget(item, "text"))
-                    for item in canvas.find_all() if canvas.type(item) == "text"]
+            colors = set(wo.TIER_HIGHLIGHT_COLORS.values())
+            return [(str(canvas.itemcget(item, "text")), str(canvas.itemcget(item, "fill")))
+                    for item in canvas.find_all()
+                    if canvas.type(item) == "text" and canvas.itemcget(item, "fill") in colors]
 
         try:
             overlay = wo.TierHighlightOverlay(app)
@@ -1852,7 +1854,20 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertTrue(overlay.add(second, 16, 100.0))
             root.update()
             self.assertEqual(overlay.items, {first: 14, second: 16})
-            self.assertEqual(labels(overlay), ["T14 存仓", "T16 存仓"])
+            self.assertEqual(labels(overlay),
+                             [("T14", "#FF9F43"), ("T16", "#4ADFFF")])
+            canvas_items = overlay.canvas.find_all()
+            # Text-only like the price badge: no rectangles, borders or filled tags.
+            self.assertEqual({overlay.canvas.type(i) for i in canvas_items}, {"text"})
+            texts = [str(overlay.canvas.itemcget(i, "text")) for i in canvas_items]
+            self.assertEqual(set(texts), {"T14", "T16"})
+            self.assertNotIn("存仓", " ".join(texts))
+            # Each label has an 8-way dark outline behind the coloured fill.
+            self.assertEqual(len(canvas_items), 18)
+            self.assertEqual(sum(overlay.canvas.itemcget(i, "fill") == wui.BG
+                                 for i in canvas_items), 16)
+            self.assertEqual(overlay._font.cget("family"), wui.FONT_DISPLAY)
+            self.assertEqual(int(overlay._font.cget("size")), 12)
             self.assertEqual(overlay.win.attributes("-transparentcolor"),
                              wo.TRANSPARENT_KEY)
             self.assertEqual(overlay.canvas.cget("bg"), wo.TRANSPARENT_KEY)
@@ -1884,7 +1899,8 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(app.tier_highlight.items,
                              {(420, 300): 14, (540, 300): 16})
             self.assertEqual(app.scan_filtered_count, saved_filtered + 2)
-            self.assertEqual(labels(app.tier_highlight), ["T14 存仓", "T16 存仓"])
+            self.assertEqual(labels(app.tier_highlight),
+                             [("T14", "#FF9F43"), ("T16", "#4ADFFF")])
             # A T15 map keeps its normal prefilter/candidate-only behaviour.
             app._highlight_stash_tier(
                 wa.WaystoneStats(tier=15, mod_count=6, pack_size=None,
