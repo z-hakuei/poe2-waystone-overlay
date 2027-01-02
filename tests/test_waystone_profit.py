@@ -56,6 +56,64 @@ class ProfitStatisticsTests(unittest.TestCase):
         self.assertAlmostEqual(hist.average_gross_per_120_chaos, 600.0)
         self.assertAlmostEqual(hist.cost_chaos or 0, 0.6)
 
+    def test_default_tier_rules_apply_only_to_prefiltered_and_are_configurable(self) -> None:
+        costs = wprofit.orb_costs_chaos({"chaos": 1.0, "alch": 0.1,
+                                         "exalted": 0.2, "vaal": 0.3})
+        rules = wprofit.default_fallback_rules()
+        self.assertEqual(wprofit.tier_fallback_chaos(14, 12.0, rules), 0.0)
+        self.assertAlmostEqual(wprofit.tier_fallback_chaos(15, 12.0, rules), 0.2)
+        self.assertAlmostEqual(wprofit.tier_fallback_chaos(16, 12.0, rules), 2.0)
+        self.assertIsNone(wprofit.tier_fallback_chaos(13, 12.0, rules))
+        run = {"outcome": "finished", "crafted": 4,
+               "actions": {"alchemy": 0, "exalt": 0, "vaal": 0},
+               "maps": [
+                   {"index": 0, "status": "ok", "price_chaos": 10.0},
+                   {"index": 1, "status": "prefiltered", "price_chaos": None, "tier": 14},
+                   {"index": 2, "status": "prefiltered", "price_chaos": None, "tier": 15},
+                   {"index": 3, "status": "prefiltered", "price_chaos": None, "tier": 16},
+               ]}
+        summary = wprofit.summarize_run(run, costs, 12.0, rules)
+        self.assertEqual((summary.trade2_priced, summary.rule_valued, summary.rule_zero,
+                          summary.unpriced), (1, 2, 1, 0))
+        self.assertEqual(summary.rule_tiers, ((14, 1), (15, 1), (16, 1)))
+        self.assertAlmostEqual(summary.rule_value_chaos, 2.2)
+        self.assertAlmostEqual(summary.revenue_chaos, 12.2)
+
+        custom = wprofit.default_fallback_rules()
+        custom["14"]["amount"] = 1.0
+        custom["15"] = {"amount": 3.0, "unit": "D", "per_maps": 60}
+        custom["16"]["amount"] = 4.0
+        changed = wprofit.summarize_run(run, costs, 12.0, custom)
+        self.assertEqual((changed.trade2_priced, changed.rule_valued,
+                          changed.rule_zero), (1, 3, 0))
+        self.assertAlmostEqual(changed.rule_value_chaos, 5.6)
+        self.assertAlmostEqual(changed.revenue_chaos, 15.6)
+        bad = wprofit.default_fallback_rules()
+        bad["15"]["per_maps"] = 0
+        self.assertIsNone(wprofit.normalize_fallback_rules(bad))
+
+    def test_editable_rules_roundtrip_and_old_ledger_tier_migration(self) -> None:
+        path = Path(__file__).parent / "_profit_rules_roundtrip_test.json"
+        try:
+            path.unlink(missing_ok=True)
+            ledger = wprofit.ProfitLedger(path)
+            ledger.fallback_rules = wprofit.default_fallback_rules()
+            ledger.fallback_rules["15"] = {"amount": 3.0, "unit": "D", "per_maps": 60}
+            self.assertTrue(ledger.save())
+            loaded = wprofit.ProfitLedger(path)
+            self.assertTrue(loaded.load())
+            self.assertEqual(loaded.fallback_rules["15"],
+                             {"amount": 3.0, "unit": "D", "per_maps": 60})
+            runs = [{"started_at": "2027-01-02T13:00:00+08:00", "maps": [
+                {"index": 0, "status": "prefiltered", "price_chaos": None}]}]
+            records = [{"observed_at": "2027-01-02T13:00:05+08:00",
+                        "source": "制图第 1 格", "item": {"tier": 15}}]
+            self.assertEqual(wprofit.fill_missing_tiers(runs, records), 1)
+            self.assertEqual(runs[0]["maps"][0]["tier"], 15)
+        finally:
+            path.unlink(missing_ok=True)
+            path.with_name(path.name + ".tmp").unlink(missing_ok=True)
+
     def test_ledger_roundtrip_and_pending_result_saved_after_finish(self) -> None:
         path = Path(__file__).parent / "_profit_roundtrip_test.json"
         try:

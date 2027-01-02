@@ -675,7 +675,7 @@ class RedesignedUiTests(unittest.TestCase):
             *app.prefilter_buttons.values(), app.prefilter_regex_btn,
             app.scan_guide_btn, app.preview_btn, app.pitch_cal_btn,
             app.full_backpack_btn, app.stats_toggle_btn, app.scan_toggle_btn,
-            app.profit_toggle_btn, app.craft_toggle_btn, app.help_btn,
+            app.profit_toggle_btn, app.profit_rules_btn, app.craft_toggle_btn, app.help_btn,
         ]
         self.assertEqual({b._size for b in main_commands}, {"default"})
         self.assertEqual({b._size for b in section_controls}, {"compact"})
@@ -785,7 +785,7 @@ class RedesignedUiTests(unittest.TestCase):
             app._show_section("profit")
             root.update()
             self.assertEqual(clipped_labels(root), [])
-            self.assertLessEqual(root.winfo_reqheight(), 1050)
+            self.assertLessEqual(root.winfo_reqheight(), 1150)
             self.assertTrue(app.profit_content.winfo_ismapped())
             self.assertFalse(app.craft_content.winfo_ismapped())
             app._show_section("stats")
@@ -814,6 +814,9 @@ class RedesignedUiTests(unittest.TestCase):
             app._open_help_dialog()
             root.update()
             dialogs.append(("help", app._help_window, "_help_window"))
+            app._open_profit_rules_dialog()
+            root.update()
+            dialogs.append(("profit-rules", app._profit_rules_window, "_profit_rules_window"))
             for name, dialog, _attr in dialogs:
                 self.assertTrue(dialog.winfo_exists(), name)
                 self.assertEqual(clipped_labels(dialog), [], name)
@@ -832,6 +835,8 @@ class RedesignedUiTests(unittest.TestCase):
         finally:
             if app._help_window is not None:
                 app._close_help_dialog()
+            if app._profit_rules_window is not None:
+                app._close_profit_rules_dialog()
             for attr in ("_prefilter_regex_window", "_hotkey_window", "_guide_window"):
                 window = getattr(app, attr, None)
                 if window is not None:
@@ -1251,43 +1256,69 @@ class RedesignedUiTests(unittest.TestCase):
     def test_profit_statistics_current_pack_and_history_average(self) -> None:
         root, app = self.root, self.app
         saved_runs = app.profit.runs
+        saved_rules = {k: dict(v) for k, v in app.profit.fallback_rules.items()}
         saved_rates = dict(app.currency_rates.primary_per_unit)
         saved_rates_available = app._profit_rates_available
         saved_expanded = app._expanded_section
+
+        def clipped(widget: tk.Misc) -> list[str]:
+            found = []
+            for child in widget.winfo_children():
+                if not child.winfo_ismapped():
+                    continue
+                if (isinstance(child, tk.Label) and child.winfo_width() > 0
+                        and child.winfo_reqwidth() > child.winfo_width()):
+                    found.append(str(child.cget("text"))[:80])
+                found.extend(clipped(child))
+            return found
+
         try:
+            app.profit.fallback_rules = wprofit.default_fallback_rules()
             app.profit.runs = [
-                {"run_id": "run-1", "outcome": "finished", "crafted": 3,
+                {"run_id": "run-1", "outcome": "finished", "crafted": 4,
                  "actions": {"alchemy": 1, "exalt": 1, "vaal": 1},
                  "maps": [
                      {"index": 0, "status": "ok", "price_chaos": 10.0},
                      {"index": 1, "status": "ok", "price_chaos": 20.0},
-                     {"index": 2, "status": "prefiltered", "price_chaos": None},
+                     {"index": 2, "status": "prefiltered", "price_chaos": None, "tier": 15},
+                     {"index": 3, "status": "prefiltered", "price_chaos": None, "tier": 14},
                  ]},
-                {"run_id": "run-2", "outcome": "finished", "crafted": 2,
+                {"run_id": "run-2", "outcome": "finished", "crafted": 3,
                  "actions": {"alchemy": 1, "exalt": 0, "vaal": 1},
                  "maps": [
                      {"index": 0, "status": "ok", "price_chaos": 5.0},
-                     {"index": 1, "status": "prefiltered", "price_chaos": None},
+                     {"index": 1, "status": "prefiltered", "price_chaos": None, "tier": 16},
+                     {"index": 2, "status": "prefiltered", "price_chaos": None, "tier": 15},
                  ]},
             ]
             app.currency_rates.primary_per_unit = {
-                "chaos": 1.0, "alch": 0.1, "exalted": 0.2, "vaal": 0.3}
+                "chaos": 1.0, "divine": 12.0, "alch": 0.1, "exalted": 0.2, "vaal": 0.3}
             app._refresh_profit_view()
             root.update()
-            self.assertEqual(app.profit_current_var.get(), "+4.6 C")
-            self.assertIn("已制 2 张", app.profit_current_meta_var.get())
-            self.assertIn("已估价 1 张（1 张未定价）", app.profit_current_meta_var.get())
-            self.assertIn("预估销售额 5.0 C − 通货成本 0.4 C",
+            # Current pack: T16 1x2C + T15 1x(2D/120 = 0.2C) + Trade2 5C = 7.2C.
+            self.assertEqual(app.profit_current_var.get(), "+6.8 C")
+            self.assertIn("已制 3 张", app.profit_current_meta_var.get())
+            self.assertIn("Trade2 已定价 1 张 · 规则补价 2 张 · 未定价 0 张",
+                          app.profit_current_meta_var.get())
+            self.assertIn("预估销售额 7.2 C − 通货成本 0.4 C",
                           app.profit_current_breakdown_var.get())
             self.assertEqual(app.profit_current_cost_var.get(),
                              "消耗：点金石 1 · 崇高石 0 · 瓦尔宝珠 1")
-            self.assertEqual(app.profit_badge._text, "+4.6 C")
+            self.assertIn("T16×1（按2C/张）",
+                          app.profit_current_rule_var.get())
+            self.assertIn("T15×1（按2D/120张）",
+                          app.profit_current_rule_var.get())
+            self.assertIn("+2.2 C", app.profit_current_rule_var.get())
+            self.assertEqual(app.profit_badge._text, "+6.8 C")
             self.assertEqual(app.profit_badge._kind, "success")
-            # All *finished* maps are scaled to 120: (29.4 + 4.6) / 5 * 120 = 816.
-            self.assertEqual(app.profit_history_var.get(), "+816.0 C")
-            self.assertIn("已完成 2 轮 · 共 5 张", app.profit_history_meta_var.get())
-            self.assertIn("累计净收益 +34.0 C", app.profit_history_breakdown_var.get())
+            # Finished maps scale to 120: 36.4 / 7 * 120 = 624.0 C.
+            self.assertEqual(app.profit_history_var.get(), "+624.0 C")
+            self.assertIn("已完成 2 轮 · 共 7 张", app.profit_history_meta_var.get())
+            self.assertIn("T14×1（不计价）", app.profit_history_rule_var.get())
+            self.assertIn("+2.4 C", app.profit_history_rule_var.get())
+            self.assertIn("累计净收益 +36.4 C", app.profit_history_breakdown_var.get())
             self.assertIn("点金石 0.1 C", app.profit_rate_var.get())
+            self.assertIn("1D=12 C", app.profit_rate_var.get())
 
             self.click(app.profit_toggle_btn)
             root.update()
@@ -1295,23 +1326,56 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertTrue(app.profit_content.winfo_ismapped())
             self.assertFalse(app.scan_content.winfo_ismapped())
             self.assertFalse(app.craft_content.winfo_ismapped())
+            self.assertFalse(clipped(root))
 
-            def clipped(widget: tk.Misc) -> list[str]:
-                found = []
-                for child in widget.winfo_children():
-                    if not child.winfo_ismapped():
-                        continue
-                    if (isinstance(child, tk.Label) and child.winfo_width() > 0
-                            and child.winfo_reqwidth() > child.winfo_width()):
-                        found.append(str(child.cget("text"))[:80])
-                    found.extend(clipped(child))
-                return found
+            # The tier rules are editable and persisted.  First prove invalid
+            # input is refused, then apply 1C/T14, 3D per 60/T15 and 4C/T16.
+            self.click(app.profit_rules_btn)
+            root.update()
+            rules_win = app._profit_rules_window
+            self.assertIsNotNone(rules_win)
+            self.assertTrue(rules_win.winfo_exists())
+            self.assertEqual(app.profit_t14_var.get(), "0")
+            self.assertEqual(app.profit_t15_amount_var.get(), "2")
+            self.assertEqual(app.profit_t15_per_var.get(), "120")
+            self.assertEqual(app.profit_t16_var.get(), "2")
+            app.profit_t15_per_var.set("0")
+            self.click(app._profit_rules_apply_btn)
+            root.update()
+            self.assertIsNotNone(app._profit_rules_window)
+            self.assertIn("未保存", app.profit_rule_status_var.get())
+            self.assertEqual(app.profit.fallback_rules, wprofit.default_fallback_rules())
+            app.profit_t14_var.set("1")
+            app.profit_t15_amount_var.set("3")
+            app.profit_t15_per_var.set("60")
+            app.profit_t16_var.set("4")
+            self.click(app._profit_rules_apply_btn)
+            root.update()
+            self.assertIsNone(app._profit_rules_window)
+            self.assertEqual(app.profit.fallback_rules["15"],
+                             {"amount": 3.0, "unit": "D", "per_maps": 60})
+            self.assertEqual(app.profit.fallback_rules["16"],
+                             {"amount": 4.0, "unit": "C", "per_maps": 1})
+            reloaded = wprofit.ProfitLedger(app.profit.path)
+            self.assertTrue(reloaded.load())
+            self.assertEqual(reloaded.fallback_rules, app.profit.fallback_rules)
+            self.assertEqual(app.profit_current_var.get(), "+9.2 C")
+            self.assertEqual(app.profit_history_var.get(), "+689.1 C")
+            self.assertIn("按3D/60张", app.profit_current_rule_var.get())
+            self.assertIn("按4C/张", app.profit_current_rule_var.get())
+            self.assertIn("按1C/张", app.profit_history_rule_var.get())
+
             self.assertEqual(clipped(root), [])
         finally:
+            if app._profit_rules_window is not None:
+                app._close_profit_rules_dialog()
             app.profit.runs = saved_runs
+            app.profit.fallback_rules = saved_rules
             app.currency_rates.primary_per_unit = saved_rates
             app._profit_rates_available = saved_rates_available
             app._refresh_profit_view()
+            app.profit.save()
+            app.status_var.set("就绪")
             app._set_expanded_section(saved_expanded, refit=True)
             root.update()
 

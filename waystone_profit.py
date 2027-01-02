@@ -25,6 +25,46 @@ ORB_RATE_IDS: dict[str, str] = {
     "vaal": "vaal",
 }
 
+# Editable defaults for maps that did not pass the local prefilter.  These are
+# deliberately conservative estimates, not observed Trade2 listings.
+DEFAULT_FALLBACK_RULES: dict[str, dict[str, Any]] = {
+    "14": {"amount": 0.0, "unit": "C", "per_maps": 1},      # 不计价
+    "15": {"amount": 2.0, "unit": "D", "per_maps": 120},   # 2D / 120 张
+    "16": {"amount": 2.0, "unit": "C", "per_maps": 1},     # 2C / 张
+}
+
+
+def default_fallback_rules() -> dict[str, dict[str, Any]]:
+    return {key: dict(value) for key, value in DEFAULT_FALLBACK_RULES.items()}
+
+
+def normalize_fallback_rules(value: Any) -> dict[str, dict[str, Any]] | None:
+    """Validate editable tier rules; ``None`` means the stored value is invalid."""
+    if not isinstance(value, Mapping):
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for tier in ("14", "15", "16"):
+        raw = value.get(tier)
+        if not isinstance(raw, Mapping):
+            return None
+        try:
+            amount = float(raw.get("amount"))
+            per_maps = int(raw.get("per_maps"))
+        except (TypeError, ValueError):
+            return None
+        unit = str(raw.get("unit", "C"))
+        if (not math.isfinite(amount) or amount < 0 or amount > 1_000_000
+                or per_maps < 1 or per_maps > 1_000_000
+                or unit not in ("C", "D")):
+            return None
+        out[tier] = {"amount": amount, "unit": unit, "per_maps": per_maps}
+    return out
+
+
+def use_profit_rules(rules: Mapping[str, Mapping[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    clean = normalize_fallback_rules(rules)
+    return clean if clean is not None else default_fallback_rules()
+
 
 def profit_path() -> Path:
     override = os.environ.get("WAYSTONE_OVERLAY_PROFIT")
@@ -62,26 +102,75 @@ def orb_costs_chaos(primary_per_unit: Mapping[str, float] | None) -> dict[str, f
     return out
 
 
+def chaos_per_divine(primary_per_unit: Mapping[str, float] | None) -> float | None:
+    """Return how many Chaos one Divine is worth in the shared rate snapshot."""
+    rates = primary_per_unit or {}
+    try:
+        chaos = float(rates.get("chaos", 0))
+        divine = float(rates.get("divine", 0))
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(chaos) and math.isfinite(divine)) or chaos <= 0 or divine <= 0:
+        return None
+    return divine / chaos
+
+
+def tier_fallback_chaos(tier: int, chaos_divine: float | None,
+                        rules: Mapping[str, Mapping[str, Any]] | None = None) -> float | None:
+    """Value of one locally prefiltered map under the user's tier rules."""
+    clean = normalize_fallback_rules(rules) if rules is not None else default_fallback_rules()
+    if clean is None:
+        clean = default_fallback_rules()
+    rule = clean.get(str(tier))
+    if rule is None:
+        return None
+    amount = float(rule["amount"])
+    per_maps = int(rule["per_maps"])
+    if rule["unit"] == "D":
+        if chaos_divine is None:
+            return None
+        amount *= chaos_divine
+    return amount / per_maps
+
+
 @dataclass(frozen=True)
 class RunSummary:
     crafted: int
-    priced: int
+    trade2_priced: int
+    rule_valued: int
+    rule_zero: int
     unpriced: int
     revenue_chaos: float
+    rule_value_chaos: float
     cost_chaos: float | None
     net_chaos: float | None
+    rule_tiers: tuple[tuple[int, int], ...]
+
+    @property
+    def priced(self) -> int:
+        """Maps with an observed or positive rule-based valuation."""
+        return self.trade2_priced + self.rule_valued
 
 
 @dataclass(frozen=True)
 class HistorySummary:
     runs: int
     maps: int
-    priced: int
+    trade2_priced: int
+    rule_valued: int
+    rule_zero: int
+    unpriced: int
     revenue_chaos: float
+    rule_value_chaos: float
     cost_chaos: float | None
     net_chaos: float | None
     average_per_120_chaos: float | None
     average_gross_per_120_chaos: float
+    rule_tiers: tuple[tuple[int, int], ...]
+
+    @property
+    def priced(self) -> int:
+        return self.trade2_priced + self.rule_valued
 
 
 def _actions(run: Mapping[str, Any]) -> dict[str, int]:
@@ -98,21 +187,47 @@ def _actions(run: Mapping[str, Any]) -> dict[str, int]:
 
 
 def summarize_run(run: Mapping[str, Any],
-                  orb_costs: Mapping[str, float] | None) -> RunSummary:
+                  orb_costs: Mapping[str, float] | None,
+                  chaos_divine: float | None = None,
+                  rules: Mapping[str, Mapping[str, Any]] | None = None) -> RunSummary:
     maps = run.get("maps") if isinstance(run.get("maps"), list) else []
     prices: list[float] = []
+    trade2_priced = 0
+    rule_valued = 0
+    rule_zero = 0
+    rule_value_chaos = 0.0
+    rule_tiers: dict[int, int] = {}
     for item in maps:
-        if not isinstance(item, dict) or item.get("status") != "ok":
+        if not isinstance(item, dict):
             continue
-        value = item.get("price_chaos")
-        if isinstance(value, (int, float)) and math.isfinite(float(value)) and float(value) >= 0:
-            prices.append(float(value))
+        status = item.get("status")
+        if status == "ok":
+            value = item.get("price_chaos")
+            if isinstance(value, (int, float)) and math.isfinite(float(value)) and float(value) >= 0:
+                prices.append(float(value))
+                trade2_priced += 1
+            continue
+        if status != "prefiltered":
+            continue
+        try:
+            tier = int(item.get("tier"))
+        except (TypeError, ValueError):
+            continue
+        fallback = tier_fallback_chaos(tier, chaos_divine, rules)
+        if fallback is None:
+            continue
+        rule_tiers[tier] = rule_tiers.get(tier, 0) + 1
+        if fallback > 0:
+            rule_valued += 1
+            rule_value_chaos += fallback
+        else:
+            rule_zero += 1
     try:
         crafted = max(0, int(run.get("crafted", 0)))
     except (TypeError, ValueError):
         crafted = 0
-    revenue = float(sum(prices))
-    priced = min(len(prices), crafted)
+    revenue = float(sum(prices)) + rule_value_chaos
+    valued = min(crafted, trade2_priced + rule_valued + rule_zero)
     cost: float | None = None
     if orb_costs is not None:
         try:
@@ -120,14 +235,18 @@ def summarize_run(run: Mapping[str, Any],
         except (KeyError, TypeError, ValueError):
             cost = None
     return RunSummary(
-        crafted=crafted, priced=priced, unpriced=max(0, crafted - priced),
-        revenue_chaos=revenue, cost_chaos=cost,
+        crafted=crafted, trade2_priced=trade2_priced, rule_valued=rule_valued,
+        rule_zero=rule_zero, unpriced=max(0, crafted - valued),
+        revenue_chaos=revenue, rule_value_chaos=rule_value_chaos, cost_chaos=cost,
         net_chaos=(revenue - cost) if cost is not None else None,
+        rule_tiers=tuple(sorted(rule_tiers.items())),
     )
 
 
 def summarize_history(runs: Iterable[Mapping[str, Any]],
-                      orb_costs: Mapping[str, float] | None) -> HistorySummary:
+                      orb_costs: Mapping[str, float] | None,
+                      chaos_divine: float | None = None,
+                      rules: Mapping[str, Mapping[str, Any]] | None = None) -> HistorySummary:
     """Scale all completed packs to a 120-map average.
 
     Only outcome=finished runs count.  Stopped/error runs remain visible as
@@ -137,16 +256,27 @@ def summarize_history(runs: Iterable[Mapping[str, Any]],
     finished = [run for run in runs
                 if isinstance(run, dict) and run.get("outcome") == "finished"
                 and int(run.get("crafted", 0) or 0) > 0]
-    totals = [summarize_run(run, orb_costs) for run in finished]
+    totals = [summarize_run(run, orb_costs, chaos_divine, rules) for run in finished]
     maps = sum(item.crafted for item in totals)
     revenue = sum(item.revenue_chaos for item in totals)
     cost = sum(item.cost_chaos for item in totals) if all(item.cost_chaos is not None for item in totals) else None
     net = (revenue - cost) if cost is not None else None
+    rule_tiers: dict[int, int] = {}
+    for item in totals:
+        for tier, count in item.rule_tiers:
+            rule_tiers[tier] = rule_tiers.get(tier, 0) + count
     return HistorySummary(
-        runs=len(finished), maps=maps, priced=sum(item.priced for item in totals),
-        revenue_chaos=revenue, cost_chaos=cost, net_chaos=net,
+        runs=len(finished), maps=maps,
+        trade2_priced=sum(item.trade2_priced for item in totals),
+        rule_valued=sum(item.rule_valued for item in totals),
+        rule_zero=sum(item.rule_zero for item in totals),
+        unpriced=sum(item.unpriced for item in totals),
+        revenue_chaos=revenue,
+        rule_value_chaos=sum(item.rule_value_chaos for item in totals),
+        cost_chaos=cost, net_chaos=net,
         average_per_120_chaos=(net * 120.0 / maps) if net is not None and maps else None,
         average_gross_per_120_chaos=(revenue * 120.0 / maps) if maps else 0.0,
+        rule_tiers=tuple(sorted(rule_tiers.items())),
     )
 
 
@@ -154,6 +284,7 @@ class ProfitLedger:
     def __init__(self, path: Path | str | None = None) -> None:
         self.path = Path(path) if path is not None else profit_path()
         self.runs: list[dict[str, Any]] = []
+        self.fallback_rules = default_fallback_rules()
 
     def load(self) -> bool:
         try:
@@ -166,6 +297,8 @@ class ProfitLedger:
         if not isinstance(runs, list):
             return False
         self.runs = [r for r in runs if isinstance(r, dict)]
+        rules = normalize_fallback_rules(raw.get("fallback_rules"))
+        self.fallback_rules = rules if rules is not None else default_fallback_rules()
         return True
 
     def save(self) -> bool:
@@ -174,7 +307,8 @@ class ProfitLedger:
         tmp = target.with_name(target.name + ".tmp")
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps({"schema": SCHEMA, "runs": completed},
+            tmp.write_text(json.dumps({"schema": SCHEMA, "runs": completed,
+                                       "fallback_rules": self.fallback_rules},
                                       ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(target)
             return True
@@ -209,18 +343,24 @@ class ProfitLedger:
         if orb in ORB_RATE_IDS:
             run.setdefault("actions", {})[orb] = int(run.get("actions", {}).get(orb, 0)) + 1
 
-    def map_record(self, run: dict[str, Any], index: int) -> dict[str, Any]:
+    def map_record(self, run: dict[str, Any], index: int, *,
+                   tier: int | None = None) -> dict[str, Any]:
         maps = run.setdefault("maps", [])
         for item in maps:
             if item.get("index") == index:
+                if tier is not None and item.get("tier") is None:
+                    item["tier"] = int(tier)
                 return item
         item = {"index": int(index), "status": "pending", "price_chaos": None}
+        if tier is not None:
+            item["tier"] = int(tier)
         maps.append(item)
         return item
 
     def set_map(self, run: dict[str, Any], index: int, status: str,
-                price_chaos: float | None = None) -> None:
-        item = self.map_record(run, index)
+                price_chaos: float | None = None, *,
+                tier: int | None = None) -> None:
+        item = self.map_record(run, index, tier=tier)
         item["status"] = status
         try:
             value = float(price_chaos) if price_chaos is not None else None
@@ -320,13 +460,21 @@ def bootstrap_from_logs(history_records: Iterable[dict[str, Any]],
             index = int(match.group(1)) - 1
             price = record.get("price") if isinstance(record.get("price"), dict) else {}
             suggested = price.get("suggested_chaos") if record.get("status") == "ok" else None
+            item_info = record.get("item") if isinstance(record.get("item"), dict) else {}
+            try:
+                tier = (int(item_info.get("tier"))
+                        if item_info.get("tier") is not None else None)
+            except (TypeError, ValueError):
+                tier = None
             maps_by_index[index] = {
                 "index": index,
                 "status": "ok" if isinstance(suggested, (int, float)) else str(record.get("status", "unpriced")),
                 "price_chaos": float(suggested) if isinstance(suggested, (int, float)) else None,
+                "tier": tier,
             }
         crafted_cells = run.get("crafted_cells") or set(range(run["crafted"]))
-        maps = [maps_by_index.get(i, {"index": i, "status": "unpriced", "price_chaos": None})
+        maps = [maps_by_index.get(i, {"index": i, "status": "unpriced",
+                                      "price_chaos": None, "tier": None})
                 for i in sorted(crafted_cells)]
         by_run.append({
             "run_id": f"pre-{int(start)}-{run['crafted']}",
@@ -338,3 +486,53 @@ def bootstrap_from_logs(history_records: Iterable[dict[str, Any]],
             "maps": maps,
         })
     return by_run
+
+
+def fill_missing_tiers(runs: Iterable[dict[str, Any]],
+                       history_records: Iterable[dict[str, Any]]) -> int:
+    """Backfill tier on maps saved by the first profit-ledger version."""
+    ordered = sorted([r for r in runs if isinstance(r, dict)],
+                     key=lambda r: str(r.get("started_at", "")))
+    records = list(history_records)
+    fixed = 0
+    for pos, run in enumerate(ordered):
+        maps = run.get("maps") if isinstance(run.get("maps"), list) else []
+        missing = [m for m in maps if isinstance(m, dict) and m.get("tier") is None]
+        if not missing:
+            continue
+        try:
+            start = _dt.datetime.fromisoformat(str(run.get("started_at", ""))).timestamp()
+        except ValueError:
+            continue
+        end = float("inf")
+        if pos + 1 < len(ordered):
+            try:
+                end = _dt.datetime.fromisoformat(
+                    str(ordered[pos + 1].get("started_at", ""))).timestamp()
+            except ValueError:
+                pass
+        for item in missing:
+            try:
+                source = f"制图第 {int(item.get('index', 0)) + 1} 格"
+            except (TypeError, ValueError):
+                continue
+            found: int | None = None
+            for record in records:
+                if str(record.get("source", "")) != source:
+                    continue
+                try:
+                    stamp = _dt.datetime.fromisoformat(
+                        str(record.get("observed_at", ""))).timestamp()
+                except ValueError:
+                    continue
+                if not (start <= stamp < end):
+                    continue
+                info = record.get("item") if isinstance(record.get("item"), dict) else {}
+                try:
+                    found = int(info.get("tier")) if info.get("tier") is not None else None
+                except (TypeError, ValueError):
+                    found = None
+            if found is not None:
+                item["tier"] = found
+                fixed += 1
+    return fixed
