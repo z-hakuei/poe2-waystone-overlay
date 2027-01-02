@@ -771,10 +771,12 @@ class LookupWorker:
                     self.results.put(("ok", rid, res))
                     break
                 except wa.TradeRateLimitError as exc:
-                    # 429 stops the whole queue.  Tell the UI (without clearing
-                    # this marker), wait until the server's cooldown, then retry
-                    # this same lookup once.  http._request also enforces
-                    # cooldown_until, so following queued lookups cannot hammer.
+                    # A short 429 stops the whole queue. Tell the UI (without
+                    # clearing this marker), wait for the server's cooldown,
+                    # then retry this same lookup once.  Longer Retry-After
+                    # values raise TradeQuotaWaitError in _request instead:
+                    # they become unpriced errors immediately and never park
+                    # the single worker for an hour.
                     limit_retries += 1
                     if limit_retries <= 1:
                         self.results.put(("limit", rid, str(exc)))

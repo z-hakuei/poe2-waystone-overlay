@@ -158,7 +158,7 @@ class RateLimitHeaderTests(unittest.TestCase):
         self.assertIsNot(http.search_limiter, http.fetch_limiter)
         self.assertIs(http.limiter, http.search_limiter)
 
-    def test_long_429_sets_queue_cooldown_and_raises_typed_error(self) -> None:
+    def test_long_429_fails_fast_without_parking_worker(self) -> None:
         class ErrorHeaders:
             def items(self):
                 return {
@@ -174,14 +174,36 @@ class RateLimitHeaderTests(unittest.TestCase):
         http = wa.Trade2Http()
         before = time.monotonic()
         seen = []
-        with mock.patch.object(wa, "_open_url", side_effect=err):
-            with self.assertRaises(wa.TradeRateLimitError) as caught:
+        with mock.patch.object(wa, "_open_url", side_effect=err), \
+                mock.patch.object(wa.time, "sleep") as sleeper:
+            with self.assertRaises(wa.TradeQuotaWaitError) as caught:
                 http.search({}, progress=seen.append)
+        sleeper.assert_not_called()
+        self.assertLess(time.monotonic() - before, 0.5)
         self.assertGreaterEqual(caught.exception.wait_seconds, 599)
         self.assertGreaterEqual(http.cooldown_until - before, 599)
         self.assertIn("搜索限流", str(caught.exception))
-        self.assertIn("自动重试", str(caught.exception))
+        self.assertIn("服务器要求等待约 600 秒", str(caught.exception))
+        self.assertIn("超过 60 秒自动等待上限", str(caught.exception))
+        self.assertIn("已停止本次及排队中的自动查价", str(caught.exception))
+        self.assertIn("已取得的价格保留", str(caught.exception))
+        self.assertIn("未定价的成品不计入历史统计", str(caught.exception))
+        self.assertIn("请稍后手动重查", str(caught.exception))
+        self.assertNotIn("自动重试", str(caught.exception))
         self.assertIn("正在发送搜索请求…", seen)
+
+        # The next queued lookup must fail immediately from the same
+        # cooldown, without sleeping an hour or touching the network.
+        queued_seen: list[str] = []
+        with mock.patch.object(wa, "_open_url",
+                               side_effect=AssertionError("must not send during long cooldown")) as opened, \
+                mock.patch.object(wa.time, "sleep") as queued_sleeper:
+            with self.assertRaises(wa.TradeQuotaWaitError) as queued:
+                http.search({}, progress=queued_seen.append)
+        opened.assert_not_called()
+        queued_sleeper.assert_not_called()
+        self.assertGreater(queued.exception.wait_seconds, 590)
+        self.assertIn("未定价的成品不计入历史统计", str(queued.exception))
 
     def test_long_local_quota_wait_fails_fast_with_actionable_message(self) -> None:
         http = wa.Trade2Http()

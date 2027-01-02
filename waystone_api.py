@@ -578,6 +578,24 @@ class Trade2Http:
         # later _request waits for this UTC-independent monotonic deadline.
         self.cooldown_until = 0.0
 
+    @staticmethod
+    def _long_cooldown_error(stage: str, wait_seconds: float) -> TradeQuotaWaitError:
+        """A server-imposed wait longer than our automatic budget is terminal.
+
+        Waiting an hour in the single worker hides every badge behind a
+        spinner and usually ends with the user closing the app anyway.  Fail
+        the current and queued lookups quickly instead; the round stays in the
+        ledger as incomplete and is excluded from historical profit.
+        """
+        secs = int(wait_seconds + 0.999)
+        return TradeQuotaWaitError(
+            f"Trade2 {stage}限流中（HTTP 429）：服务器要求等待约 {secs} 秒，"
+            f"超过 {int(MAX_429_RETRY_AFTER)} 秒自动等待上限。"
+            "已停止本次及排队中的自动查价；已取得的价格保留，"
+            "未定价的成品不计入历史统计。请稍后手动重查。",
+            wait_seconds,
+        )
+
     def _request(self, url: str, *, data: bytes | None = None, limiter: RateLimiter,
                  stage: str = "请求", progress: Callable[[str], None] | None = None) -> Any:
         def announce(message: str) -> None:
@@ -589,6 +607,8 @@ class Trade2Http:
 
         remaining = self.cooldown_until - time.monotonic()
         if remaining > 0:
+            if remaining > MAX_429_RETRY_AFTER:
+                raise self._long_cooldown_error(stage, remaining)
             announce(f"限流冷却：约 {math.ceil(remaining)} 秒后自动重试{stage}…")
             time.sleep(remaining)
 
@@ -652,6 +672,12 @@ class Trade2Http:
                     wait_s = _retry_after_seconds(hdrs)
                     policy = hdrs.get("x-rate-limit-policy", "")
                     self.cooldown_until = max(self.cooldown_until, time.monotonic() + wait_s)
+                    if wait_s > MAX_429_RETRY_AFTER:
+                        # Retry-After is authoritative; never park the single
+                        # worker for an hour.  This first lookup becomes an
+                        # actionable unpriced error; queued ones fail fast on
+                        # the cooldown check above without sending a request.
+                        raise self._long_cooldown_error(stage, wait_s) from exc
                     if not retried_429 and wait_s <= MAX_429_RETRY_AFTER:
                         # Retry-After is authoritative here; do not call wait() again.
                         announce(f"HTTP 429：等待 {math.ceil(wait_s)} 秒后重试{stage}…")
@@ -665,10 +691,7 @@ class Trade2Http:
                         label = "Trade2 取价限流中（HTTP 429）"
                     else:
                         label = "Trade2 限流中（HTTP 429）"
-                    if wait_s > MAX_429_RETRY_AFTER:
-                        message = f"{label}：服务器要求等待约 {secs} 秒，已暂停排队，稍后自动重试。"
-                    else:
-                        message = f"{label}：重试后仍未解除，服务器要求再等约 {secs} 秒，已暂停排队，稍后自动重试。"
+                    message = f"{label}：重试后仍未解除，服务器要求再等约 {secs} 秒，已暂停排队，稍后自动重试。"
                     raise TradeRateLimitError(message, wait_s, policy) from exc
                 if status == 400:
                     if "query is too complex" in body.lower():

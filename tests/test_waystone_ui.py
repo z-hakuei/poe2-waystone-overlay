@@ -1679,14 +1679,14 @@ class RedesignedUiTests(unittest.TestCase):
             app._clear_lookup_wait()
             app.worker.results.put((
                 "limit", 91001,
-                "Trade2 搜索限流中（HTTP 429）：服务器要求等待约 3598 秒，已暂停排队，稍后自动重试。"))
+                "Trade2 搜索限流中（HTTP 429）：重试后仍未解除，服务器要求再等约 59 秒，已暂停排队，稍后自动重试。"))
             app.worker.results.put((
-                "progress", 91001, "限流冷却：约 3598 秒后自动重试搜索…"))
+                "progress", 91001, "限流冷却：约 59 秒后自动重试搜索…"))
             app._drain_results()
             root.update()
             self.assertEqual(app.result_var.get(), "查价等待中…")
             self.assertIn("HTTP 429", app.result_detail_var.get())
-            self.assertIn("3598 秒", app.result_detail_var.get())
+            self.assertIn("59 秒", app.result_detail_var.get())
             self.assertIn("预计", app.result_detail_var.get())
             self.assertIn("队列还有 3 张候选待查", app.result_detail_var.get())
             self.assertIn("等待服务器限流冷却", app.result_state_lbl.cget("text"))
@@ -1718,7 +1718,7 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(app.result_var.get(), "查价等待中…")
             self.assertIn("HTTP 429", app.result_detail_var.get())
             self.assertIn("服务器", app.result_detail_var.get())
-            self.assertIn("3598 秒", app.result_detail_var.get())
+            self.assertIn("59 秒", app.result_detail_var.get())
             self.assertIn("队列还有 4 张候选待查", app.result_detail_var.get())
             self.assertIn("预计", app.result_detail_var.get())
             self.assertIn("自动制图完成", app.craft_status_var.get())
