@@ -198,6 +198,7 @@ class CraftEvent:
     plan: CraftPlan | None = None
     stats: wa.WaystoneStats | None = None
     cell: tuple[int, int] | None = None
+    crafted: bool = False
 
 
 @dataclass(frozen=True)
@@ -432,7 +433,8 @@ class CraftRunner:
                 # the local prefilter/lookup queue now, while the worker moves
                 # on to craft the next map (no second full inventory pass).
                 self.events.put(CraftEvent(
-                    "price", index=index, total=total, stats=before, cell=(x, y)))
+                    "price", index=index, total=total, stats=before, cell=(x, y),
+                    crafted=True))
         except _StopLoop:
             outcome = "stopped"
             message = "已停止自动制图。当前地图可能只完成了一部分，请手动检查。"

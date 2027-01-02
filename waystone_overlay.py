@@ -41,6 +41,7 @@ import waystone_craft as wc
 import waystone_history as wh
 import waystone_input as winput
 import waystone_prefilter as wp
+import waystone_profit as wprofit
 import waystone_ui as wui
 
 APP_VERSION = "v0.6.0"
@@ -547,10 +548,12 @@ class CompactMarker:
 # ---------------------------------------------------------------------------
 
 class LookupWorker:
-    def __init__(self, poesessid: str | None = None) -> None:
+    def __init__(self, poesessid: str | None = None,
+                 rates: wa.CurrencyRates | None = None) -> None:
         self.jobs: queue.Queue = queue.Queue()
         self.results: queue.Queue = queue.Queue()
         self.poesessid = poesessid
+        self.rates = rates or wa.CurrencyRates(wa.LEAGUE)
         self.thread = threading.Thread(target=self._run, name="WaystoneLookupWorker", daemon=True)
         self.thread.start()
 
@@ -558,7 +561,7 @@ class LookupWorker:
         self.jobs.put((rid, stats, mod_filter))
 
     def _run(self) -> None:
-        rates = wa.CurrencyRates(wa.LEAGUE)
+        rates = self.rates
         http = wa.Trade2Http(league=wa.LEAGUE, cookie_provider=lambda: self.poesessid)
         while True:
             rid, stats, mod_filter = self.jobs.get()
@@ -675,6 +678,27 @@ class WaystoneOverlayApp:
         self.scan_candidate_count = 0
         self.scan_filtered_count = 0
         self.history = wh.HistoryStore(wh.history_path())
+        self.profit = wprofit.ProfitLedger()
+        self._profit_rates_available = False
+        self._profit_run: dict[str, Any] | None = None
+        if self.profit.path.exists():
+            self.profit.load()
+        else:
+            # One-time seed for players who already finished packs before the
+            # statistics feature existed.  Tests isolate both files by env.
+            log_override = os.environ.get("WAYSTONE_OVERLAY_LOG_DIR")
+            log_dir = (Path(log_override) if log_override else
+                       Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WaystoneOverlay")
+            try:
+                log_text = (log_dir / "overlay.log").read_text(
+                    encoding="utf-8", errors="replace")
+            except OSError:
+                log_text = ""
+            seeded = wprofit.bootstrap_from_logs(
+                wh.load_records(self.history.path), log_text)
+            if seeded:
+                self.profit.runs = seeded
+                self.profit.save()
         self.active_jobs: dict[int, dict[str, Any]] = {}
         try:
             # A previous crash might have left the short-lived transfer file.
@@ -682,8 +706,13 @@ class WaystoneOverlayApp:
         except OSError:
             pass
 
-        self.worker = LookupWorker(self.poesessid)
+        self.currency_rates = wa.CurrencyRates(wa.LEAGUE)
+        self.worker = LookupWorker(self.poesessid, rates=self.currency_rates)
         self._build_ui()
+        self._refresh_profit_view()
+        if self.profit.runs and not self.currency_rates.primary_per_unit:
+            threading.Thread(target=self.currency_rates.ensure, kwargs={"max_age": 600.0},
+                             name="WaystoneRatePrefetch", daemon=True).start()
         self._restore_calibration()
         self._start_hotkeys()
         self.root.report_callback_exception = self._tk_callback_exception
@@ -996,6 +1025,92 @@ class WaystoneOverlayApp:
                 anchor="w", pady=(px(3), 0))
         self.craft_panel.refresh_height()
 
+        # ---- Profit statistics: current pack + historical 120-map average ---
+        self.profit_panel = wui.RoundedPanel(
+            r, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
+            border=wui.BORDER, pad_x=16, pad_y=8)
+        self.profit_panel.pack(fill="x", padx=px(outer), pady=(px(4), 0))
+        profit_body = self.profit_panel.body
+        profit_head = tk.Frame(profit_body, bg=wui.SURFACE)
+        profit_head.pack(fill="x")
+        tk.Label(profit_head, text="收益统计", bg=wui.SURFACE, fg=wui.TEXT_SOFT,
+                 font=(wui.FONT_UI, 11, "bold")).pack(side="left")
+        self.profit_toggle_btn = wui.RoundedButton(
+            profit_head, "展开", lambda: self._toggle_section("profit"), scale=s,
+            kind="secondary", size="compact")
+        self.profit_toggle_btn.pack(side="right")
+        self.profit_badge = wui.PillLabel(
+            profit_head, "暂无", scale=s, kind="neutral", height=22, pad_x=8,
+            font_size=8, bold=True)
+        self.profit_badge.pack(side="right", padx=(0, px(6)))
+        self.profit_content = tk.Frame(profit_body, bg=wui.SURFACE)
+        self.profit_content.pack(fill="x")
+        profit_inner = content_w - 32
+        self.profit_current_caption_var = tk.StringVar(value="当前包 · 预估净收益")
+        self.profit_current_var = tk.StringVar(value="—")
+        self.profit_current_meta_var = tk.StringVar(
+            value="完成一轮自动制图后显示本包收益。")
+        self.profit_current_breakdown_var = tk.StringVar(value="")
+        self.profit_current_cost_var = tk.StringVar(value="")
+        current_card = wui.RoundedPanel(
+            self.profit_content, width=profit_inner, scale=s, radius=10,
+            fill=wui.SURFACE_ALT, border="#283A50", pad_x=12, pad_y=7)
+        current_card.pack(fill="x", pady=(px(7), 0))
+        self.profit_current_card = current_card
+        cb = current_card.body
+        tk.Label(cb, textvariable=self.profit_current_caption_var, bg=wui.SURFACE_ALT,
+                 fg=wui.GOLD, font=(wui.FONT_UI, 9, "bold"), anchor="w").pack(anchor="w")
+        self.profit_current_value = tk.Label(
+            cb, textvariable=self.profit_current_var, bg=wui.SURFACE_ALT,
+            fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 21, "bold"), anchor="w")
+        self.profit_current_value.pack(anchor="w", pady=(px(1), px(1)))
+        for var in (self.profit_current_meta_var, self.profit_current_breakdown_var,
+                    self.profit_current_cost_var):
+            tk.Label(cb, textvariable=var, bg=wui.SURFACE_ALT, fg=wui.MUTED,
+                     font=(wui.FONT_UI, 9), anchor="w", justify="left",
+                     wraplength=px(profit_inner - 24)).pack(
+                         anchor="w", pady=(px(1), 0))
+        current_card.refresh_height()
+
+        self.profit_history_caption_var = tk.StringVar(
+            value="历史平均 · 每 120 张图")
+        self.profit_history_var = tk.StringVar(value="—")
+        self.profit_history_meta_var = tk.StringVar(value="暂无已完成的自动制图记录。")
+        self.profit_history_breakdown_var = tk.StringVar(value="")
+        history_card = wui.RoundedPanel(
+            self.profit_content, width=profit_inner, scale=s, radius=10,
+            fill=wui.SURFACE_ALT, border="#283A50", pad_x=12, pad_y=7)
+        history_card.pack(fill="x", pady=(px(5), 0))
+        self.profit_history_card = history_card
+        hb = history_card.body
+        tk.Label(hb, textvariable=self.profit_history_caption_var, bg=wui.SURFACE_ALT,
+                 fg=wui.BLUE, font=(wui.FONT_UI, 9, "bold"), anchor="w").pack(anchor="w")
+        self.profit_history_value = tk.Label(
+            hb, textvariable=self.profit_history_var, bg=wui.SURFACE_ALT,
+            fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 21, "bold"), anchor="w")
+        self.profit_history_value.pack(anchor="w", pady=(px(1), px(1)))
+        for var in (self.profit_history_meta_var, self.profit_history_breakdown_var):
+            tk.Label(hb, textvariable=var, bg=wui.SURFACE_ALT, fg=wui.MUTED,
+                     font=(wui.FONT_UI, 9), anchor="w", justify="left",
+                     wraplength=px(profit_inner - 24)).pack(
+                         anchor="w", pady=(px(1), 0))
+        history_card.refresh_height()
+        self.profit_rate_var = tk.StringVar(value="成本汇率：等待更新…")
+        tk.Label(self.profit_content, textvariable=self.profit_rate_var,
+                 bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8),
+                 anchor="w", justify="left", wraplength=px(profit_inner - 2)).pack(
+                     anchor="w", pady=(px(5), 0))
+        tk.Label(
+            self.profit_content,
+            text="估价口径：预估销售额只计已取得 Trade2 建议挂单价的成品图（未定价的图按 0 计，不猜价）；"
+                 "预估成本 = 本轮实际消耗的通货按 poe.ninja 当前汇率折算；预估净收益 = 销售额 − 成本。"
+                 "历史平均只统计已完成的整轮，按全部成品张数折算到每 120 张；"
+                 "不含交易税、上架时间和未卖出风险。",
+            bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
+            justify="left", wraplength=px(profit_inner - 2)).pack(
+                anchor="w", pady=(px(3), px(2)))
+        self.profit_panel.refresh_height()
+
         # ---- Parsed attributes: one quiet surface, compact typographic grid --
         stats = wui.RoundedPanel(r, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
                                  border=wui.BORDER, pad_x=16, pad_y=8)
@@ -1244,14 +1359,14 @@ class WaystoneOverlayApp:
         self.status_label.pack(side="left", fill="x", expand=True)
 
         self._section_contents = {
-            "craft": self.craft_content, "stats": self.stats_content,
-            "scan": self.scan_content}
+            "craft": self.craft_content, "profit": self.profit_content,
+            "stats": self.stats_content, "scan": self.scan_content}
         self._section_panels = {
-            "craft": self.craft_panel, "stats": self.stats_panel,
-            "scan": self.scan_panel}
+            "craft": self.craft_panel, "profit": self.profit_panel,
+            "stats": self.stats_panel, "scan": self.scan_panel}
         self._section_toggles = {
-            "craft": self.craft_toggle_btn, "stats": self.stats_toggle_btn,
-            "scan": self.scan_toggle_btn}
+            "craft": self.craft_toggle_btn, "profit": self.profit_toggle_btn,
+            "stats": self.stats_toggle_btn, "scan": self.scan_toggle_btn}
         self._set_expanded_section("scan", refit=False)
         self._sync_craft_controls()
         self._sync_craft_progress()
@@ -1333,12 +1448,142 @@ class WaystoneOverlayApp:
         except (AttributeError, tk.TclError):
             pass
 
+    @staticmethod
+    def _money(value: float | None, *, signed: bool = False) -> str:
+        if value is None:
+            return "—"
+        prefix = ""
+        if signed:
+            prefix = "+" if value > 0 else ("−" if value < 0 else "")
+        return f"{prefix}{abs(value):,.1f} C"
+
+    @staticmethod
+    def _orb_rate_text(value: float) -> str:
+        return f"{value:.4f}".rstrip("0").rstrip(".")
+
+    def _refresh_profit_view(self, *_args: Any) -> None:
+        """Refresh the current-pack estimate and the 120-map historical average."""
+        try:
+            raw_rates = self.currency_rates.primary_per_unit
+            costs = wprofit.orb_costs_chaos(raw_rates)
+            if costs is not None:
+                self._profit_rates_available = True
+            latest = self.profit.runs[-1] if self.profit.runs else None
+            if latest is None:
+                self.profit_current_caption_var.set("当前包 · 预估净收益")
+                self.profit_current_var.set("—")
+                self.profit_current_meta_var.set("完成一轮自动制图后显示本包收益。")
+                self.profit_current_breakdown_var.set("")
+                self.profit_current_cost_var.set("")
+                self.profit_badge.set("暂无", "neutral")
+                self.profit_current_value.configure(fg=wui.TEXT_SOFT)
+            else:
+                summary = wprofit.summarize_run(latest, costs)
+                outcome = str(latest.get("outcome", ""))
+                outcome_text = {"finished": "已完成", "running": "制图中",
+                                "stopped": "已停止", "error": "出错"}.get(outcome, outcome or "未知")
+                if summary.cost_chaos is None:
+                    self.profit_current_caption_var.set("当前包 · 预估销售额（待汇率，未扣成本）")
+                    self.profit_current_var.set(self._money(summary.revenue_chaos))
+                    self.profit_current_value.configure(fg=wui.TEXT_SOFT)
+                    self.profit_badge.set("待估值", "neutral")
+                else:
+                    self.profit_current_caption_var.set("当前包 · 预估净收益")
+                    self.profit_current_var.set(self._money(summary.net_chaos, signed=True))
+                    self.profit_current_value.configure(
+                        fg=wui.GREEN if (summary.net_chaos or 0) > 0 else
+                        (wui.RED if (summary.net_chaos or 0) < 0 else wui.TEXT_SOFT))
+                    compact = wa.compact_number(abs(summary.net_chaos or 0.0))
+                    self.profit_badge.set(
+                        ("+" if (summary.net_chaos or 0) >= 0 else "−") + compact + " C",
+                        "success" if (summary.net_chaos or 0) >= 0 else "danger")
+                self.profit_current_meta_var.set(
+                    f"{outcome_text} · 已制 {summary.crafted} 张 · 已估价 {summary.priced} 张"
+                    f"（{summary.unpriced} 张未定价）")
+                if summary.cost_chaos is None:
+                    self.profit_current_breakdown_var.set(
+                        f"预估销售额 {self._money(summary.revenue_chaos)} · 成本待汇率更新")
+                else:
+                    self.profit_current_breakdown_var.set(
+                        f"预估销售额 {self._money(summary.revenue_chaos)} − 通货成本 "
+                        f"{self._money(summary.cost_chaos)}")
+                acts = wprofit._actions(latest)
+                self.profit_current_cost_var.set(
+                    f"消耗：点金石 {acts['alchemy']} · 崇高石 {acts['exalt']} · 瓦尔宝珠 {acts['vaal']}")
+
+            hist = wprofit.summarize_history(self.profit.runs, costs)
+            if hist.runs == 0:
+                self.profit_history_caption_var.set("历史平均 · 每 120 张图")
+                self.profit_history_var.set("—")
+                self.profit_history_meta_var.set("暂无已完成的自动制图记录。")
+                self.profit_history_breakdown_var.set("")
+                self.profit_history_value.configure(fg=wui.TEXT_SOFT)
+            elif hist.average_per_120_chaos is None:
+                self.profit_history_caption_var.set("历史平均 · 每 120 张图（待汇率）")
+                self.profit_history_var.set(self._money(hist.average_gross_per_120_chaos))
+                self.profit_history_value.configure(fg=wui.TEXT_SOFT)
+                self.profit_history_meta_var.set(
+                    f"已完成 {hist.runs} 轮 · 共 {hist.maps} 张 · 已估价 {hist.priced} 张")
+                self.profit_history_breakdown_var.set(
+                    f"累计销售额 {self._money(hist.revenue_chaos)} · 成本待汇率更新")
+            else:
+                self.profit_history_caption_var.set("历史平均 · 每 120 张图")
+                self.profit_history_var.set(self._money(hist.average_per_120_chaos, signed=True))
+                self.profit_history_value.configure(
+                    fg=wui.GREEN if (hist.average_per_120_chaos or 0) > 0 else
+                    (wui.RED if (hist.average_per_120_chaos or 0) < 0 else wui.TEXT_SOFT))
+                self.profit_history_meta_var.set(
+                    f"已完成 {hist.runs} 轮 · 共 {hist.maps} 张 · 已估价 {hist.priced} 张")
+                self.profit_history_breakdown_var.set(
+                    f"累计销售额 {self._money(hist.revenue_chaos)} · 累计成本 "
+                    f"{self._money(hist.cost_chaos)} · 累计净收益 "
+                    f"{self._money(hist.net_chaos, signed=True)}")
+
+            if costs is None:
+                self.profit_rate_var.set("成本汇率：等待 poe.ninja 更新（首次查价或后台刷新后自动计算）…")
+            else:
+                self.profit_rate_var.set(
+                    "成本汇率（poe.ninja）：点金石 "
+                    f"{self._orb_rate_text(costs['alchemy'])} C · 崇高石 "
+                    f"{self._orb_rate_text(costs['exalt'])} C · 瓦尔宝珠 "
+                    f"{self._orb_rate_text(costs['vaal'])} C")
+            if hasattr(self, "profit_panel"):
+                self.profit_panel.refresh_height()
+        except (AttributeError, tk.TclError, TypeError, ValueError) as exc:
+            _log(f"profit view refresh failed: {exc}")
+
+    def _record_profit_lookup(self, job: dict[str, Any], kind: str,
+                              payload: Any) -> None:
+        run_id = job.get("profit_run_id")
+        if run_id is None:
+            return
+        run = self.profit.find(str(run_id))
+        if run is None:
+            return
+        try:
+            index = int(job.get("profit_index", -1))
+        except (TypeError, ValueError):
+            return
+        if kind == "ok":
+            res = payload
+            self.profit.set_map(
+                run, index, "ok" if res.total > 0 else "no_match",
+                res.suggested_chaos if res.total > 0 else None)
+        else:
+            self.profit.set_map(run, index, "error", None)
+        self._refresh_profit_view()
+
     def _install_window_fit_traces(self) -> None:
         """Dynamic messages wrap or grow: re-fit the window instead of clipping text."""
         watched = [self.status_var, self.scan_status_var, self.scan_shape_var,
                    self.scan_progress_var, self.scan_start_var, self.scan_end_var,
                    self.scan_last_end_var, self.result_var, self.result_detail_var,
-                   self.mod_note, *self.field_vars.values()]
+                   self.mod_note, *self.field_vars.values(),
+                   self.profit_current_caption_var, self.profit_current_var,
+                   self.profit_current_meta_var, self.profit_current_breakdown_var,
+                   self.profit_current_cost_var, self.profit_history_caption_var,
+                   self.profit_history_var, self.profit_history_meta_var,
+                   self.profit_history_breakdown_var, self.profit_rate_var]
         for var in watched:
             var.trace_add("write", self._schedule_window_fit)
 
@@ -1612,7 +1857,8 @@ class WaystoneOverlayApp:
                 r(st.drop_chance), r(st.monster_rarity), mod_filter)
 
     def _submit_or_cached(self, stats: wa.WaystoneStats, marker: Any, *,
-                          force: bool = False, source: str = "") -> None:
+                          force: bool = False, source: str = "",
+                          job_extra: dict[str, Any] | None = None) -> tuple[str, Any] | None:
         # Prefiltering is local; price queries always use the item's own
         # numeric filters (auto mod count = min, never an exact override).
         mod_filter = "auto"
@@ -1629,7 +1875,7 @@ class WaystoneOverlayApp:
                 self.history.record_result(res, source=source, from_cache=True)
             except Exception as exc:
                 _log(f"history write failed: {exc}")
-            return
+            return ("cached", res)
         self.result_var.set("查价中…")
         self.result_detail_var.set(
             "地图等级精确、其余最小值筛选 · "
@@ -1639,11 +1885,14 @@ class WaystoneOverlayApp:
         rid = self.next_rid
         self.active_lookups[rid] = marker
         self.active_jobs[rid] = {"stats": stats, "source": source, "mod_filter": mod_filter}
+        if job_extra:
+            self.active_jobs[rid].update(job_extra)
         _log(f"lookup submitted rid={rid} source={source!r} "
              f"tier={stats.tier} mods={stats.mod_count} pack={stats.pack_size} "
              f"eff={stats.monster_effectiveness} iir={stats.item_rarity} "
              f"bonus={stats.drop_chance} mrarity={stats.monster_rarity} revives={stats.revives}")
         self.worker.submit(rid, stats, mod_filter)
+        return ("queued", rid)
 
     def _start_lookup(self, text: str, anchor: tuple[int, int], *, source: str, force: bool = False) -> None:
         try:
@@ -2087,10 +2336,11 @@ class WaystoneOverlayApp:
             },
             {
                 "kicker": "范围与界面",
-                "title": "折叠栏、当前选取范围与保存规则",
+                "title": "折叠栏、当前选取范围、收益与保存规则",
                 "accent": False,
                 "blocks": [
-                    ("lead", "主窗口的「自动制图并标价」「换界石属性」「背包批量扫描」都是可折叠栏：点表头右侧的「展开/收起」。一次只展开一项，窗口会自动调整高度；启动时默认展开「背包批量扫描」。"),
+                    ("lead", "主窗口的「自动制图并标价」「收益统计」「换界石属性」「背包批量扫描」都是可折叠栏：点表头右侧的「展开/收起」。一次只展开一项，窗口会自动调整高度；启动时默认展开「背包批量扫描」。"),
+                    ("p", "收益统计：新增「收益统计」折叠栏，表头徽标显示最近一包的预估净收益。展开后，当前包统计最近一轮的已估价成品、预估销售额、消耗的通货数量和按 poe.ninja 汇率折算的通货成本；历史平均只统计已完成的整轮，按累计净收益 ÷ 成品张数 × 120 显示。未取得建议挂单价的成品按 0 计，卡片会明确列出已估价/未定价张数。"),
                     ("p", f"范围：按 {hk['start']} / {hk['first_end']} / {hk['last_end']} 标定后，「当前选取范围」会实时描述实际格数；只有完整 5 行 × 12 列 = 60 格时才显示“整个背包”。第一次得到完整范围会自动记住“完整背包”预设，之后即使改选局部，也能点「选择完整背包」一次恢复。"),
                     ("p", "保存：当前范围、间距、完整背包预设和三种通货位置保存在本机，下次启动自动恢复；三种通货位置只需第一次标定。显示器分辨率或 Windows 显示缩放改变时旧坐标会失效并提示重标。只移动游戏窗口或改游戏内 UI 缩放无法自动识别，请先点「预览格子」确认。"),
                     ("p", f"热键：默认 {hk['orb_alchemy']}/{hk['orb_exalt']}/{hk['orb_vaal']} 记录三种通货；{hk['craft']} 自动制图开始/停止；{hk['start']}/{hk['first_end']}/{hk['last_end']} 标范围；{hk['pitch']} 标间距；{hk['scan']} 批量扫描开始/停止；{hk['query']} 重查；{hk['clear']} 停止/清除。全部可在「设置」修改，按钮上的键位提示会同步更新。"),
@@ -2954,6 +3204,10 @@ class WaystoneOverlayApp:
         return best
 
     def _drain_results(self) -> None:
+        if not self._profit_rates_available and self.currency_rates.primary_per_unit:
+            # A background prefetch (or the worker's first lookup) filled the
+            # shared poe.ninja snapshot; refresh cost-dependent figures.
+            self._refresh_profit_view()
         try:
             while True:
                 kind, rid, payload = self.worker.results.get_nowait()
@@ -2994,6 +3248,7 @@ class WaystoneOverlayApp:
                                                    from_cache=False)
                     except Exception as exc:
                         _log(f"history write failed: {exc}")
+                    self._record_profit_lookup(job, "ok", res)
                     if res.total == 0:
                         self.status_var.set("没有符合条件的挂单。")
                     else:
@@ -3010,6 +3265,7 @@ class WaystoneOverlayApp:
                                 mod_filter=str(job.get("mod_filter", "auto")), message=msg)
                         except Exception as exc:
                             _log(f"history write failed: {exc}")
+                    self._record_profit_lookup(job, "error", msg)
                     self.result_var.set("查价失败")
                     self.result_detail_var.set(msg[:200])
                     self.status_var.set("查价失败：" + msg[:160])
@@ -3259,6 +3515,7 @@ class WaystoneOverlayApp:
         self.craft_runner = runner
         self.craft_active = True
         self._open_craft_section()
+        self._profit_run = self.profit.begin_run()
         self._craft_pitch = float(pitch) if pitch is not None else None
         self._craft_outcome_badge = None
         self.scan_candidate_count = 0
@@ -3270,6 +3527,7 @@ class WaystoneOverlayApp:
                             f"{self.hotkey_bindings['craft']} 停止。")
         self.last_clip_seq = clipboard_sequence()
         self._sync_craft_controls()
+        self._refresh_profit_view()
         _log(f"craft start cells={len(cells)} pitch={pitch} "
              f"orbs={orb_positions}")
         runner.start()
@@ -3292,6 +3550,7 @@ class WaystoneOverlayApp:
             pitch = self._get_scan_pitch() or 0.0
         number = event.index + 1
         source = f"制图第 {number} 格"
+        profit_run = self._profit_run if event.crafted else None
         self.last_stats = stats
         self._show_stats(stats)
         decision = self._prefilter_decision(stats)
@@ -3301,6 +3560,8 @@ class WaystoneOverlayApp:
              f"custom_matches={len(decision.custom_matches)}")
         if not decision.candidate:
             self.scan_filtered_count += 1
+            if profit_run is not None:
+                self.profit.set_map(profit_run, event.index, "prefiltered", None)
             try:
                 self.history.record_prefiltered(
                     stats, source=source, reasons=decision.rule_reasons,
@@ -3308,6 +3569,8 @@ class WaystoneOverlayApp:
                     custom_patterns=self.custom_prefilter_patterns)
             except Exception as exc:
                 _log(f"history write failed: {exc}")
+            if profit_run is not None:
+                self._refresh_profit_view()
             return
         self.scan_candidate_count += 1
         marker = CompactMarker(self, event.cell, stats, pitch)
@@ -3315,11 +3578,33 @@ class WaystoneOverlayApp:
         self.scan_markers.append(marker)
         # Submit now: the single lookup worker can use Trade2 capacity while
         # the mouse worker proceeds to craft the next map.
-        self._submit_or_cached(stats, marker, source=source)
+        job_extra = (
+            {"profit_run_id": str(profit_run.get("run_id")),
+             "profit_index": int(event.index)}
+            if profit_run is not None else None)
+        submitted = self._submit_or_cached(stats, marker, source=source,
+                                          job_extra=job_extra)
+        if profit_run is not None:
+            if submitted is not None and submitted[0] == "cached":
+                res = submitted[1]
+                self.profit.set_map(
+                    profit_run, event.index,
+                    "ok" if res.total > 0 else "no_match",
+                    res.suggested_chaos if res.total > 0 else None)
+            else:
+                self.profit.set_map(profit_run, event.index, "pending", None)
+            self._refresh_profit_view()
 
     def _finish_craft(self, event: wc.CraftFinished) -> None:
         self.craft_active = False
         self.craft_runner = None
+        if self._profit_run is not None:
+            self.profit.finish_run(
+                self._profit_run, outcome=event.outcome,
+                identified=event.identified, crafted=event.crafted,
+                actions=event.actions)
+            self._profit_run = None
+            self._refresh_profit_view()
         self.last_clip_seq = clipboard_sequence()
         self.craft_confirm_var.set(False)
         self._craft_pitch = None
@@ -3366,11 +3651,18 @@ class WaystoneOverlayApp:
                         elif event.kind == "plan":
                             _log(f"craft plan cell={event.index + 1}: {event.message}")
                         elif event.kind == "action":
+                            if self._profit_run is not None:
+                                self.profit.action(self._profit_run, event.orb)
+                                self._refresh_profit_view()
                             self.status_var.set(
                                 f"自动制图中 {event.index + 1}/{event.total}：{event.message}")
                             _log(f"craft action cell={event.index + 1} orb={event.orb} "
                                  f"{event.message}")
                         elif event.kind == "crafted":
+                            if self._profit_run is not None:
+                                self._profit_run["crafted"] = int(
+                                    self._profit_run.get("crafted", 0)) + 1
+                                self._refresh_profit_view()
                             _log(f"craft map done cell={event.index + 1}")
             except queue.Empty:
                 pass

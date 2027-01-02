@@ -1,0 +1,117 @@
+"""Pure checks for auto-craft pack profit and historical 120-map statistics."""
+from __future__ import annotations
+
+import datetime
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import waystone_profit as wprofit  # noqa: E402
+
+
+class ProfitStatisticsTests(unittest.TestCase):
+    RATES = {"chaos": 1.0, "alch": 0.1, "exalted": 0.2, "vaal": 0.3}
+
+    def test_orb_costs_and_conservative_pack_net(self) -> None:
+        costs = wprofit.orb_costs_chaos(self.RATES)
+        self.assertEqual(costs, {"alchemy": 0.1, "exalt": 0.2, "vaal": 0.3})
+        run = {
+            "outcome": "finished", "crafted": 3,
+            "actions": {"alchemy": 1, "exalt": 2, "vaal": 1},
+            "maps": [
+                {"index": 0, "status": "ok", "price_chaos": 10.0},
+                {"index": 1, "status": "ok", "price_chaos": 20.0},
+                {"index": 2, "status": "prefiltered", "price_chaos": None},
+            ],
+        }
+        summary = wprofit.summarize_run(run, costs)
+        self.assertEqual((summary.crafted, summary.priced, summary.unpriced), (3, 2, 1))
+        self.assertAlmostEqual(summary.revenue_chaos, 30.0)
+        self.assertAlmostEqual(summary.cost_chaos or 0, 0.8)
+        self.assertAlmostEqual(summary.net_chaos or 0, 29.2)
+        gross_only = wprofit.summarize_run(run, None)
+        self.assertIsNone(gross_only.cost_chaos)
+        self.assertIsNone(gross_only.net_chaos)
+        self.assertIsNone(wprofit.orb_costs_chaos({"chaos": 1.0, "alch": 0.1}))
+
+    def test_history_average_is_per_120_crafted_maps_and_excludes_partial_runs(self) -> None:
+        finished = {
+            "outcome": "finished", "crafted": 2,
+            "actions": {"alchemy": 1, "exalt": 1, "vaal": 1},
+            "maps": [{"index": 0, "status": "ok", "price_chaos": 5.0},
+                     {"index": 1, "status": "ok", "price_chaos": 5.0}],
+        }
+        stopped = {
+            "outcome": "stopped", "crafted": 100,
+            "actions": {"alchemy": 100, "exalt": 0, "vaal": 0},
+            "maps": [{"index": i, "status": "ok", "price_chaos": 1000.0} for i in range(100)],
+        }
+        costs = wprofit.orb_costs_chaos(self.RATES)
+        hist = wprofit.summarize_history([finished, stopped], costs)
+        self.assertEqual((hist.runs, hist.maps, hist.priced), (1, 2, 2))
+        # 10 revenue - 0.6 cost = 9.4 net per pack of 2 maps -> *60 = 564/120 maps.
+        self.assertAlmostEqual(hist.net_chaos or 0, 9.4)
+        self.assertAlmostEqual(hist.average_per_120_chaos or 0, 564.0)
+        self.assertAlmostEqual(hist.average_gross_per_120_chaos, 600.0)
+        self.assertAlmostEqual(hist.cost_chaos or 0, 0.6)
+
+    def test_ledger_roundtrip_and_pending_result_saved_after_finish(self) -> None:
+        path = Path(__file__).parent / "_profit_roundtrip_test.json"
+        try:
+            path.unlink(missing_ok=True)
+            ledger = wprofit.ProfitLedger(path)
+            run = ledger.begin_run()
+            ledger.action(run, "alchemy")
+            ledger.action(run, "vaal")
+            ledger.set_map(run, 0, "pending")
+            run["crafted"] = 1
+            self.assertTrue(ledger.finish_run(
+                run, outcome="finished", identified=1, crafted=1,
+                actions={"alchemy": 1, "exalt": 0, "vaal": 1}))
+            loaded = wprofit.ProfitLedger(path)
+            self.assertTrue(loaded.load())
+            self.assertEqual(loaded.runs[0]["outcome"], "finished")
+            # A lookup may return after the mouse worker finished the pack.
+            saved = loaded.runs[0]
+            loaded.set_map(saved, 0, "ok", 3.25)
+            self.assertTrue(path.read_text(encoding="utf-8").find("3.25") >= 0)
+            self.assertEqual(
+                wprofit.summarize_run(saved, wprofit.orb_costs_chaos(self.RATES)).priced, 1)
+        finally:
+            path.unlink(missing_ok=True)
+            path.with_name(path.name + ".tmp").unlink(missing_ok=True)
+
+    def test_bootstrap_finished_packs_from_logs_and_history(self) -> None:
+        text = "\n".join([
+            "2027-01-02 13:00:00 craft start cells=2 pitch=100",
+            "2027-01-02 13:00:01 craft map done cell=1",
+            "2027-01-02 13:00:02 craft map done cell=2",
+            "2027-01-02 13:00:03 craft done outcome=finished identified=2 crafted=2 actions={'alchemy': 2, 'exalt': 1, 'vaal': 2} candidates=1 filtered=1",
+            "2027-01-02 13:10:00 craft start cells=1 pitch=100",
+            "2027-01-02 13:10:01 craft map done cell=1",
+            "2027-01-02 13:10:03 craft done outcome=finished identified=1 crafted=1 actions={'alchemy': 1, 'exalt': 0, 'vaal': 1}",
+            "2027-01-02 13:20:00 craft start cells=1 pitch=100",
+            "2027-01-02 13:20:01 craft done outcome=stopped identified=0 crafted=0 actions={'alchemy': 0, 'exalt': 0, 'vaal': 0}",
+        ])
+        local = datetime.datetime(2027, 1, 2, 13, 0, 30).astimezone()
+        history = [
+            {"observed_at": local.isoformat(), "status": "ok", "source": "制图第 1 格",
+             "price": {"suggested_chaos": 6.5}},
+            {"observed_at": local.isoformat(), "status": "prefiltered", "source": "制图第 2 格"},
+            {"observed_at": (local + datetime.timedelta(minutes=10, seconds=5)).isoformat(),
+             "status": "ok", "source": "制图第 1 格", "price": {"suggested_chaos": 2.0}},
+        ]
+        seeded = wprofit.bootstrap_from_logs(history, text)
+        self.assertEqual(len(seeded), 2)
+        self.assertEqual([run["crafted"] for run in seeded], [2, 1])
+        self.assertEqual(seeded[0]["actions"], {"alchemy": 2, "exalt": 1, "vaal": 2})
+        self.assertEqual([m["price_chaos"] for m in seeded[0]["maps"]], [6.5, None])
+        self.assertEqual(seeded[1]["maps"][0]["price_chaos"], 2.0)
+        hist = wprofit.summarize_history(seeded, wprofit.orb_costs_chaos(self.RATES))
+        self.assertEqual((hist.runs, hist.maps, hist.priced), (2, 3, 2))
+        self.assertAlmostEqual(hist.revenue_chaos, 8.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

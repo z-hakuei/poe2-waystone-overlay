@@ -24,6 +24,7 @@ import waystone_craft as wc  # noqa: E402
 import waystone_history as wh  # noqa: E402
 import waystone_overlay as wo  # noqa: E402
 import waystone_prefilter as wp  # noqa: E402
+import waystone_profit as wprofit  # noqa: E402
 import waystone_ui as wui  # noqa: E402
 
 
@@ -76,11 +77,15 @@ class RedesignedUiTests(unittest.TestCase):
         cls.history_file = Path(__file__).parent / f"_history_test_ui_{os.getpid()}.jsonl"
         cls.prefilter_regex_file = Path(__file__).parent / f"_prefilter_regex_test_ui_{os.getpid()}.json"
         cls.calibration_file = Path(__file__).parent / f"_calibration_test_ui_{os.getpid()}.json"
+        cls.profit_file = Path(__file__).parent / f"_profit_test_ui_{os.getpid()}.json"
+        cls.log_dir = Path(__file__).parent / f"_logs_test_ui_{os.getpid()}"
         cls.login_profile_dir = Path(__file__).parent / f"_login_profile_test_ui_{os.getpid()}"
         shutil.rmtree(cls.login_profile_dir, ignore_errors=True)
         cls.history_file.unlink(missing_ok=True)
         cls.prefilter_regex_file.unlink(missing_ok=True)
         cls.calibration_file.unlink(missing_ok=True)
+        cls.profit_file.unlink(missing_ok=True)
+        shutil.rmtree(cls.log_dir, ignore_errors=True)
         for leftover in (cls.hotkey_config_file,
                          cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp"),
                          cls.session_file, cls.session_file.with_name(cls.session_file.name + ".tmp")):
@@ -90,6 +95,8 @@ class RedesignedUiTests(unittest.TestCase):
                          "WAYSTONE_OVERLAY_SESSION": str(cls.session_file),
                          "WAYSTONE_OVERLAY_HISTORY": str(cls.history_file),
                          "WAYSTONE_OVERLAY_CALIBRATION": str(cls.calibration_file),
+                         "WAYSTONE_OVERLAY_PROFIT": str(cls.profit_file),
+                         "WAYSTONE_OVERLAY_LOG_DIR": str(cls.log_dir),
                          "WAYSTONE_OVERLAY_PREFILTER_REGEX": str(cls.prefilter_regex_file),
                          "WAYSTONE_OVERLAY_LOGIN_PROFILE": str(cls.login_profile_dir)})
         cls.hotkey_env.start()
@@ -122,9 +129,12 @@ class RedesignedUiTests(unittest.TestCase):
                              cls.prefilter_regex_file,
                              cls.calibration_file,
                              cls.calibration_file.with_name(cls.calibration_file.name + ".tmp"),
+                             cls.profit_file,
+                             cls.profit_file.with_name(cls.profit_file.name + ".tmp"),
                              cls.session_file.with_name("login_result.txt")):
                 leftover.unlink(missing_ok=True)
             shutil.rmtree(cls.login_profile_dir, ignore_errors=True)
+            shutil.rmtree(cls.log_dir, ignore_errors=True)
 
     @staticmethod
     def click(widget: tk.Canvas) -> None:
@@ -304,6 +314,10 @@ class RedesignedUiTests(unittest.TestCase):
         saved_candidate_count = app.scan_candidate_count
         saved_filtered_count = app.scan_filtered_count
         saved_history = app.history
+        saved_profit_runs = app.profit.runs
+        saved_profit_run = app._profit_run
+        saved_rate_snapshot = dict(app.currency_rates.primary_per_unit)
+        saved_rates_available = app._profit_rates_available
         temp_history = app.history.path.with_name(f"_immediate_price_test_{os.getpid()}.jsonl")
         temp_history.unlink(missing_ok=True)
 
@@ -335,6 +349,10 @@ class RedesignedUiTests(unittest.TestCase):
             app.scan_filtered_count = 0
             app.cache.clear()
             app.history = wh.HistoryStore(temp_history)
+            app.profit.runs = []
+            app.currency_rates.primary_per_unit = {
+                "chaos": 1.0, "alch": 0.1, "exalted": 0.2, "vaal": 0.3}
+            app._profit_run = app.profit.begin_run()
             high = wa.parse_waystone_text(
                 (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8"))
             low = wa.WaystoneStats(
@@ -343,8 +361,11 @@ class RedesignedUiTests(unittest.TestCase):
                 mod_count_is_exact=True)
 
             events = app.craft_runner.events
+            events.put(wc.CraftEvent("action", index=0, total=2, orb="vaal",
+                                     message="瓦尔宝珠 → 已腐化，完成"))
             events.put(wc.CraftEvent("crafted", index=0, total=2, message="第 1 格完成"))
-            events.put(wc.CraftEvent("price", index=0, total=2, stats=high, cell=(150, 150)))
+            events.put(wc.CraftEvent("price", index=0, total=2, stats=high,
+                                     cell=(150, 150), crafted=True))
             with mock.patch.object(app.worker, "submit") as submit:
                 app._poll_craft_events()
                 submit.assert_called_once()
@@ -359,6 +380,9 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(app.scan_markers[0]._text, "候选")
             self.assertEqual(app.scan_markers[0].cell_center, (150, 150))
             self.assertEqual(app.craft_status_var.get(), "第 1 格完成")
+            self.assertEqual(app._profit_run["crafted"], 1)
+            self.assertEqual(app._profit_run["actions"]["vaal"], 1)
+            self.assertEqual(app._profit_run["maps"][0]["status"], "pending")
 
             events.put(wc.CraftEvent("price", index=1, total=2, stats=low, cell=(250, 150)))
             with mock.patch.object(app.worker, "submit") as submit:
@@ -386,9 +410,36 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertIn("未命中 1 张", app.craft_status_var.get())
             self.assertNotIn("重新扫", app.craft_status_var.get())
             self.assertEqual(rid, app.next_rid)
+            self.assertEqual(len(app.profit.runs), 1)
+            finished_run = app.profit.runs[0]
+            self.assertEqual(finished_run["outcome"], "finished")
+            self.assertEqual([m["index"] for m in finished_run["maps"]], [0])
+            # A lookup can arrive after the mouse worker finished the pack:
+            # it still attaches to the correct run and is persisted.
+            result = wa.PriceLookupResult(
+                stats=high, mode="min", total=42, sample_size=1,
+                median_chaos=11.0, min_chaos=9.0, min_label="9 C",
+                suggested_chaos=12.3, suggested_display="12.3 C",
+                median_display="11 C", min_display="9 C")
+            app.worker.results.put(("ok", rid, result))
+            app._drain_results()
+            root.update()
+            self.assertEqual(finished_run["maps"][0]["status"], "ok")
+            self.assertAlmostEqual(finished_run["maps"][0]["price_chaos"], 12.3)
+            summary = wprofit.summarize_run(
+                finished_run, wprofit.orb_costs_chaos(app.currency_rates.primary_per_unit))
+            self.assertAlmostEqual(summary.revenue_chaos, 12.3)
+            self.assertAlmostEqual(summary.cost_chaos or 0.0, 0.3)
+            self.assertAlmostEqual(summary.net_chaos or 0.0, 12.0)
+            self.assertIn("12.3", app.profit.path.read_text(encoding="utf-8"))
         finally:
             temp_history.unlink(missing_ok=True)
             app.history = saved_history
+            app.profit.runs = saved_profit_runs
+            app._profit_run = saved_profit_run
+            app.currency_rates.primary_per_unit = saved_rate_snapshot
+            app._profit_rates_available = saved_rates_available
+            app._refresh_profit_view()
             app.scan_stop.set()
             app.scan_active = False
             app.scan_thread = None
@@ -423,6 +474,8 @@ class RedesignedUiTests(unittest.TestCase):
             app.active_lookups.clear()
             app.active_jobs.clear()
             app._sync_craft_controls()
+            app.result_var.set("等待查价")
+            app.result_detail_var.set("指向换界石，在游戏里按 Ctrl+C")
             app._set_expanded_section(saved_expanded, refit=True)
             root.update()
 
@@ -622,7 +675,7 @@ class RedesignedUiTests(unittest.TestCase):
             *app.prefilter_buttons.values(), app.prefilter_regex_btn,
             app.scan_guide_btn, app.preview_btn, app.pitch_cal_btn,
             app.full_backpack_btn, app.stats_toggle_btn, app.scan_toggle_btn,
-            app.craft_toggle_btn, app.help_btn,
+            app.profit_toggle_btn, app.craft_toggle_btn, app.help_btn,
         ]
         self.assertEqual({b._size for b in main_commands}, {"default"})
         self.assertEqual({b._size for b in section_controls}, {"compact"})
@@ -728,7 +781,13 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(clipped_labels(root), [])
             self.assertLessEqual(app.craft_confirm_cb._width,
                                  app.craft_confirm_cb.master.winfo_width())
+            self.assertLessEqual(root.winfo_reqheight(), 1100)
+            app._show_section("profit")
+            root.update()
+            self.assertEqual(clipped_labels(root), [])
             self.assertLessEqual(root.winfo_reqheight(), 1050)
+            self.assertTrue(app.profit_content.winfo_ismapped())
+            self.assertFalse(app.craft_content.winfo_ismapped())
             app._show_section("stats")
             root.update()
             self.assertEqual(clipped_labels(root), [])
@@ -738,6 +797,7 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(clipped_labels(root), [])
             self.assertFalse(app.craft_content.winfo_ismapped())
             self.assertFalse(app.stats_content.winfo_ismapped())
+            self.assertFalse(app.profit_content.winfo_ismapped())
 
             # Dialogs are checked too, not only the main screen.
             dialogs: list[tuple[str, object, str]] = []
@@ -1157,7 +1217,8 @@ class RedesignedUiTests(unittest.TestCase):
             for needle in (
                     "高风险", "点金石", "崇高石", "瓦尔宝珠", "开始制图并标价",
                     "Ctrl+Alt+C", "Ctrl+C", "F1", "F2", "F3", "F4", "F5", "F6",
-                    "F7", "F9", "F11", "当前选取范围", "选择完整背包", "常见问题"):
+                    "F7", "F9", "F11", "当前选取范围", "选择完整背包", "常见问题",
+                    "收益统计", "× 120"):
                 self.assertIn(needle, text)
 
             canvas = app._help_canvas
@@ -1184,6 +1245,73 @@ class RedesignedUiTests(unittest.TestCase):
         finally:
             if app._help_window is not None:
                 app._close_help_dialog()
+            app._set_expanded_section(saved_expanded, refit=True)
+            root.update()
+
+    def test_profit_statistics_current_pack_and_history_average(self) -> None:
+        root, app = self.root, self.app
+        saved_runs = app.profit.runs
+        saved_rates = dict(app.currency_rates.primary_per_unit)
+        saved_rates_available = app._profit_rates_available
+        saved_expanded = app._expanded_section
+        try:
+            app.profit.runs = [
+                {"run_id": "run-1", "outcome": "finished", "crafted": 3,
+                 "actions": {"alchemy": 1, "exalt": 1, "vaal": 1},
+                 "maps": [
+                     {"index": 0, "status": "ok", "price_chaos": 10.0},
+                     {"index": 1, "status": "ok", "price_chaos": 20.0},
+                     {"index": 2, "status": "prefiltered", "price_chaos": None},
+                 ]},
+                {"run_id": "run-2", "outcome": "finished", "crafted": 2,
+                 "actions": {"alchemy": 1, "exalt": 0, "vaal": 1},
+                 "maps": [
+                     {"index": 0, "status": "ok", "price_chaos": 5.0},
+                     {"index": 1, "status": "prefiltered", "price_chaos": None},
+                 ]},
+            ]
+            app.currency_rates.primary_per_unit = {
+                "chaos": 1.0, "alch": 0.1, "exalted": 0.2, "vaal": 0.3}
+            app._refresh_profit_view()
+            root.update()
+            self.assertEqual(app.profit_current_var.get(), "+4.6 C")
+            self.assertIn("已制 2 张", app.profit_current_meta_var.get())
+            self.assertIn("已估价 1 张（1 张未定价）", app.profit_current_meta_var.get())
+            self.assertIn("预估销售额 5.0 C − 通货成本 0.4 C",
+                          app.profit_current_breakdown_var.get())
+            self.assertEqual(app.profit_current_cost_var.get(),
+                             "消耗：点金石 1 · 崇高石 0 · 瓦尔宝珠 1")
+            self.assertEqual(app.profit_badge._text, "+4.6 C")
+            self.assertEqual(app.profit_badge._kind, "success")
+            # All *finished* maps are scaled to 120: (29.4 + 4.6) / 5 * 120 = 816.
+            self.assertEqual(app.profit_history_var.get(), "+816.0 C")
+            self.assertIn("已完成 2 轮 · 共 5 张", app.profit_history_meta_var.get())
+            self.assertIn("累计净收益 +34.0 C", app.profit_history_breakdown_var.get())
+            self.assertIn("点金石 0.1 C", app.profit_rate_var.get())
+
+            self.click(app.profit_toggle_btn)
+            root.update()
+            self.assertEqual(app._expanded_section, "profit")
+            self.assertTrue(app.profit_content.winfo_ismapped())
+            self.assertFalse(app.scan_content.winfo_ismapped())
+            self.assertFalse(app.craft_content.winfo_ismapped())
+
+            def clipped(widget: tk.Misc) -> list[str]:
+                found = []
+                for child in widget.winfo_children():
+                    if not child.winfo_ismapped():
+                        continue
+                    if (isinstance(child, tk.Label) and child.winfo_width() > 0
+                            and child.winfo_reqwidth() > child.winfo_width()):
+                        found.append(str(child.cget("text"))[:80])
+                    found.extend(clipped(child))
+                return found
+            self.assertEqual(clipped(root), [])
+        finally:
+            app.profit.runs = saved_runs
+            app.currency_rates.primary_per_unit = saved_rates
+            app._profit_rates_available = saved_rates_available
+            app._refresh_profit_view()
             app._set_expanded_section(saved_expanded, refit=True)
             root.update()
 
