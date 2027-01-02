@@ -274,11 +274,26 @@ class RedesignedUiTests(unittest.TestCase):
                     skipped=4, actions={"alchemy": 0, "exalt": 0, "vaal": 0}))
                 root.update()
                 self.assertFalse(app.craft_active)
-                self.assertFalse(app.craft_confirm_var.get())
+                # The risk acknowledgement is sticky for this app session:
+                # finishing/stopping a pack must not force another tick.
+                self.assertTrue(app.craft_confirm_var.get())
                 self.assertEqual(app.craft_status_var.get(), "测试完成")
                 self.assertEqual(app.craft_start_btn._text, "开始制图并标价")
                 self.assertEqual(app._expanded_section, "craft")
                 self.assertEqual(app.craft_section_badge._text, "已停止")
+                with mock.patch.object(wo.wc, "CraftRunner", DummyRunner), \
+                        mock.patch.object(wo.winput, "is_game_foreground", return_value=True):
+                    app.start_craft_now()  # no extra craft_confirm_var.set(True)
+                    self.assertEqual(len(DummyRunner.instances), 2)
+                    self.assertTrue(app.craft_active)
+                    app.stop_craft()
+                    app._finish_craft(wc.CraftFinished(
+                        outcome="stopped", message="第二轮测试完成", identified=1,
+                        crafted=0, skipped=4,
+                        actions={"alchemy": 0, "exalt": 0, "vaal": 0}))
+                    root.update()
+                self.assertTrue(app.craft_confirm_var.get())
+                self.assertFalse(app.craft_active)
                 self.assertEqual([w for w in root.winfo_children() if isinstance(w, tk.Toplevel)], [])
         finally:
             if app.craft_runner is not None:
@@ -391,7 +406,7 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(app.scan_filtered_count, 1)
             self.assertEqual(len(app.scan_markers), 1)
             records = wh.load_records(temp_history)
-            self.assertEqual(len(records), 1)
+            self.assertEqual(len(records), 1, str(records)[:1500])
             self.assertEqual(records[0]["status"], "prefiltered")
             self.assertEqual(records[0]["source"], "制图第 2 格")
 
@@ -1214,20 +1229,31 @@ class RedesignedUiTests(unittest.TestCase):
 
             collect(win)
             text = "\n".join(labels).replace("\n", "")
-            auto_pos = text.index("自动制图并标价：一次开始")
-            scan_pos = text.index("只查价：背包批量扫描")
-            single_pos = text.index("单图查价：")
-            self.assertLess(auto_pos, scan_pos)
-            self.assertLess(scan_pos, single_pos)
+            # The first card is a short, plain-language purpose/setup/start
+            # summary; recipes, profit formulas and edge cases come later.
+            quick_pos = text.index("这个工具能做什么")
+            detail_pos = text.index("详细说明 · 自动制图")
+            self.assertLess(quick_pos, detail_pos)
+            quick = text[quick_pos:detail_pos]
+            self.assertLess(len(quick), 600)
+            for needle in ("符合配方的换界石自动做成可出售的地图", "先标定", "自动制图",
+                           "只查价", "T14 / T16", "存仓", "高风险", "F4"):
+                self.assertIn(needle, quick)
             for needle in (
                     "高风险", "点金石", "崇高石", "瓦尔宝珠", "开始制图并标价",
                     "Ctrl+Alt+C", "Ctrl+C", "F1", "F2", "F3", "F4", "F5", "F6",
                     "F7", "F9", "F11", "当前选取范围", "选择完整背包", "常见问题",
-                    "收益统计", "×60"):
+                    "收益统计", "× 60", "每包图收购成本", "只读重试", "详细说明"):
                 self.assertIn(needle, text)
+            self.assertLess(quick_pos, text.index("详细说明 · 收益统计"))
+            self.assertLess(text.index("详细说明 · 自动制图"), text.index("详细说明 · 常见问题"))
 
             canvas = app._help_canvas
             self.assertLess(canvas.yview()[1], 1.0)  # detailed content is scrollable
+            # The complete quick card is visible before any scrolling.
+            first_card = canvas.winfo_children()[0].winfo_children()[0]
+            self.assertLessEqual(first_card.winfo_reqheight(), canvas.winfo_height())
+            self.assertEqual(canvas.yview()[0], 0.0)
             canvas.yview_moveto(1.0)
             root.update_idletasks()
             self.assertGreater(canvas.yview()[1], 0.99)
@@ -1444,7 +1470,7 @@ class RedesignedUiTests(unittest.TestCase):
             marker = app.scan_markers[0]
             self.assertEqual(marker._text, "候选")
             records = wh.load_records(app.history.path)
-            self.assertEqual(len(records), 1)
+            self.assertEqual(len(records), 1, str(records)[:1500])
             self.assertEqual(records[0]["status"], "prefiltered")
             self.assertFalse(records[0]["prefilter"]["candidate"])
             self.assertEqual(records[0]["item"]["raw_text"], low.raw_text)
@@ -1802,6 +1828,75 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertIsNone(submit.call_args.args[1])
         app.scan_markers.remove(marker)
         marker.destroy()
+
+    def test_t14_t16_maps_are_highlighted_for_stash_even_when_prefilter_rejects(self) -> None:
+        root, app = self.root, self.app
+        saved_filtered = app.scan_filtered_count
+        saved_last_stats = app.last_stats
+        saved_pitch = app._craft_pitch
+
+        def labels(overlay: wo.TierHighlightOverlay) -> list[str]:
+            canvas = overlay.canvas
+            return [str(canvas.itemcget(item, "text"))
+                    for item in canvas.find_all() if canvas.type(item) == "text"]
+
+        try:
+            overlay = wo.TierHighlightOverlay(app)
+            first, second = (620, 360), (760, 360)
+            self.assertTrue(overlay.add(first, 14, 100.0))
+            root.update()
+            self.assertFalse(overlay.add((800, 500), 15, 100.0))
+            self.assertTrue(overlay.add(second, 16, 100.0))
+            root.update()
+            self.assertEqual(overlay.items, {first: 14, second: 16})
+            self.assertEqual(labels(overlay), ["T14 存仓", "T16 存仓"])
+            self.assertEqual(overlay.win.attributes("-transparentcolor"),
+                             wo.TRANSPARENT_KEY)
+            self.assertEqual(overlay.canvas.cget("bg"), wo.TRANSPARENT_KEY)
+            self.assertTrue(overlay.win.attributes("-topmost"))
+            self.assertEqual(wo.TIER_HIGHLIGHT_COLORS[14], "#FF9F43")
+            self.assertEqual(wo.TIER_HIGHLIGHT_COLORS[16], "#4ADFFF")
+            # One click-through window covers both cells (not one window per cell).
+            self.assertEqual(len(overlay.items), 2)
+            self.assertEqual(overlay.win.winfo_reqwidth(), overlay.canvas.winfo_reqwidth())
+            overlay.destroy()
+            self.assertFalse(overlay.alive)
+
+            # Non-candidates are normally silent; T14/T16 must still be marked.
+            app._craft_pitch = 100.0
+            for tier, index, cell in ((14, 0, (420, 300)), (16, 1, (540, 300))):
+                stats = wa.WaystoneStats(
+                    tier=tier, mod_count=6, pack_size=None,
+                    monster_effectiveness=None, item_rarity=None,
+                    drop_chance=None, monster_rarity=None,
+                    mod_count_is_exact=True, rarity="rare", corrupted=True)
+                with mock.patch.object(app.history, "record_prefiltered") as recorded:
+                    self.assertFalse(app._prefilter_decision(stats).candidate)
+                    app._queue_crafted_price(wc.CraftEvent(
+                        "price", index=index, total=2, stats=stats, cell=cell))
+                    recorded.assert_called_once()
+                    root.update()
+                    self.assertIsNotNone(app.tier_highlight)
+                    self.assertIn(cell, app.tier_highlight.items)
+            self.assertEqual(app.tier_highlight.items,
+                             {(420, 300): 14, (540, 300): 16})
+            self.assertEqual(app.scan_filtered_count, saved_filtered + 2)
+            self.assertEqual(labels(app.tier_highlight), ["T14 存仓", "T16 存仓"])
+            # A T15 map keeps its normal prefilter/candidate-only behaviour.
+            app._highlight_stash_tier(
+                wa.WaystoneStats(tier=15, mod_count=6, pack_size=None,
+                                 monster_effectiveness=None, item_rarity=None,
+                                 drop_chance=None, monster_rarity=None,
+                                 mod_count_is_exact=True, rarity="rare"),
+                (660, 300), 100.0)
+            self.assertNotIn((660, 300), app.tier_highlight.items)
+        finally:
+            app._clear_tier_highlights()
+            app.scan_filtered_count = saved_filtered
+            app.last_stats = saved_last_stats
+            app._craft_pitch = saved_pitch
+            root.update()
+            self.assertIsNone(app.tier_highlight)
 
 
 if __name__ == "__main__":

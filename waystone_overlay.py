@@ -169,6 +169,9 @@ GREEN = wui.GREEN
 RED = wui.RED
 BLUE = wui.BLUE
 TRANSPARENT_KEY = "#010203"   # chroma key for -transparentcolor (not used by any design color)
+# High-contrast, text-labelled borders for the two tiers worth pulling out for
+# storage.  Text labels (not colour alone) carry the "存仓" meaning.
+TIER_HIGHLIGHT_COLORS = {14: "#FF9F43", 16: "#4ADFFF"}
 
 
 # ---------------------------------------------------------------------------
@@ -543,6 +546,112 @@ class CompactMarker:
             pass
 
 
+class TierHighlightOverlay:
+    """Click-through coloured frame + "存仓" tag for T14 / T16 map cells.
+
+    One transparent Toplevel holds every highlighted cell in the current scan
+    or craft pass, so showing dozens of T14/T16 maps does not create dozens of
+    windows.  The frame follows the calibrated cell boundary and leaves the
+    item artwork, its price badge and the mouse click-through untouched.
+    """
+
+    def __init__(self, app: "WaystoneOverlayApp") -> None:
+        self.app = app
+        self.items: dict[tuple[int, int], int] = {}
+        self.pitch = 0.0
+        self.alive = True
+        self.win: tk.Toplevel | None = None
+        self.canvas: tk.Canvas | None = None
+        self._font = tkfont.Font(root=app.root, family=wui.FONT_UI,
+                                 size=8, weight="bold")
+
+    def add(self, cell_center: tuple[int, int], tier: int, pitch: float) -> bool:
+        if not self.alive or int(tier) not in TIER_HIGHLIGHT_COLORS:
+            return False
+        self.items[(int(cell_center[0]), int(cell_center[1]))] = int(tier)
+        if pitch and pitch > 0:
+            self.pitch = float(pitch)
+        self._draw()
+        return True
+
+    def _draw(self) -> None:
+        if not self.items or self.pitch <= 0 or not self.alive:
+            return
+        s = max(1.0, float(getattr(self.app, "_ui_scale", 1.0)))
+        half = self.pitch * 0.48
+        margin = max(4, int(round(4 * s)))
+        lefts = [cx - half for cx, _cy in self.items]
+        tops = [cy - half for _cx, cy in self.items]
+        rights = [cx + half for cx, _cy in self.items]
+        bottoms = [cy + half for _cx, cy in self.items]
+        left = int(round(min(lefts) - margin))
+        top = int(round(min(tops) - margin))
+        right = int(round(max(rights) + margin))
+        bottom = int(round(max(bottoms) + margin))
+        width, height = max(1, right - left), max(1, bottom - top)
+        if self.win is None or self.canvas is None:
+            win = tk.Toplevel(self.app.root)
+            self.win = win
+            win.withdraw()
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            win.configure(bg=TRANSPARENT_KEY)
+            win.attributes("-transparentcolor", TRANSPARENT_KEY)
+            self.canvas = tk.Canvas(
+                win, bg=TRANSPARENT_KEY, highlightthickness=0, bd=0, relief="flat")
+            self.canvas.pack()
+        canvas = self.canvas
+        canvas.delete("all")
+        canvas.configure(width=width, height=height)
+        frame = max(2, int(round(2.2 * s)))
+        halo_px = max(1, int(round(1.3 * s)))
+        label_pad_x = max(4, int(round(4 * s)))
+        label_pad_y = max(1, int(round(1.5 * s)))
+        line = max(1, int(round(s)))
+        for (cx, cy), tier in self.items.items():
+            color = TIER_HIGHLIGHT_COLORS.get(tier)
+            if color is None:
+                continue
+            x1 = cx - half - left
+            y1 = cy - half - top
+            x2 = cx + half - left
+            y2 = cy + half - top
+            # Dark halo first so the coloured outline stays legible over bright
+            # map icons; only the outline and compact tag are opaque.
+            canvas.create_rectangle(x1, y1, x2, y2, outline="#071018",
+                                    width=frame + 2 * halo_px)
+            canvas.create_rectangle(x1, y1, x2, y2, outline=color, width=frame)
+            text = f"T{tier} 存仓"
+            tw = self._font.measure(text)
+            th = self._font.metrics("linespace")
+            lx = int(round(x1 + frame + halo_px + 1))
+            ly = int(round(y1 + frame + halo_px + 1))
+            canvas.create_rectangle(
+                lx, ly, lx + tw + 2 * label_pad_x, ly + th + 2 * label_pad_y,
+                fill="#0B1724", outline=color, width=line)
+            canvas.create_text(lx + label_pad_x, ly + label_pad_y, text=text,
+                               anchor="nw", fill=color, font=self._font)
+        if self.win is None:
+            return
+        self.win.geometry(f"{width}x{height}{left:+d}{top:+d}")
+        self.win.update_idletasks()
+        if not self.win.winfo_ismapped():
+            self.win.deiconify()
+        self.app.root.update_idletasks()
+        set_clickthrough(self.win)
+
+    def destroy(self) -> None:
+        self.alive = False
+        self.items.clear()
+        if self.win is not None:
+            try:
+                self.win.destroy()
+            except Exception:
+                pass
+        self.win = None
+        self.canvas = None
+
+
 # ---------------------------------------------------------------------------
 # Background lookups
 # ---------------------------------------------------------------------------
@@ -612,6 +721,7 @@ class WaystoneOverlayApp:
 
         # Batch scan state
         self.scan_markers: list[CompactMarker] = []
+        self.tier_highlight: TierHighlightOverlay | None = None
         self.scan_point_start: tuple[int, int] | None = None
         self.scan_point_first_end: tuple[int, int] | None = None
         self.scan_point_last_end: tuple[int, int] | None = None
@@ -1001,7 +1111,7 @@ class WaystoneOverlayApp:
             rr, self.craft_confirm_var,
             "高风险操作 · 自动移动鼠标、点击并消耗通货。\n"
             "每张制好立即送预筛；可能导致封号或物品变化。\n"
-            "每次开始前需勾选，表示你已知晓并同意承担风险。",
+            "勾选一次后本次运行期间持续有效；可随时手动取消。",
             command=self._on_craft_confirm_changed, scale=s, font_size=9,
             fg=wui.WARNING_TEXT, accent=wui.WARNING, check_fg="#25190F")
         self.craft_confirm_cb.pack(anchor="w")
@@ -2531,7 +2641,7 @@ class WaystoneOverlayApp:
                  font=(wui.FONT_UI, 15, "bold")).pack(anchor="w")
         tk.Label(
             body,
-            text="第一次使用？先看「自动制图并标价」：一次开始，逐张制作并自动查价。",
+            text="第一次使用？先看下面「先看这里 · 30 秒版」；详细规则在后面，需要时再查。",
             bg=wui.BG, fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 10),
             anchor="w", justify="left", wraplength=px(panel_w - 2)).pack(
                 anchor="w", pady=(px(3), px(7)))
@@ -2571,70 +2681,77 @@ class WaystoneOverlayApp:
         win.bind("<Home>", lambda _e: help_canvas.yview_moveto(0.0))
         win.bind("<End>", lambda _e: help_canvas.yview_moveto(1.0))
 
+        # The guide is deliberately layered: a short "read this first" card
+        # answers purpose / setup / start, while the reference details below
+        # are only for when the user scrolls or needs a specific rule.
         sections: list[dict[str, Any]] = [
             {
-                "kicker": "推荐先看 · 最常用",
-                "title": "自动制图并标价：一次开始，逐张制作并自动标价",
+                "kicker": "先看这里 · 30 秒版",
+                "title": "这个工具能做什么",
                 "accent": True,
                 "blocks": [
-                    ("lead", "把一批普通、魔法或低词缀稀有换界石放进当前选取范围。程序逐张按规则使用通货；每张最后一步校验通过后，立刻本地预筛并提交查价，鼠标马上开始下一张。一次开始，不用每张手动复制或点通货。"),
-                    ("h", "第一次使用：只需先做这两件事"),
-                    ("p", f"1. 标定地图范围。在主窗口展开「背包批量扫描」，回游戏把鼠标指向格子边框交点（不要点图标中心）：{hk['start']} 定左上角起点，{hk['first_end']} 定第一列左下角，{hk['last_end']} 定最后一列右下角。格子没对齐就按 {hk['pitch']} 标间距，再点「预览格子」确认黄色十字位于每格中心；不会点可以先看「标定说明」的图示。"),
-                    ("p", f"2. 记录三种通货位置。把点金石、崇高石、瓦尔宝珠放在背包里的固定格子，鼠标分别指到它们按 {hk['orb_alchemy']} / {hk['orb_exalt']} / {hk['orb_vaal']}。范围、间距、完整背包预设和通货位置都会自动保存到本机，下次启动自动恢复，不需要重新标定。每次开始仍会读取槽位里的通货名；放错或为空会报错停止，不会点击。"),
-                    ("h", "怎么开始"),
-                    ("p", f"1. 点结果区右上角「自动制图并标价」或按 {hk['craft']}，在主窗口内展开同名栏。核对「当前选取范围」和三个通货格，第一次先勾选「高风险操作」确认，再点「开始制图并标价」。按提示切回游戏，游戏进入前台后自动开始（最多等 10 秒）。"),
-                    ("p", f"2. 开始后不要移动鼠标、不要切换窗口。进度显示在展开的栏内。要停止按 {hk['craft']} 或点「停止」：当前鼠标动作结束后停止，不会再点下一张；已经提交的查价仍会在后台继续更新。"),
-                    ("h", "配方与安全校验"),
+                    ("lead", "把符合配方的换界石自动做成可出售的地图，并查参考价；也可以只扫描查价，不消耗通货。"),
+                    ("p", f"1. 先标定：{hk['start']} / {hk['first_end']} / {hk['last_end']} 标地图范围；{hk['orb_alchemy']} / {hk['orb_exalt']} / {hk['orb_vaal']} 记录点金石、崇高石、瓦尔宝珠的位置。只需做一次。"),
+                    ("p", f"2. 自动制图：按 {hk['craft']} 展开「自动制图并标价」→ 勾选一次高风险确认（本次运行有效）→ 点「开始制图并标价」→ 切回游戏后不要动鼠标。再按 {hk['craft']} 停止。"),
+                    ("p", f"3. 只查价：按 {hk['scan']} 扫描已有地图，不消耗通货、不改变物品。单张：鼠标指向地图按 Ctrl+C；按 {hk['query']} 重查。按 {hk['clear']} 停止/清除标记。"),
+                    ("p", "T14 / T16 地图会用橙 / 青色的边框标出「存仓」，没通过预筛也会显示，方便挑出来放进仓库。"),
+                    ("warn", "自动制图会真实消耗通货、改变物品，并可能违反 GGG 第三方工具政策导致封号。第一次请只放少量地图试跑。"),
+                    ("note", "下面是可以按需再查的详细说明。"),
+                ],
+            },
+            {
+                "kicker": "详细说明 · 自动制图",
+                "title": "配方与安全校验",
+                "accent": False,
+                "blocks": [
                     ("p", "• 普通 / 魔法图：点金石 → 崇高石 ×2 → 瓦尔宝珠。"),
-                    ("p", "• 稀有图，词缀数 n < 6：崇高石 ×(6−n) → 瓦尔宝珠；n = 6：直接瓦尔宝珠。"),
-                    ("p", "• 已腐化、非换界石、无法精确读到词缀数或不符合规则的图不会花通货。繁体中文客户端显示的「稀有度: 中」已按普通图处理。"),
-                    ("p", "每次使用通货后都会重新高级复制并校验状态：点金石后必须是 4 词稀有图、每次崇高石后词缀数必须 +1、最后瓦尔宝珠后必须读到腐化标记。复制失败或超时立即停止，不会补点第二次。最后一步通过后，立刻用最终属性本地预筛；命中候选才提交后台查价并生成价格牌，鼠标制图线程不等待查价。"),
-                    ("warn", "风险提醒：自动制图会真实消耗通货、改变物品，并可能违反 GGG 第三方工具政策导致封号。建议第一次先只放少量地图试跑，确认范围和三种通货位置。每次开始都要重新勾选风险确认。"),
-                    ("note", "价格牌是挂单参考（最低 10 条挂单的低端 25% 分位），不代表保证成交。候选多时 Trade2 限流会让查价在后台排队，不影响继续制图。"),
+                    ("p", "• 稀有图：词缀数不足 6 就用崇高石补到 6 词，再用瓦尔宝珠；已是 6 词则直接瓦尔宝珠。"),
+                    ("p", "• 已腐化、非换界石、词缀数读不准或不符合规则的图会跳过，不消耗通货。繁中显示的「稀有度: 中」按普通图处理。"),
+                    ("p", "每次使用通货后都会重新高级复制并校验：点金石后须为 4 词稀有图、每次崇高石后词缀数须 +1、瓦尔宝珠后须读到腐化。任何异常立即停止，不会补点第二次。"),
+                    ("note", "通过本地预筛的成品才提交 Trade2 查价，未命中的只记录不查价；候选在后台排队，不阻塞下一张。价格牌是挂单参考（最低 10 条的低端 25% 分位），不保证成交。"),
                 ],
             },
             {
-                "kicker": "只读功能",
-                "title": "只查价：背包批量扫描（不消耗通货）",
+                "kicker": "详细说明 · 存仓提示",
+                "title": "T14 / T16 高亮",
                 "accent": False,
                 "blocks": [
-                    ("lead", "用于扫描已有地图、不改变物品。每一格先做本地预筛，只有候选才发出 Trade2 请求。"),
-                    ("p", f"1. 点标题「背包批量扫描」展开。新增的「当前选取范围」会显示实际范围：只有完整的 5 行 × 12 列 = 60 格才显示“整个背包”；局部范围会显示列数、格数和末列行数。点「选择完整背包」可以一键恢复保存的完整范围。"),
-                    ("p", f"2. 没对齐时用 {hk['start']} / {hk['first_end']} / {hk['last_end']} 重标三点，或改格子间距后点「预览格子」检查。标定和完整背包预设会自动保存，下次启动自动恢复。"),
-                    ("p", f"3. 勾选扫描栏里的风险确认，点「开始扫描」或按 {hk['scan']}。程序逐格移动鼠标并发送 Ctrl+Alt+C：命中当前本地预筛（7/8/6 词补漏/自定义正则）才排队查价；未命中不发 Trade2 请求。"),
-                    ("p", f"4. 按 {hk['scan']} 或点「停止」结束扫描；按 {hk['clear']} 或点「清除」会停止并清掉全部悬浮牌。普通地图/魔法地图等若词缀数不在预筛范围中，可以到「换界石属性」栏切换 6/7/8 词开关，或用「预筛正则」。"),
+                    ("lead", "扫描或制图识别到 T14 / T16 时，会用对应颜色的边框和「存仓」字样标出。T14 是橙色，T16 是青色；是否通过预筛都会标，通过预筛的还会同时显示价格牌。"),
+                    ("p", f"高亮只覆盖格子边框和小标签，不挡鼠标点击，也不会改变物品。按 {hk['clear']} /「清除」或开始新一轮时消失。T15 等其他阶级不会加「存仓」高亮。"),
                 ],
             },
             {
-                "kicker": "快速查一张",
-                "title": "单图查价：鼠标指向换界石按 Ctrl+C",
+                "kicker": "详细说明 · 收益统计",
+                "title": "当前包与历史平均（每 60 张）",
                 "accent": False,
                 "blocks": [
-                    ("lead", "鼠标指向一张换界石，在游戏里按 Ctrl+C。主窗口会显示建议挂单价；按 F8 可重查当前剪贴板。"),
-                    ("p", "鼠标所在格已经有扫描小牌时，聚焦该格按 Ctrl+Alt+C 会原地刷新那块小牌。主窗口下方同时显示最低、中位和样本数，方便你微调挂单价。"),
+                    ("lead", "「收益统计」显示最近一包的预估收益、净收益，以及已完成整轮的历史平均；金额同时显示 C 和 D（按 poe.ninja 当前 1D 的 C 价换算）。"),
+                    ("p", "收益（预估销售额）= 通过预筛的 Trade2 建议价 + 未通过预筛的阶级补价。默认 T14 不计价、T15 按 2D/60 张、T16 按 2C/张；其他未定价情况按 0 计，不猜价。"),
+                    ("p", "净收益 = 收益 − 通货成本（实际用掉的点金石/崇高石/瓦尔宝珠按 poe.ninja 折算）− 每包图收购成本（每包 60 张，按本轮成功制作张数 ÷ 60 分摊，默认 0）。"),
+                    ("p", "点「修改收益规则」可以填 T14/T15/T16 的数值和每包图收购成本（C / D 可选），保存后立即重算并保留。历史平均只统计已完成的整轮，按累计净收益 ÷ 成品张数 × 60；不含交易税、上架时间和未售出的风险。"),
                 ],
             },
             {
-                "kicker": "范围与界面",
-                "title": "折叠栏、当前选取范围、收益与保存规则",
+                "kicker": "详细说明 · 其他功能",
+                "title": "只读扫描、单图、范围与保存",
                 "accent": False,
                 "blocks": [
-                    ("lead", "主窗口的「自动制图并标价」「收益统计」「换界石属性」「背包批量扫描」都是可折叠栏：点表头右侧的「展开/收起」。一次只展开一项，窗口会自动调整高度；启动时默认展开「背包批量扫描」。"),
-                    ("p", "收益统计：新增「收益统计」折叠栏，表头徽标显示最近一包的预估净收益，卡片同时显示 Chaos 与 Divine 两种等价（按 poe.ninja 当前 1D→C 汇率折算）。当前包统计最近一轮的收益（预估销售额）、净收益、Trade2 已定价、规则补价、未定价张数、消耗的通货数量、每包图收购成本，以及按 poe.ninja 汇率折算的通货成本；历史平均只统计已完成的整轮，按累计净收益 ÷ 成品张数 × 60 显示。未通过预筛的成品按阶级规则补价：默认 T14 不计价、T15 按 2D/60 张、T16 按 2C/张；点「修改收益规则」可以填 T14/T15/T16 的数值和每包 60 张的收图成本（C 或 D，按本轮成功张数÷60折算），保存后立即重算并跨启动保留。其他没有价格的情况按 0 计，不猜价。"),
-                    ("p", f"范围：按 {hk['start']} / {hk['first_end']} / {hk['last_end']} 标定后，「当前选取范围」会实时描述实际格数；只有完整 5 行 × 12 列 = 60 格时才显示“整个背包”。第一次得到完整范围会自动记住“完整背包”预设，之后即使改选局部，也能点「选择完整背包」一次恢复。"),
-                    ("p", "保存：当前范围、间距、完整背包预设和三种通货位置保存在本机，下次启动自动恢复；三种通货位置只需第一次标定。显示器分辨率或 Windows 显示缩放改变时旧坐标会失效并提示重标。只移动游戏窗口或改游戏内 UI 缩放无法自动识别，请先点「预览格子」确认。"),
-                    ("p", f"热键：默认 {hk['orb_alchemy']}/{hk['orb_exalt']}/{hk['orb_vaal']} 记录三种通货；{hk['craft']} 自动制图开始/停止；{hk['start']}/{hk['first_end']}/{hk['last_end']} 标范围；{hk['pitch']} 标间距；{hk['scan']} 批量扫描开始/停止；{hk['query']} 重查；{hk['clear']} 停止/清除。全部可在「设置」修改，按钮上的键位提示会同步更新。"),
+                    ("p", f"• 只查价：展开「背包批量扫描」、勾选风险确认后，按 {hk['scan']} 或点「开始扫描」。程序逐格移动鼠标并发送 Ctrl+Alt+C，只对本地预筛命中的候选查价。按 {hk['clear']} /「清除」停止并清掉悬浮标记。"),
+                    ("p", "• 单图查价：鼠标指向换界石按 Ctrl+C，主窗口会显示 Trade2 建议挂单价；按 F8 可重查当前剪贴板。"),
+                    ("p", "• 预筛：展开「换界石属性」可切换 6 / 7 / 8 词开关，也可以设置自定义正则。所有按键都能在「设置」里修改。"),
+                    ("p", "• 范围与保存：「当前选取范围」会显示实际格数。完整背包是 5 行 × 12 列 = 60 格，可用「选择完整背包」一键恢复。范围、间距、完整背包预设和三种通货位置会自动保存；显示器分辨率或缩放改变后需要重标。"),
+                    ("note", f"默认热键：{hk['orb_alchemy']} / {hk['orb_exalt']} / {hk['orb_vaal']} 通货位置 · {hk['craft']} 制图启停 · {hk['start']} / {hk['first_end']} / {hk['last_end']} 标范围 · {hk['pitch']} 标间距 · {hk['scan']} 扫描启停 · {hk['query']} 重查 · {hk['clear']} 停止/清除。"),
                 ],
             },
             {
-                "kicker": "常见问题",
+                "kicker": "详细说明 · 常见问题",
                 "title": "遇到情况先看这里",
                 "accent": False,
                 "blocks": [
-                    ("p", "• 地图被跳过、没花通货：看底部状态或日志的跳过原因；已腐化、非换界石、词缀数读不准或不符合配方的图会被安全跳过。普通图的「稀有度: 中」（繁体客户端）已经支持。"),
-                    ("p", "• 开始前报错：检查游戏是否在前台、三种通货是否放对并记录齐全、格子范围是否完整、风险确认是否勾选。通货位置自动恢复后仍会在每次开始时重新验证。"),
-                    ("p", "• 查价一直显示等待：Trade2 有搜索/取价限流，所有查价共用一个后台队列。等待是正常的，制图不会被查价阻塞；顶部登录后额度可能更高但不会免限流。"),
-                    ("p", "• 高风险确认、设置、登录等按钮的作用：它们都在主窗口可见。鼠标勾选风险框不会留下蓝框；按 Tab 键盘聚焦时仍会有焦点提示。"),
+                    ("p", "• 地图停在 6 词、还没显示腐化：程序已经点过瓦尔宝珠，正在等待物品属性刷新并确认。不要手动重复点通货；现在 Ctrl+Alt+C 若没被游戏接收，会每 0.16 秒只读重试复制，不再空等约 1.3 秒。"),
+                    ("p", "• 地图被跳过、没花通货：已腐化、非换界石、词缀数读不准或不符合配方，原因会写在底部状态或日志。"),
+                    ("p", "• 开始前报错：检查游戏是否在前台、三种通货是否放对、格子范围是否完整、风险确认是否勾选。"),
+                    ("p", "• 查价一直显示等待：Trade2 有搜索/取价限流，所有查价共用一个后台队列；等待是正常的，制图不会被查价阻塞。登录后额度可能更高但不会免限流。"),
                 ],
             },
         ]
@@ -3272,6 +3389,7 @@ class WaystoneOverlayApp:
         for m in self.scan_markers:
             m.destroy()
         self.scan_markers.clear()
+        self._clear_tier_highlights()
         self.scan_stop.clear()
         self.scan_active = True
         self._set_scan_badge("扫描中", "accent")
@@ -3398,6 +3516,7 @@ class WaystoneOverlayApp:
                         continue
                     self.last_stats = stats
                     self._show_stats(stats)
+                    self._highlight_stash_tier(stats, (cx, cy), pitch)
                     decision = self._prefilter_decision(stats)
                     _log(f"scan prefilter cell={i + 1} candidate={decision.candidate} "
                          f"mods={stats.mod_count} allowed={decision.allowed_counts} "
@@ -3482,6 +3601,22 @@ class WaystoneOverlayApp:
                 if dist < best_dist:
                     best, best_dist = m, dist
         return best
+
+    def _highlight_stash_tier(self, stats: wa.WaystoneStats,
+                              cell: tuple[int, int], pitch: float) -> None:
+        """Mark every T14/T16 map with a storage frame, candidate or not."""
+        tier = int(getattr(stats, "tier", 0) or 0)
+        if tier not in TIER_HIGHLIGHT_COLORS:
+            return
+        if self.tier_highlight is None or not self.tier_highlight.alive:
+            self.tier_highlight = TierHighlightOverlay(self)
+        self.tier_highlight.add(cell, tier, pitch)
+
+    def _clear_tier_highlights(self) -> None:
+        highlight = self.tier_highlight
+        self.tier_highlight = None
+        if highlight is not None:
+            highlight.destroy()
 
     def _drain_results(self) -> None:
         if not self._profit_rates_available and self.currency_rates.primary_per_unit:
@@ -3631,6 +3766,7 @@ class WaystoneOverlayApp:
         for m in self.scan_markers:
             m.destroy()
         self.scan_markers.clear()
+        self._clear_tier_highlights()
         self.active_lookups.clear()
         self.active_jobs.clear()
         self.scan_progress_var.set("")
@@ -3665,10 +3801,10 @@ class WaystoneOverlayApp:
             if self.craft_active:
                 summary = self.craft_progress_var.get().strip() or "制图中"
                 badge_kind = "accent"
-            elif ready and self.craft_confirm_var.get():
-                summary, badge_kind = "可开始", "success"
             elif self._craft_outcome_badge is not None:
                 summary, badge_kind = self._craft_outcome_badge
+            elif ready and self.craft_confirm_var.get():
+                summary, badge_kind = "可开始", "success"
             elif not ready:
                 summary, badge_kind = "待设置", "neutral"
             else:
@@ -3835,6 +3971,7 @@ class WaystoneOverlayApp:
             self.profit.map_record(profit_run, event.index, tier=stats.tier)
         self.last_stats = stats
         self._show_stats(stats)
+        self._highlight_stash_tier(stats, event.cell, pitch)
         decision = self._prefilter_decision(stats)
         _log(f"craft prefilter cell={number} candidate={decision.candidate} "
              f"mods={stats.mod_count} allowed={decision.allowed_counts} "
@@ -3888,7 +4025,6 @@ class WaystoneOverlayApp:
             self._profit_run = None
             self._refresh_profit_view()
         self.last_clip_seq = clipboard_sequence()
-        self.craft_confirm_var.set(False)
         self._craft_pitch = None
         self._craft_outcome_badge = {
             "finished": ("已完成", "success"),
@@ -3908,7 +4044,8 @@ class WaystoneOverlayApp:
         self.status_var.set(message[:180])
         _log(f"craft done outcome={event.outcome} identified={event.identified} "
              f"crafted={event.crafted} actions={event.actions} "
-             f"candidates={self.scan_candidate_count} filtered={self.scan_filtered_count}")
+             f"candidates={self.scan_candidate_count} filtered={self.scan_filtered_count} "
+             f"copy_resends={event.copy_resends}")
 
     def _poll_craft_events(self) -> None:
         runner = self.craft_runner
@@ -4399,6 +4536,7 @@ class WaystoneOverlayApp:
             self._hide_scan_preview()
             for m in self.scan_markers:
                 m.destroy()
+            self._clear_tier_highlights()
             self.root.destroy()
         except Exception:
             pass

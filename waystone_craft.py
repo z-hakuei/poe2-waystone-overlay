@@ -60,6 +60,10 @@ _ACTION_CONFIRM_TIMEOUT_S = 1.30
 _COPY_TIMEOUT_S = 1.30
 _COPY_RETRY_TIMEOUT_S = 0.90
 _POLL_STEP_S = 0.01
+# Ctrl+Alt+C only reads the item.  If the game misses one chord, don't wait
+# the whole 1.3s timeout before asking again: resending the read-only copy is
+# harmless and avoids a visible pause on slow tooltip updates.
+_COPY_RESEND_INTERVAL_S = 0.16
 
 
 class CraftRuleError(ValueError):
@@ -209,6 +213,7 @@ class CraftFinished:
     crafted: int
     skipped: int
     actions: dict[str, int]
+    copy_resends: int = 0
 
 
 class _StopLoop(Exception):
@@ -247,6 +252,7 @@ class CraftRunner:
         self.identified = 0
         self.crafted = 0
         self.action_counts: dict[str, int] = {orb: 0 for orb in ORB_KEYS}
+        self.copy_resends = 0
 
     # ---- lifecycle ---------------------------------------------------------
     def start(self) -> None:
@@ -299,11 +305,15 @@ class CraftRunner:
             raise _AbortRun(f"鼠标没有到达{label}（可能被窗口遮挡或坐标已变化）")
 
     def _copy_text(self) -> str:
-        for timeout in (_COPY_TIMEOUT_S, _COPY_RETRY_TIMEOUT_S):
+        for attempt, timeout in enumerate((_COPY_TIMEOUT_S, _COPY_RETRY_TIMEOUT_S)):
             self._require_game()
             before = self.io.clipboard_sequence()
             self.io.send_copy()
-            deadline = self._clock() + timeout
+            sent_at = self._clock()
+            if attempt:
+                self.copy_resends += 1
+            last_send = sent_at
+            deadline = sent_at + timeout
             while self._clock() < deadline:
                 if self.io.clipboard_sequence() != before:
                     self._sleep(_AFTER_COPY_S)
@@ -311,6 +321,11 @@ class CraftRunner:
                     if not text or not text.strip():
                         raise _AbortRun("读到空剪贴板，已停止自动制图")
                     return text
+                if self._clock() - last_send >= _COPY_RESEND_INTERVAL_S:
+                    self._require_game()
+                    self.io.send_copy()  # read-only retry; never click the orb again
+                    self.copy_resends += 1
+                    last_send = self._clock()
                 self._sleep(_POLL_STEP_S)
                 self._require_game()
         raise _AbortRun("高级复制 Ctrl+Alt+C 失败（剪贴板没有变化），已停止自动制图")
@@ -462,4 +477,4 @@ class CraftRunner:
             self.events.put(CraftFinished(
                 outcome=outcome, message=message, identified=self.identified,
                 crafted=self.crafted, skipped=len(self.cells) - self.crafted,
-                actions=dict(self.action_counts)))
+                actions=dict(self.action_counts), copy_resends=self.copy_resends))

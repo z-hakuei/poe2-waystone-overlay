@@ -1225,6 +1225,99 @@ class AutoCraftRuleTests(unittest.TestCase):
         self.assertGreaterEqual(io.exalt_reads, 3)
         self.assertEqual((io.mods, io.corrupted), (6, True))
 
+    def test_runner_resends_ignored_copy_quickly_when_six_mod_map_awaits_vaal_result(self) -> None:
+        class Clock:
+            now = 0.0
+
+            def sleep(self, seconds: float) -> None:
+                self.now += seconds
+
+            def time(self) -> float:
+                return self.now
+
+        cell = (100, 100)
+        orb_positions = {"alchemy": (10, 10), "exalt": (20, 20), "vaal": (30, 30)}
+        orb_clipboard = {"alchemy": "Orb of Alchemy", "exalt": "Exalted Orb",
+                         "vaal": "Vaal Orb"}
+        clock = Clock()
+
+        class IgnoredCopyIO:
+            cursor = (5, 5)
+            seq = 0
+            clipboard = ""
+            held = None
+
+            def __init__(self) -> None:
+                self.mods = 6
+                self.corrupted = False
+                self.ignore_next_item_copy = False
+                self.copy_calls = 0
+                self.applied: list[str] = []
+
+            def cursor_pos(self): return self.cursor
+
+            def move_cursor(self, x, y):
+                self.cursor = (int(x), int(y))
+                return True
+
+            def game_is_foreground(self): return True
+
+            def right_click(self):
+                self.held = next((orb for orb, pos in orb_positions.items()
+                                  if pos == self.cursor), None)
+
+            def left_click(self):
+                orb, self.held = self.held, None
+                if self.cursor != cell or orb is None:
+                    return
+                self.applied.append(orb)
+                if orb == "vaal":
+                    self.corrupted = True
+                    # The map is now corrupted, but simulate the game ignoring
+                    # the immediate Ctrl+Alt+C chord.  Clipboard still shows
+                    # the old "6 mods, not corrupted" text until the read-only
+                    # retry gets through.
+                    self.ignore_next_item_copy = True
+
+            def send_copy(self):
+                self.copy_calls += 1
+                orb = next((name for name, pos in orb_positions.items() if pos == self.cursor), None)
+                if orb is not None:
+                    self.seq += 1
+                    self.clipboard = "Rarity: Currency\n" + orb_clipboard[orb] + "\n"
+                elif self.ignore_next_item_copy:
+                    self.ignore_next_item_copy = False  # sequence/clipboard stay unchanged
+                else:
+                    self.seq += 1
+                    self.clipboard = craft_text("Rare", self.mods, self.corrupted)
+
+            def clipboard_sequence(self): return self.seq
+
+            def read_clipboard_text(self): return self.clipboard
+
+        io = IgnoredCopyIO()
+        runner = wc.CraftRunner(io, [cell], orb_positions,
+                                sleep_fn=clock.sleep, clock_fn=clock.time)
+        runner.start()
+        runner.join(3.0)
+        finished = None
+        while not runner.events.empty():
+            event = runner.events.get_nowait()
+            if isinstance(event, wc.CraftFinished):
+                finished = event
+        self.assertIsNotNone(finished)
+        self.assertEqual(finished.outcome, "finished", finished.message)
+        # Only one Vaal click: the ignored confirmation triggers a read-only
+        # copy retry, never a second orb use.
+        self.assertEqual(io.applied, ["vaal"])
+        self.assertEqual(runner.action_counts, {"alchemy": 0, "exalt": 0, "vaal": 1})
+        self.assertGreaterEqual(runner.copy_resends, 1)
+        self.assertEqual(finished.copy_resends, runner.copy_resends)
+        # Old behavior waited the full 1.30 s before resending the copy.
+        # A read-only resend at 0.16 s keeps this whole craft well below 1 s.
+        self.assertLess(clock.now, 0.9)
+        self.assertEqual((io.mods, io.corrupted), (6, True))
+
     def test_runner_preflight_rejects_wrong_orb_slot_before_any_click(self) -> None:
         class Clock:
             now = 0.0
