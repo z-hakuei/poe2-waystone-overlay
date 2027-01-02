@@ -34,17 +34,28 @@ try {
         (Join-Path $appDir "waystone_overlay.py")
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed: $LASTEXITCODE" }
     $dist = Join-Path $appDir "dist\WaystoneOverlay"
-    Copy-Item (Join-Path $loginBin "*") $dist -Force
-    $assets = Join-Path $appDir "assets"
-    if (Test-Path $assets) {
-        Copy-Item (Join-Path $assets "*") $dist -Force
-        $distAssets = Join-Path $dist "assets"
-        New-Item -ItemType Directory -Force -Path $distAssets | Out-Null
-        Copy-Item (Join-Path $assets "*") $distAssets -Force
+    # Keep the released root tidy: one exe + README plus four folders.
+    # _internal is PyInstaller's runtime; assets/ is runtime data.
+    $distAssets = Join-Path $dist "assets"
+    New-Item -ItemType Directory -Force -Path $distAssets | Out-Null
+    Copy-Item (Join-Path $appDir "assets\*") $distAssets -Force
+    # WebView2 login helper + DLLs live together so the exe finds them beside itself.
+    $distLogin = Join-Path $dist "login_host"
+    New-Item -ItemType Directory -Force -Path $distLogin | Out-Null
+    Copy-Item (Join-Path $loginBin "*") $distLogin -Force
+    # Offline reports, regex export and documentation index.
+    $docs = Join-Path $appDir "docs"
+    if (Test-Path $docs) {
+        $distDocs = Join-Path $dist "docs"
+        New-Item -ItemType Directory -Force -Path $distDocs | Out-Null
+        Copy-Item (Join-Path $docs "*") $distDocs -Recurse -Force
     }
-    if (-not (Test-Path (Join-Path $dist "WaystoneLogin.exe"))) { throw "WaystoneLogin.exe missing from dist" }
-    if (-not (Test-Path (Join-Path $dist "waystone-calibration-guide.png"))) { throw "waystone-calibration-guide.png missing from dist" }
-    if (-not (Test-Path (Join-Path $dist "waystone-chime.wav"))) { throw "waystone-chime.wav missing from dist" }
+    Copy-Item (Join-Path $appDir "README.md") $dist -Force
+    if (-not (Test-Path (Join-Path $distLogin "WaystoneLogin.exe"))) { throw "WaystoneLogin.exe missing from dist\login_host" }
+    if (-not (Test-Path (Join-Path $distAssets "waystone-calibration-guide.png"))) { throw "waystone-calibration-guide.png missing from dist\assets" }
+    if (-not (Test-Path (Join-Path $distAssets "waystone-chime.wav"))) { throw "waystone-chime.wav missing from dist\assets" }
+    if (-not (Test-Path (Join-Path $dist "docs\README.md"))) { throw "docs index missing from dist\docs" }
+    if (-not (Test-Path (Join-Path $dist "README.md"))) { throw "README.md missing from dist" }
     Write-Host "Built: $(Join-Path $appDir 'dist\WaystoneOverlay\WaystoneOverlay.exe')"
 } finally {
     Pop-Location

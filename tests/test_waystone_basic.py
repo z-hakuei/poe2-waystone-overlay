@@ -680,6 +680,44 @@ class AppIconAssetTests(unittest.TestCase):
             self.assertEqual(sizes, {16, 20, 24, 32, 40, 48, 64, 128, 256})
 
 
+class BundledLayoutTests(unittest.TestCase):
+    def test_packaged_assets_resolve_from_assets_and_login_host_folders(self) -> None:
+        import shutil
+        import waystone_overlay as wo
+
+        root = Path(__file__).parent / "_bundle_layout_probe"
+        try:
+            (root / "assets").mkdir(parents=True)
+            (root / "login_host").mkdir()
+            icons = {
+                wo.app_icon_png_path: "waystone-app-icon.png",
+                wo.app_icon_ui_path: "waystone-app-icon-ui.png",
+                wo.app_icon_ico_path: "waystone-app-icon.ico",
+                wo.app_icon_15_png_path: "waystone-app-icon-15.png",
+                wo.app_icon_15_ui_path: "waystone-app-icon-15-ui.png",
+                wo.app_icon_15_ico_path: "waystone-app-icon-15.ico",
+                wo.calibration_guide_path: "waystone-calibration-guide.png",
+                wo.alert_sound_path: "waystone-chime.wav",
+            }
+            for filename in icons.values():
+                (root / "assets" / filename).write_bytes(b"probe")
+            (root / "login_host" / "WaystoneLogin.exe").write_bytes(b"probe")
+            with mock.patch.object(wo.sys, "frozen", True, create=True), \
+                    mock.patch.object(wo.sys, "executable",
+                                      str(root / "WaystoneOverlay.exe")):
+                for getter, filename in icons.items():
+                    self.assertEqual(getter(), root / "assets" / filename)
+                self.assertEqual(wo.login_helper_path(),
+                                 root / "login_host" / "WaystoneLogin.exe")
+                # A flat legacy install is still recognized during migration.
+                (root / "assets" / "waystone-chime.wav").unlink()
+                legacy = root / "waystone-chime.wav"
+                legacy.write_bytes(b"probe")
+                self.assertEqual(wo.alert_sound_path(), legacy)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
 class ProgressFeedbackTests(unittest.TestCase):
     def test_limiter_reports_the_blocking_window_and_wait(self) -> None:
         limiter = wa.RateLimiter(windows=((2, 5.0),), latency_compensation=0.0)

@@ -97,12 +97,35 @@ def prefilter_regex_path() -> Path:
 
 
 def login_helper_path() -> Path:
-    """Path to the WebView2-based login window bundled next to the exe."""
+    """Path to the WebView2 login helper bundled under ``login_host/``.
+
+    The legacy same-folder location is still honored so copying the new exe
+    over an older installation does not immediately break one-click login.
+    """
     if getattr(sys, "frozen", False):
-        frozen_path = Path(sys.executable).resolve().parent / "WaystoneLogin.exe"
-        if frozen_path.exists():
-            return frozen_path
+        root = Path(sys.executable).resolve().parent
+        packaged = root / "login_host" / "WaystoneLogin.exe"
+        if packaged.exists():
+            return packaged
+        legacy = root / "WaystoneLogin.exe"
+        if legacy.exists():
+            return legacy
+        return packaged
     return Path(__file__).resolve().parent / "login_host" / "bin" / "WaystoneLogin.exe"
+
+
+def bundled_asset_path(filename: str) -> Path:
+    """Resolve a runtime asset from ``assets/`` (legacy flat installs still work)."""
+    if getattr(sys, "frozen", False):
+        root = Path(sys.executable).resolve().parent
+        packaged = root / "assets" / filename
+        if packaged.exists():
+            return packaged
+        legacy = root / filename
+        if legacy.exists():
+            return legacy
+        return packaged
+    return Path(__file__).resolve().parent / "assets" / filename
 
 
 def calibration_guide_path() -> Path:
@@ -110,9 +133,7 @@ def calibration_guide_path() -> Path:
     override = os.environ.get("WAYSTONE_OVERLAY_GUIDE_IMAGE")
     if override:
         return Path(override)
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "waystone-calibration-guide.png"
-    return Path(__file__).resolve().parent / "assets" / "waystone-calibration-guide.png"
+    return bundled_asset_path("waystone-calibration-guide.png")
 
 
 def alert_sound_path() -> Path:
@@ -120,51 +141,37 @@ def alert_sound_path() -> Path:
     override = os.environ.get("WAYSTONE_OVERLAY_ALERT_SOUND")
     if override:
         return Path(override)
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "waystone-chime.wav"
-    return Path(__file__).resolve().parent / "assets" / "waystone-chime.wav"
+    return bundled_asset_path("waystone-chime.wav")
 
 
 def app_icon_png_path() -> Path:
     """512px transparent master used for docs and the window icon."""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "waystone-app-icon.png"
-    return Path(__file__).resolve().parent / "assets" / "waystone-app-icon.png"
+    return bundled_asset_path("waystone-app-icon.png")
 
 
 def app_icon_ui_path() -> Path:
     """408px transparent art sized for integer Tk subsampling in the header."""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "waystone-app-icon-ui.png"
-    return Path(__file__).resolve().parent / "assets" / "waystone-app-icon-ui.png"
+    return bundled_asset_path("waystone-app-icon-ui.png")
 
 
 def app_icon_ico_path() -> Path:
     """Primary tier-16 icon: exe, main window, title bar and taskbar."""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "waystone-app-icon.ico"
-    return Path(__file__).resolve().parent / "assets" / "waystone-app-icon.ico"
+    return bundled_asset_path("waystone-app-icon.ico")
 
 
 def app_icon_15_png_path() -> Path:
     """Secondary tier-15 transparent master for lower-hierarchy UI moments."""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "waystone-app-icon-15.png"
-    return Path(__file__).resolve().parent / "assets" / "waystone-app-icon-15.png"
+    return bundled_asset_path("waystone-app-icon-15.png")
 
 
 def app_icon_15_ui_path() -> Path:
     """Secondary tier-15 art for small in-app headings."""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "waystone-app-icon-15-ui.png"
-    return Path(__file__).resolve().parent / "assets" / "waystone-app-icon-15-ui.png"
+    return bundled_asset_path("waystone-app-icon-15-ui.png")
 
 
 def app_icon_15_ico_path() -> Path:
     """Secondary tier-15 multi-resolution ICO used by app-owned dialogs."""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "waystone-app-icon-15.ico"
-    return Path(__file__).resolve().parent / "assets" / "waystone-app-icon-15.ico"
+    return bundled_asset_path("waystone-app-icon-15.ico")
 
 
 def play_soft_chime() -> bool:
@@ -2787,8 +2794,7 @@ class WaystoneOverlayApp:
             self._guide_window = None
         path = calibration_guide_path()
         if not path.is_file():
-            message = ("标定说明图缺失：请保留完整压缩包里的 waystone-calibration-guide.png，"
-                       "并与主程序放在同一目录。")
+            message = ("标定说明图缺失：请保留完整压缩包里的 assets/waystone-calibration-guide.png。")
             self.status_var.set(message)
             _log(f"calibration guide missing: {path}")
             return
@@ -4600,8 +4606,8 @@ class WaystoneOverlayApp:
             return
         helper = login_helper_path()
         if not helper.exists():
-            text = ("一键登录组件缺失：请保留压缩包里的 WaystoneLogin.exe、Microsoft.Web.WebView2.*.dll "
-                    "和 WebView2Loader.dll，与主程序放在一起。")
+            text = ("一键登录组件缺失：请保留压缩包里的 login_host 文件夹"
+                    "（含 WaystoneLogin.exe、Microsoft.Web.WebView2.*.dll 和 WebView2Loader.dll）。")
             self._set_login_status_text(text)
             self.status_var.set(text)
             _log(f"web login helper missing: {helper}")
