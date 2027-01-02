@@ -622,7 +622,7 @@ class RedesignedUiTests(unittest.TestCase):
             *app.prefilter_buttons.values(), app.prefilter_regex_btn,
             app.scan_guide_btn, app.preview_btn, app.pitch_cal_btn,
             app.full_backpack_btn, app.stats_toggle_btn, app.scan_toggle_btn,
-            app.craft_toggle_btn,
+            app.craft_toggle_btn, app.help_btn,
         ]
         self.assertEqual({b._size for b in main_commands}, {"default"})
         self.assertEqual({b._size for b in section_controls}, {"compact"})
@@ -728,7 +728,7 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(clipped_labels(root), [])
             self.assertLessEqual(app.craft_confirm_cb._width,
                                  app.craft_confirm_cb.master.winfo_width())
-            self.assertLessEqual(root.winfo_reqheight(), 980)
+            self.assertLessEqual(root.winfo_reqheight(), 1050)
             app._show_section("stats")
             root.update()
             self.assertEqual(clipped_labels(root), [])
@@ -751,6 +751,9 @@ class RedesignedUiTests(unittest.TestCase):
             app._open_calibration_guide()
             root.update()
             dialogs.append(("guide", app._guide_window, "_guide_window"))
+            app._open_help_dialog()
+            root.update()
+            dialogs.append(("help", app._help_window, "_help_window"))
             for name, dialog, _attr in dialogs:
                 self.assertTrue(dialog.winfo_exists(), name)
                 self.assertEqual(clipped_labels(dialog), [], name)
@@ -767,6 +770,8 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(clipped_labels(root), [])
             self.assertIn("Ctrl+Shift+S", app.scan_hotkey_hint_var.get())
         finally:
+            if app._help_window is not None:
+                app._close_help_dialog()
             for attr in ("_prefilter_regex_window", "_hotkey_window", "_guide_window"):
                 window = getattr(app, attr, None)
                 if window is not None:
@@ -1117,6 +1122,69 @@ class RedesignedUiTests(unittest.TestCase):
             app._guide_window = None
             app._guide_photo = None
             app.status_var.set("就绪")
+            root.update()
+
+    def test_help_bar_opens_detailed_scrollable_guide_with_auto_craft_first(self) -> None:
+        root, app = self.root, self.app
+        saved_expanded = app._expanded_section
+        try:
+            self.assertTrue(app.help_bar.winfo_ismapped())
+            self.assertEqual(app.help_btn._text, "查看使用说明")
+            self.assertIn("自动制图并标价", app.help_lead_label.cget("text"))
+            self.click(app.help_btn)
+            root.update()
+            win = app._help_window
+            self.assertIsNotNone(win)
+            self.assertTrue(win.winfo_exists())
+            self.assertIn("使用说明", win.title())
+            self.assertIsNotNone(app._help_canvas)
+
+            labels: list[str] = []
+
+            def collect(widget: tk.Misc) -> None:
+                for child in widget.winfo_children():
+                    if isinstance(child, tk.Label):
+                        labels.append(str(child.cget("text")))
+                    collect(child)
+
+            collect(win)
+            text = "\n".join(labels).replace("\n", "")
+            auto_pos = text.index("自动制图并标价：一次开始")
+            scan_pos = text.index("只查价：背包批量扫描")
+            single_pos = text.index("单图查价：")
+            self.assertLess(auto_pos, scan_pos)
+            self.assertLess(scan_pos, single_pos)
+            for needle in (
+                    "高风险", "点金石", "崇高石", "瓦尔宝珠", "开始制图并标价",
+                    "Ctrl+Alt+C", "Ctrl+C", "F1", "F2", "F3", "F4", "F5", "F6",
+                    "F7", "F9", "F11", "当前选取范围", "选择完整背包", "常见问题"):
+                self.assertIn(needle, text)
+
+            canvas = app._help_canvas
+            self.assertLess(canvas.yview()[1], 1.0)  # detailed content is scrollable
+            canvas.yview_moveto(1.0)
+            root.update_idletasks()
+            self.assertGreater(canvas.yview()[1], 0.99)
+            canvas.yview_moveto(0.0)
+
+            self.click(app._help_close_btn)
+            root.update()
+            self.assertIsNone(app._help_window)
+
+            # Clicking the help bar copy itself also opens it; the primary
+            # action at the bottom closes help and reveals inline auto-craft.
+            app.help_lead_label.event_generate("<ButtonPress-1>", x=2, y=2)
+            root.update()
+            self.assertIsNotNone(app._help_window)
+            self.click(app._help_craft_btn)
+            root.update()
+            self.assertIsNone(app._help_window)
+            self.assertEqual(app._expanded_section, "craft")
+            self.assertTrue(app.craft_content.winfo_ismapped())
+        finally:
+            if app._help_window is not None:
+                app._close_help_dialog()
+            app._set_expanded_section(saved_expanded, refit=True)
             root.update()
 
     def test_prefilter_controls_and_candidate_only_history(self) -> None:

@@ -26,6 +26,7 @@ import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+import tkinter.ttk as ttk
 import traceback
 import webbrowser
 from ctypes import wintypes
@@ -663,6 +664,8 @@ class WaystoneOverlayApp:
         self._prefilter_regex_window: tk.Toplevel | None = None
         self._guide_window: tk.Toplevel | None = None
         self._guide_photo: tk.PhotoImage | None = None
+        self._help_window: tk.Toplevel | None = None
+        self._help_canvas: tk.Canvas | None = None
         self.prefilter_regex_path = prefilter_regex_path()
         self.custom_prefilter_patterns: list[str] = wp.load_custom_patterns(
             self.prefilter_regex_path)
@@ -824,6 +827,34 @@ class WaystoneOverlayApp:
         self.trade_btn = wui.RoundedButton(actions, "打开 Trade2", self.open_trade_url,
                                             scale=s, kind="primary")
         self.trade_btn.pack(side="right")
+
+        # ---- First-use help bar: always available, never steals the CTA ---
+        self.help_bar = wui.RoundedPanel(
+            r, width=content_w, scale=s, radius=12, fill=wui.SURFACE_ALT,
+            border="#2C4057", pad_x=12, pad_y=5)
+        self.help_bar.pack(fill="x", padx=px(outer), pady=(px(5), 0))
+        help_body = self.help_bar.body
+        self.help_badge = wui.PillLabel(
+            help_body, "新手帮助", scale=s, kind="gold", height=22, pad_x=7,
+            font_size=8, bold=True)
+        self.help_badge.pack(side="left")
+        self.help_lead_label = tk.Label(
+            help_body, text="第一次使用？先看「自动制图并标价」",
+            bg=wui.SURFACE_ALT, fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 9),
+            anchor="w", justify="left", cursor="hand2")
+        self.help_lead_label.pack(side="left", fill="x", expand=True,
+                                  padx=(px(8), px(4)))
+        self.help_btn = wui.RoundedButton(
+            help_body, "查看使用说明", self._open_help_dialog, scale=s,
+            kind="primary", size="compact")
+        self.help_btn.pack(side="right")
+        for clickable in (self.help_bar, help_body, self.help_badge, self.help_lead_label):
+            try:
+                clickable.configure(cursor="hand2")
+            except tk.TclError:
+                pass
+            clickable.bind("<Button-1>", lambda _e: self._open_help_dialog(), add="+")
+        self.help_bar.refresh_height()
 
         # ---- Auto-craft & price: inline, collapsible section -----------------
         # This is part of the main window, not a Toplevel dialog.  The hero CTA
@@ -1921,6 +1952,279 @@ class WaystoneOverlayApp:
         y = max(0, min(y, max(0, screen_h - wh)))
         win.geometry(f"+{x}+{y}")
         _log("calibration guide opened")
+
+    # ---- first-use help ----------------------------------------------------
+    def _close_help_dialog(self) -> None:
+        win = self._help_window
+        self._help_window = None
+        self._help_canvas = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    def _open_help_dialog(self) -> None:
+        """Open the scrollable first-use guide with auto-crafting first."""
+        try:
+            existing = self._help_window
+            if existing is not None and existing.winfo_exists():
+                existing.deiconify()
+                existing.lift()
+                return
+        except tk.TclError:
+            self._help_window = None
+
+        s = self._ui_scale
+        px = lambda v: int(round(v * s))  # noqa: E731
+        hk = self.hotkey_bindings
+        win_w, panel_w = 660, 604
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        help_h = min(790, max(560, int(screen_h / s) - 70))
+        win = tk.Toplevel(self.root)
+        self._help_window = win
+        win.title("使用说明 — 换界石悬浮查价")
+        win.configure(bg=wui.BG)
+        win.resizable(False, False)
+        win.transient(self.root)
+        try:
+            win.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        win.protocol("WM_DELETE_WINDOW", self._close_help_dialog)
+        win.bind("<Escape>", lambda _e: self._close_help_dialog())
+        win.geometry(f"{px(win_w)}x{px(help_h)}")
+
+        body = tk.Frame(win, bg=wui.BG)
+        body.pack(fill="both", expand=True, padx=px(16), pady=px(12))
+        tk.Label(body, text="使用说明", bg=wui.BG, fg=wui.TEXT,
+                 font=(wui.FONT_UI, 15, "bold")).pack(anchor="w")
+        tk.Label(
+            body,
+            text="第一次使用？先看「自动制图并标价」：一次开始，逐张制作并自动查价。",
+            bg=wui.BG, fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 10),
+            anchor="w", justify="left", wraplength=px(panel_w - 2)).pack(
+                anchor="w", pady=(px(3), px(7)))
+
+        scroll_wrap = tk.Frame(body, bg=wui.BG)
+        scroll_wrap.pack(fill="both", expand=True)
+        help_canvas = tk.Canvas(
+            scroll_wrap, bg=wui.BG, highlightthickness=0, bd=0,
+            width=px(panel_w), height=px(520))
+        help_style = ttk.Style(win)
+        try:
+            help_style.theme_use("clam")
+        except tk.TclError:
+            pass
+        help_style.configure(
+            "Help.Vertical.TScrollbar", background=wui.SURFACE_ALT,
+            troughcolor=wui.BG, bordercolor=wui.BG, lightcolor=wui.SURFACE_ALT,
+            darkcolor=wui.SURFACE_ALT, arrowcolor=wui.MUTED, relief="flat",
+            borderwidth=0, arrowsize=max(9, px(9)))
+        help_scroll = ttk.Scrollbar(
+            scroll_wrap, orient="vertical", command=help_canvas.yview,
+            style="Help.Vertical.TScrollbar")
+        help_canvas.configure(yscrollcommand=help_scroll.set)
+        help_scroll.pack(side="right", fill="y")
+        help_canvas.pack(side="left", fill="both", expand=True)
+        self._help_canvas = help_canvas
+        help_inner = tk.Frame(help_canvas, bg=wui.BG)
+        help_canvas.create_window((0, 0), window=help_inner, anchor="nw",
+                                  width=px(panel_w))
+        help_inner.bind(
+            "<Configure>",
+            lambda _e: help_canvas.configure(scrollregion=help_canvas.bbox("all")))
+        win.bind("<MouseWheel>", lambda e: help_canvas.yview_scroll(
+            int(-1 * (e.delta / 120)), "units"))
+        win.bind("<Next>", lambda _e: help_canvas.yview_scroll(1, "pages"))
+        win.bind("<Prior>", lambda _e: help_canvas.yview_scroll(-1, "pages"))
+        win.bind("<Home>", lambda _e: help_canvas.yview_moveto(0.0))
+        win.bind("<End>", lambda _e: help_canvas.yview_moveto(1.0))
+
+        sections: list[dict[str, Any]] = [
+            {
+                "kicker": "推荐先看 · 最常用",
+                "title": "自动制图并标价：一次开始，逐张制作并自动标价",
+                "accent": True,
+                "blocks": [
+                    ("lead", "把一批普通、魔法或低词缀稀有换界石放进当前选取范围。程序逐张按规则使用通货；每张最后一步校验通过后，立刻本地预筛并提交查价，鼠标马上开始下一张。一次开始，不用每张手动复制或点通货。"),
+                    ("h", "第一次使用：只需先做这两件事"),
+                    ("p", f"1. 标定地图范围。在主窗口展开「背包批量扫描」，回游戏把鼠标指向格子边框交点（不要点图标中心）：{hk['start']} 定左上角起点，{hk['first_end']} 定第一列左下角，{hk['last_end']} 定最后一列右下角。格子没对齐就按 {hk['pitch']} 标间距，再点「预览格子」确认黄色十字位于每格中心；不会点可以先看「标定说明」的图示。"),
+                    ("p", f"2. 记录三种通货位置。把点金石、崇高石、瓦尔宝珠放在背包里的固定格子，鼠标分别指到它们按 {hk['orb_alchemy']} / {hk['orb_exalt']} / {hk['orb_vaal']}。范围、间距、完整背包预设和通货位置都会自动保存到本机，下次启动自动恢复，不需要重新标定。每次开始仍会读取槽位里的通货名；放错或为空会报错停止，不会点击。"),
+                    ("h", "怎么开始"),
+                    ("p", f"1. 点结果区右上角「自动制图并标价」或按 {hk['craft']}，在主窗口内展开同名栏。核对「当前选取范围」和三个通货格，第一次先勾选「高风险操作」确认，再点「开始制图并标价」。按提示切回游戏，游戏进入前台后自动开始（最多等 10 秒）。"),
+                    ("p", f"2. 开始后不要移动鼠标、不要切换窗口。进度显示在展开的栏内。要停止按 {hk['craft']} 或点「停止」：当前鼠标动作结束后停止，不会再点下一张；已经提交的查价仍会在后台继续更新。"),
+                    ("h", "配方与安全校验"),
+                    ("p", "• 普通 / 魔法图：点金石 → 崇高石 ×2 → 瓦尔宝珠。"),
+                    ("p", "• 稀有图，词缀数 n < 6：崇高石 ×(6−n) → 瓦尔宝珠；n = 6：直接瓦尔宝珠。"),
+                    ("p", "• 已腐化、非换界石、无法精确读到词缀数或不符合规则的图不会花通货。繁体中文客户端显示的「稀有度: 中」已按普通图处理。"),
+                    ("p", "每次使用通货后都会重新高级复制并校验状态：点金石后必须是 4 词稀有图、每次崇高石后词缀数必须 +1、最后瓦尔宝珠后必须读到腐化标记。复制失败或超时立即停止，不会补点第二次。最后一步通过后，立刻用最终属性本地预筛；命中候选才提交后台查价并生成价格牌，鼠标制图线程不等待查价。"),
+                    ("warn", "风险提醒：自动制图会真实消耗通货、改变物品，并可能违反 GGG 第三方工具政策导致封号。建议第一次先只放少量地图试跑，确认范围和三种通货位置。每次开始都要重新勾选风险确认。"),
+                    ("note", "价格牌是挂单参考（最低 10 条挂单的低端 25% 分位），不代表保证成交。候选多时 Trade2 限流会让查价在后台排队，不影响继续制图。"),
+                ],
+            },
+            {
+                "kicker": "只读功能",
+                "title": "只查价：背包批量扫描（不消耗通货）",
+                "accent": False,
+                "blocks": [
+                    ("lead", "用于扫描已有地图、不改变物品。每一格先做本地预筛，只有候选才发出 Trade2 请求。"),
+                    ("p", f"1. 点标题「背包批量扫描」展开。新增的「当前选取范围」会显示实际范围：只有完整的 5 行 × 12 列 = 60 格才显示“整个背包”；局部范围会显示列数、格数和末列行数。点「选择完整背包」可以一键恢复保存的完整范围。"),
+                    ("p", f"2. 没对齐时用 {hk['start']} / {hk['first_end']} / {hk['last_end']} 重标三点，或改格子间距后点「预览格子」检查。标定和完整背包预设会自动保存，下次启动自动恢复。"),
+                    ("p", f"3. 勾选扫描栏里的风险确认，点「开始扫描」或按 {hk['scan']}。程序逐格移动鼠标并发送 Ctrl+Alt+C：命中当前本地预筛（7/8/6 词补漏/自定义正则）才排队查价；未命中不发 Trade2 请求。"),
+                    ("p", f"4. 按 {hk['scan']} 或点「停止」结束扫描；按 {hk['clear']} 或点「清除」会停止并清掉全部悬浮牌。普通地图/魔法地图等若词缀数不在预筛范围中，可以到「换界石属性」栏切换 6/7/8 词开关，或用「预筛正则」。"),
+                ],
+            },
+            {
+                "kicker": "快速查一张",
+                "title": "单图查价：鼠标指向换界石按 Ctrl+C",
+                "accent": False,
+                "blocks": [
+                    ("lead", "鼠标指向一张换界石，在游戏里按 Ctrl+C。主窗口会显示建议挂单价；按 F8 可重查当前剪贴板。"),
+                    ("p", "鼠标所在格已经有扫描小牌时，聚焦该格按 Ctrl+Alt+C 会原地刷新那块小牌。主窗口下方同时显示最低、中位和样本数，方便你微调挂单价。"),
+                ],
+            },
+            {
+                "kicker": "范围与界面",
+                "title": "折叠栏、当前选取范围与保存规则",
+                "accent": False,
+                "blocks": [
+                    ("lead", "主窗口的「自动制图并标价」「换界石属性」「背包批量扫描」都是可折叠栏：点表头右侧的「展开/收起」。一次只展开一项，窗口会自动调整高度；启动时默认展开「背包批量扫描」。"),
+                    ("p", f"范围：按 {hk['start']} / {hk['first_end']} / {hk['last_end']} 标定后，「当前选取范围」会实时描述实际格数；只有完整 5 行 × 12 列 = 60 格时才显示“整个背包”。第一次得到完整范围会自动记住“完整背包”预设，之后即使改选局部，也能点「选择完整背包」一次恢复。"),
+                    ("p", "保存：当前范围、间距、完整背包预设和三种通货位置保存在本机，下次启动自动恢复；三种通货位置只需第一次标定。显示器分辨率或 Windows 显示缩放改变时旧坐标会失效并提示重标。只移动游戏窗口或改游戏内 UI 缩放无法自动识别，请先点「预览格子」确认。"),
+                    ("p", f"热键：默认 {hk['orb_alchemy']}/{hk['orb_exalt']}/{hk['orb_vaal']} 记录三种通货；{hk['craft']} 自动制图开始/停止；{hk['start']}/{hk['first_end']}/{hk['last_end']} 标范围；{hk['pitch']} 标间距；{hk['scan']} 批量扫描开始/停止；{hk['query']} 重查；{hk['clear']} 停止/清除。全部可在「设置」修改，按钮上的键位提示会同步更新。"),
+                ],
+            },
+            {
+                "kicker": "常见问题",
+                "title": "遇到情况先看这里",
+                "accent": False,
+                "blocks": [
+                    ("p", "• 地图被跳过、没花通货：看底部状态或日志的跳过原因；已腐化、非换界石、词缀数读不准或不符合配方的图会被安全跳过。普通图的「稀有度: 中」（繁体客户端）已经支持。"),
+                    ("p", "• 开始前报错：检查游戏是否在前台、三种通货是否放对并记录齐全、格子范围是否完整、风险确认是否勾选。通货位置自动恢复后仍会在每次开始时重新验证。"),
+                    ("p", "• 查价一直显示等待：Trade2 有搜索/取价限流，所有查价共用一个后台队列。等待是正常的，制图不会被查价阻塞；顶部登录后额度可能更高但不会免限流。"),
+                    ("p", "• 高风险确认、设置、登录等按钮的作用：它们都在主窗口可见。鼠标勾选风险框不会留下蓝框；按 Tab 键盘聚焦时仍会有焦点提示。"),
+                ],
+            },
+        ]
+
+        inner_w = panel_w - 32
+        # Leave a little extra room for high-DPI font-metric rounding.
+        wrap_width = px(inner_w - 44)
+        f_kicker = tkfont.Font(root=win, family=wui.FONT_UI, size=8, weight="bold")
+        f_title = tkfont.Font(root=win, family=wui.FONT_UI, size=12, weight="bold")
+        f_title_small = tkfont.Font(root=win, family=wui.FONT_UI, size=11, weight="bold")
+        f_head = tkfont.Font(root=win, family=wui.FONT_UI, size=10, weight="bold")
+        f_lead = tkfont.Font(root=win, family=wui.FONT_UI, size=10)
+        f_body = tkfont.Font(root=win, family=wui.FONT_UI, size=9)
+        f_note = tkfont.Font(root=win, family=wui.FONT_UI, size=8)
+        closing = set("，。；：、！？）】」》….,;:!?)")
+
+        def wrapped(text: str, font: tkfont.Font) -> str:
+            """Wrap at words/punctuation without splitting hotkeys like F11."""
+            tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9_./+×−-]*|[ \t]+|.", text)
+            lines: list[str] = []
+            current = ""
+            for token in tokens:
+                if token.isspace():
+                    if current and font.measure((current + token).rstrip()) <= wrap_width:
+                        current += token
+                    elif current:
+                        lines.append(current.rstrip())
+                        current = ""
+                    continue
+                trial = (current + token).rstrip()
+                if font.measure(trial) <= wrap_width:
+                    current += token
+                elif token[0] in closing and current:
+                    current += token  # hanging punctuation stays with its phrase
+                else:
+                    if current.strip():
+                        lines.append(current.rstrip())
+                    current = token
+            if current.strip():
+                lines.append(current.rstrip())
+            return "\n".join(lines)
+
+        for index, section in enumerate(sections):
+            accent = bool(section["accent"])
+            fill = wui.HERO if accent else wui.SURFACE
+            border = "#5B4D32" if accent else wui.BORDER
+            panel = wui.RoundedPanel(
+                help_inner, width=panel_w, scale=s, radius=14, fill=fill,
+                border=border, pad_x=16, pad_y=10)
+            panel.pack(fill="x", pady=(0, px(9)))
+            pbody = panel.body
+            tk.Label(pbody, text=wrapped(str(section["kicker"]), f_kicker), bg=fill,
+                     fg=wui.GOLD if accent else wui.BLUE,
+                     font=f_kicker, anchor="w", justify="left").pack(anchor="w")
+            title_font = f_title if accent else f_title_small
+            tk.Label(
+                pbody, text=wrapped(str(section["title"]), title_font), bg=fill,
+                fg=wui.TEXT if accent else wui.TEXT_SOFT,
+                font=title_font, anchor="w", justify="left").pack(
+                    anchor="w", pady=(px(2), 0))
+            for kind, text in section["blocks"]:
+                if text.startswith("• "):
+                    text = text[2:]
+                if kind == "h":
+                    tk.Label(pbody, text=wrapped(text, f_head), bg=fill,
+                             fg=wui.GOLD if accent else wui.BLUE,
+                             font=f_head, anchor="w", justify="left").pack(
+                                 anchor="w", pady=(px(7), px(1)))
+                elif kind == "lead":
+                    tk.Label(pbody, text=wrapped(text, f_lead), bg=fill,
+                             fg=wui.TEXT_SOFT, font=f_lead, anchor="w",
+                             justify="left").pack(
+                                 anchor="w", pady=(px(4), px(2)))
+                elif kind == "warn":
+                    tk.Label(pbody, text=wrapped(text, f_head), bg=fill,
+                             fg=wui.GOLD, font=f_head, anchor="w",
+                             justify="left").pack(
+                                 anchor="w", pady=(px(7), px(1)))
+                elif kind == "note":
+                    tk.Label(pbody, text=wrapped(text, f_note), bg=fill,
+                             fg=wui.MUTED, font=f_note, anchor="w",
+                             justify="left").pack(
+                                 anchor="w", pady=(px(3), 0))
+                else:
+                    tk.Label(pbody, text=wrapped(text, f_body), bg=fill,
+                             fg=wui.TEXT_SOFT, font=f_body, anchor="w",
+                             justify="left").pack(
+                                 anchor="w", pady=(px(2), 0))
+            panel.refresh_height()
+
+        footer = tk.Frame(body, bg=wui.BG)
+        footer.pack(fill="x", pady=(px(7), 0))
+
+        def use_craft() -> None:
+            self._close_help_dialog()
+            self._open_craft_section()
+
+        self._help_craft_btn = wui.RoundedButton(
+            footer, "打开自动制图并标价", use_craft, scale=s, kind="primary")
+        self._help_craft_btn.pack(side="left")
+        self._help_close_btn = wui.RoundedButton(
+            footer, "关闭", self._close_help_dialog, scale=s, kind="secondary",
+            size="compact")
+        self._help_close_btn.pack(side="right")
+        tk.Label(footer, text="滚轮 / PageUp / PageDown 可查看更多",
+                 bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 8)).pack(
+                     side="right", padx=(px(4), px(8)))
+
+        win.update_idletasks()
+        help_canvas.configure(scrollregion=help_canvas.bbox("all"))
+        help_canvas.yview_moveto(0.0)
+        x = self.root.winfo_rootx() + self.root.winfo_width() + px(12)
+        y = self.root.winfo_rooty()
+        ww, wh = px(win_w), px(help_h)
+        if x + ww > screen_w - 12:
+            x = max(12, (screen_w - ww) // 2)
+        if y + wh > screen_h - 12:
+            y = max(12, screen_h - wh - 40)
+        win.geometry(f"+{int(x)}+{int(y)}")
+        _log("help opened")
 
     # ---- backpack batch scanning -------------------------------------------
     def _save_calibration(self) -> bool:
