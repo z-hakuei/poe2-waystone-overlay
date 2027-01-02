@@ -16,6 +16,7 @@ from __future__ import annotations
 import ctypes
 import datetime
 import base64
+import math
 import os
 import queue
 import re
@@ -52,6 +53,7 @@ FULL_BACKPACK_ROWS = 5
 FULL_BACKPACK_COLS = 12
 CACHE_TTL = 300.0
 POLL_MS = 160
+_LOOKUP_WAIT_SECONDS = re.compile(r"(?:约|等待)\s*(\d+)\s*秒")
 
 
 def _log(message: str) -> None:
@@ -799,6 +801,10 @@ class WaystoneOverlayApp:
         self.root = root
         self.cache: dict[tuple, tuple[float, wa.PriceLookupResult]] = {}
         self.active_lookups: dict[int, Any] = {}
+        # Persistent description of a rate-limit / quota wait affecting the
+        # background lookup queue (rid, until monotonic, kind, source text).
+        self._lookup_wait: dict[str, Any] | None = None
+        self._lookup_wait_last_text = ""
         self.next_rid = 0
         self.last_result: wa.PriceLookupResult | None = None
         self.last_clip_seq = clipboard_sequence()
@@ -2310,7 +2316,10 @@ class WaystoneOverlayApp:
     def _sync_result_style(self, *_args: Any) -> None:
         try:
             text = self.result_var.get()
-            if "查价中" in text:
+            if text.startswith("查价等待中"):
+                eyebrow, eyebrow_fg = "查询排队 · 等待服务器限流冷却", wui.WARNING
+                big_fg, big_font, detail_fg = wui.WARNING, (wui.FONT_UI, 24, "bold"), wui.WARNING_TEXT
+            elif "查价中" in text:
                 eyebrow, eyebrow_fg = "正在查询 · 官方 Trade2", wui.BLUE
                 big_fg, big_font, detail_fg = wui.BLUE, (wui.FONT_UI, 24, "bold"), wui.MUTED
             elif "失败" in text:
@@ -2552,6 +2561,69 @@ class WaystoneOverlayApp:
                 r(st.monster_effectiveness), r(st.item_rarity),
                 r(st.drop_chance), r(st.monster_rarity), mod_filter)
 
+    def _remember_lookup_wait(self, rid: int, message: str) -> bool:
+        """Keep the real throttle message alive even after other lookups queue."""
+        match = _LOOKUP_WAIT_SECONDS.search(message)
+        if match is None:
+            return False
+        seconds = max(0, int(match.group(1)))
+        cooldown = any(word in message for word in ("429", "冷却", "已暂停排队"))
+        base = message
+        if not cooldown:
+            base = re.sub(r"[，,]?\s*约\s*\d+\s*秒后继续[…\.。]*\s*$", "", message).rstrip()
+        self._lookup_wait = {
+            "rid": int(rid),
+            "until": time.monotonic() + seconds,
+            "kind": "cooldown" if cooldown else "quota",
+            "message": message,
+            "base": base,
+        }
+        self._lookup_wait_last_text = ""
+        return True
+
+    def _clear_lookup_wait(self) -> None:
+        self._lookup_wait = None
+        self._lookup_wait_last_text = ""
+
+    def _lookup_wait_text(self, wait: dict[str, Any], remaining: int) -> str:
+        queued = len(self.active_lookups)
+        suffix = f"队列还有 {queued} 张候选待查。"
+        if wait.get("kind") == "cooldown":
+            if remaining <= 0:
+                return "服务器限流（HTTP 429）：冷却时间已到，正在自动重试搜索；" + suffix
+            retry_at = (datetime.datetime.now()
+                        + datetime.timedelta(seconds=remaining)).strftime("%H:%M:%S")
+            return (f"服务器限流（HTTP 429）：约还需 {remaining} 秒自动重试搜索"
+                    f"（预计 {retry_at}）；" + suffix)
+        base = str(wait.get("base") or "搜索配额等待")
+        if remaining <= 0:
+            return base + "；正在继续搜索；" + suffix
+        return base + f"；约还需 {remaining} 秒；" + suffix
+
+    def _render_lookup_wait(self, *, force: bool = False) -> bool:
+        wait = self._lookup_wait
+        if wait is None:
+            return False
+        remaining = max(0, math.ceil(float(wait["until"]) - time.monotonic()))
+        text = self._lookup_wait_text(wait, remaining)
+        if (not force and self.result_var.get() == "查价等待中…"
+                and text == self._lookup_wait_last_text):
+            return True
+        self._lookup_wait_last_text = text
+        self.result_var.set("查价等待中…")
+        self.result_detail_var.set(text[:400])
+        return True
+
+    def _show_lookup_wait_after_craft(self) -> None:
+        """On pack end keep showing a persistent queue/throttle status."""
+        if self._render_lookup_wait(force=True):
+            return
+        queued = len(self.active_lookups)
+        if queued > 0:
+            self.result_var.set("查价中…")
+            self.result_detail_var.set(
+                f"本包已制完；仍有 {queued} 张候选在排队/查价，价格会逐张更新。")
+
     def _submit_or_cached(self, stats: wa.WaystoneStats, marker: Any, *,
                           force: bool = False, source: str = "",
                           job_extra: dict[str, Any] | None = None) -> tuple[str, Any] | None:
@@ -2572,10 +2644,11 @@ class WaystoneOverlayApp:
             except Exception as exc:
                 _log(f"history write failed: {exc}")
             return ("cached", res)
-        self.result_var.set("查价中…")
-        self.result_detail_var.set(
-            "地图等级精确、其余最小值筛选 · "
-            f"已排队（待查 {len(self.active_lookups) + 1} 个）")
+        if self._lookup_wait is None:
+            self.result_var.set("查价中…")
+            self.result_detail_var.set(
+                "地图等级精确、其余最小值筛选 · "
+                f"已排队（待查 {len(self.active_lookups) + 1} 个）")
         self.status_var.set(f"{source}：正在查价…")
         self.next_rid += 1
         rid = self.next_rid
@@ -2583,6 +2656,10 @@ class WaystoneOverlayApp:
         self.active_jobs[rid] = {"stats": stats, "source": source, "mod_filter": mod_filter}
         if job_extra:
             self.active_jobs[rid].update(job_extra)
+        if self._lookup_wait is not None:
+            # Continue showing why the queue is paused instead of replacing it
+            # with generic "已排队" for every next map in the pack.
+            self._render_lookup_wait(force=True)
         _log(f"lookup submitted rid={rid} source={source!r} "
              f"tier={stats.tier} mods={stats.mod_count} pack={stats.pack_size} "
              f"eff={stats.monster_effectiveness} iir={stats.item_rarity} "
@@ -3942,8 +4019,11 @@ class WaystoneOverlayApp:
                     marker = self.active_lookups.get(rid)
                     if marker is not None and marker.alive:
                         marker.set_pending()
-                    self.result_var.set("查价中…")
-                    self.result_detail_var.set(msg[:200])
+                    if self._remember_lookup_wait(rid, msg):
+                        self._render_lookup_wait(force=True)
+                    else:
+                        self.result_var.set("查价中…")
+                        self.result_detail_var.set(msg[:200])
                     self.status_var.set(msg[:160])
                     continue
                 if kind == "progress":
@@ -3951,12 +4031,23 @@ class WaystoneOverlayApp:
                         continue
                     msg = str(payload)
                     _log(f"lookup progress rid={rid}: {msg}")
+                    if self._remember_lookup_wait(rid, msg):
+                        self._render_lookup_wait(force=True)
+                        continue
+                    if (self._lookup_wait is not None
+                            and int(self._lookup_wait.get("rid", -1)) == rid):
+                        # Current lookup has resumed normal progress; the
+                        # persistent waiting state is over for this job.
+                        self._clear_lookup_wait()
                     self.result_var.set("查价中…")
                     self.result_detail_var.set(msg[:200])
                     self.status_var.set(msg[:160])
                     continue
                 marker = self.active_lookups.pop(rid, None)
                 job = self.active_jobs.pop(rid, None) or {}
+                if (self._lookup_wait is not None
+                        and int(self._lookup_wait.get("rid", -1)) == rid):
+                    self._clear_lookup_wait()
                 if kind == "ok":
                     res: wa.PriceLookupResult = payload
                     _log(f"lookup done rid={rid} mode={res.mode} total={res.total} "
@@ -3997,6 +4088,10 @@ class WaystoneOverlayApp:
         except Exception as exc:
             self.status_var.set(f"处理结果出错：{exc}")
         finally:
+            if self._lookup_wait is not None:
+                # No new worker events arrive during a cooldown/limit sleep;
+                # refresh the countdown here (the drain loop is already 120ms).
+                self._render_lookup_wait()
             self.root.after(120, self._drain_results)
 
     def _show_result(self, res: wa.PriceLookupResult) -> None:
@@ -4077,6 +4172,7 @@ class WaystoneOverlayApp:
         self._clear_tier_highlights()
         self.active_lookups.clear()
         self.active_jobs.clear()
+        self._clear_lookup_wait()
         self.scan_progress_var.set("")
         if was_scanning:
             self.scan_status_var.set("扫描已停止，全部悬浮标记已清除。")
@@ -4347,6 +4443,7 @@ class WaystoneOverlayApp:
                         "它们仍会继续查价。")
         self.craft_status_var.set(message)
         self.status_var.set(message[:180])
+        self._show_lookup_wait_after_craft()
         _log(f"craft done outcome={event.outcome} identified={event.identified} "
              f"crafted={event.crafted} actions={event.actions} "
              f"candidates={self.scan_candidate_count} filtered={self.scan_filtered_count} "

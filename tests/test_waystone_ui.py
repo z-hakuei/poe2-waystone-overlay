@@ -10,6 +10,7 @@ import json
 import queue
 import shutil
 import sys
+import time
 import tkinter as tk
 import unittest
 from pathlib import Path
@@ -1654,6 +1655,112 @@ class RedesignedUiTests(unittest.TestCase):
             app.profit.save()
             app.status_var.set("就绪")
             app._set_expanded_section(saved_expanded, refit=True)
+            root.update()
+
+    def test_after_pack_finish_server_wait_stays_visible_and_counts_down(self) -> None:
+        root, app = self.root, self.app
+        saved_lookups = app.active_lookups
+        saved_jobs = app.active_jobs
+        saved_next = app.next_rid
+        saved_cache = dict(app.cache)
+        saved_result = app.result_var.get()
+        saved_detail = app.result_detail_var.get()
+        saved_status = app.status_var.get()
+        saved_craft_status = app.craft_status_var.get()
+        saved_badge = app._craft_outcome_badge
+        saved_active = app.craft_active
+        saved_runner = app.craft_runner
+        saved_profit_run = app._profit_run
+        saved_clip = app.last_clip_seq
+        try:
+            app.active_lookups = {91001: None, 91002: None, 91003: None}
+            app.active_jobs = {rid: {} for rid in app.active_lookups}
+            app.cache.clear()
+            app._clear_lookup_wait()
+            app.worker.results.put((
+                "limit", 91001,
+                "Trade2 搜索限流中（HTTP 429）：服务器要求等待约 3598 秒，已暂停排队，稍后自动重试。"))
+            app.worker.results.put((
+                "progress", 91001, "限流冷却：约 3598 秒后自动重试搜索…"))
+            app._drain_results()
+            root.update()
+            self.assertEqual(app.result_var.get(), "查价等待中…")
+            self.assertIn("HTTP 429", app.result_detail_var.get())
+            self.assertIn("3598 秒", app.result_detail_var.get())
+            self.assertIn("预计", app.result_detail_var.get())
+            self.assertIn("队列还有 3 张候选待查", app.result_detail_var.get())
+            self.assertIn("等待服务器限流冷却", app.result_state_lbl.cget("text"))
+            self.assertEqual(app.result_label.cget("fg"), wui.WARNING)
+
+            # Queuing the next maps must not replace the waiting explanation
+            # with the old generic “已排队（待查 N 个）”.
+            stats = wa.parse_waystone_text(
+                (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8"))
+            with mock.patch.object(app.worker, "submit") as submit:
+                app._submit_or_cached(stats, None, source="制图第 4 格")
+                submit.assert_called_once()
+            root.update()
+            self.assertEqual(app.result_var.get(), "查价等待中…")
+            self.assertIn("HTTP 429", app.result_detail_var.get())
+            self.assertIn("队列还有 4 张候选待查", app.result_detail_var.get())
+            self.assertNotIn("已排队", app.result_detail_var.get())
+
+            # Finish the pack: the lookup wait still owns the main hero even
+            # though the pack's own completion status is shown below.
+            app._profit_run = None
+            app._finish_craft(wc.CraftFinished(
+                outcome="finished",
+                message="自动制图完成：识别 4 张，完成 4 张。",
+                identified=4, crafted=4, skipped=0,
+                actions={"alchemy": 1, "exalt": 2, "vaal": 4}))
+            root.update()
+            self.assertFalse(app.craft_active)
+            self.assertEqual(app.result_var.get(), "查价等待中…")
+            self.assertIn("HTTP 429", app.result_detail_var.get())
+            self.assertIn("服务器", app.result_detail_var.get())
+            self.assertIn("3598 秒", app.result_detail_var.get())
+            self.assertIn("队列还有 4 张候选待查", app.result_detail_var.get())
+            self.assertIn("预计", app.result_detail_var.get())
+            self.assertIn("自动制图完成", app.craft_status_var.get())
+
+            # The countdown is refreshed from the stored deadline and still
+            # names the server throttle + exact queue size.
+            app._lookup_wait["until"] = time.monotonic() + 120.2
+            app._render_lookup_wait(force=True)
+            self.assertIn("约还需 121 秒", app.result_detail_var.get())
+            self.assertIn("队列还有 4 张候选待查", app.result_detail_var.get())
+
+            # When the worker resumes with ordinary progress, the wait state
+            # clears and normal in-flight display returns.
+            app.worker.results.put(("progress", 91001, "正在发送搜索请求…"))
+            app._drain_results()
+            root.update()
+            self.assertIsNone(app._lookup_wait)
+            self.assertEqual(app.result_var.get(), "查价中…")
+            self.assertEqual(app.result_detail_var.get(), "正在发送搜索请求…")
+        finally:
+            while True:
+                try:
+                    app.worker.results.get_nowait()
+                except queue.Empty:
+                    break
+            app.active_lookups = saved_lookups
+            app.active_jobs = saved_jobs
+            app.next_rid = saved_next
+            app.cache.clear()
+            app.cache.update(saved_cache)
+            app._clear_lookup_wait()
+            app.craft_active = saved_active
+            app.craft_runner = saved_runner
+            app._profit_run = saved_profit_run
+            app._craft_outcome_badge = saved_badge
+            app.last_clip_seq = saved_clip
+            app.result_var.set(saved_result)
+            app.result_detail_var.set(saved_detail)
+            app.status_var.set(saved_status)
+            app.craft_status_var.set(saved_craft_status)
+            app._sync_craft_controls()
+            app._sync_craft_progress()
             root.update()
 
     def test_prefilter_controls_and_candidate_only_history(self) -> None:
