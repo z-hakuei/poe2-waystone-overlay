@@ -637,10 +637,8 @@ class WaystoneOverlayApp:
         # Auto-crafting: same map grid, plus three fixed currency-slot positions.
         self.craft_active = False
         self.craft_runner: wc.CraftRunner | None = None
-        self._craft_window: tk.Toplevel | None = None
-        self._craft_window_withdrawn = False
-        self._craft_close_pending = False
         self._craft_pitch: float | None = None
+        self._expanded_section: str | None = None
         self.craft_orbs: dict[str, tuple[int, int] | None] = {
             orb: None for orb in wc.ORB_KEYS}
         self.craft_position_vars: dict[str, tk.StringVar] = {
@@ -648,6 +646,7 @@ class WaystoneOverlayApp:
         self.craft_status_var = tk.StringVar(
             value="自动制图尚未开始：先记录三种通货位置。")
         self.craft_progress_var = tk.StringVar(value="")
+        self._craft_outcome_badge: tuple[str, str] | None = None
         self.craft_confirm_var = tk.BooleanVar(value=False)
         self.craft_region_var = tk.StringVar(
             value=f"当前选取范围：{self.scan_selection_var.get()}")
@@ -787,7 +786,7 @@ class WaystoneOverlayApp:
         # High-frequency workflow: the one dominant action lives in the hero,
         # not among the utility commands/settings.
         self.craft_btn = wui.RoundedButton(
-            hero_top, "自动制图并标价", self._open_craft_dialog, scale=s,
+            hero_top, "自动制图并标价", self._open_craft_section, scale=s,
             kind="primary", hint=self.hotkey_bindings["craft"])
         self.craft_btn.pack(side="right", anchor="e")
         self.result_var = tk.StringVar(value="等待查价")
@@ -826,22 +825,170 @@ class WaystoneOverlayApp:
                                             scale=s, kind="primary")
         self.trade_btn.pack(side="right")
 
+        # ---- Auto-craft & price: inline, collapsible section -----------------
+        # This is part of the main window, not a Toplevel dialog.  The hero CTA
+        # expands it; only one section is open at a time to keep the window
+        # compact at every supported display scale.
+        craft_inner = content_w - 32
+        self.craft_panel = wui.RoundedPanel(
+            r, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
+            border=wui.BORDER, pad_x=16, pad_y=8)
+        self.craft_panel.pack(fill="x", padx=px(outer), pady=(px(4), 0))
+        cbody = self.craft_panel.body
+        craft_head = tk.Frame(cbody, bg=wui.SURFACE)
+        craft_head.pack(fill="x")
+        tk.Label(craft_head, text="自动制图并标价", bg=wui.SURFACE, fg=wui.TEXT_SOFT,
+                 font=(wui.FONT_UI, 11, "bold")).pack(side="left")
+        self.craft_toggle_btn = wui.RoundedButton(
+            craft_head, "展开", lambda: self._toggle_section("craft"), scale=s,
+            kind="secondary", size="compact")
+        self.craft_toggle_btn.pack(side="right")
+        self.craft_section_badge = wui.PillLabel(
+            craft_head, "待设置", scale=s, kind="neutral", height=22,
+            pad_x=8, font_size=8, bold=True)
+        self.craft_section_badge.pack(side="right", padx=(0, px(6)))
+        self.craft_content = tk.Frame(cbody, bg=wui.SURFACE)
+        self.craft_content.pack(fill="x")
+        cc = self.craft_content
+        tk.Label(
+            cc, text="逐张自动制图；每张完成立即预筛并查价标价。制图会真实消耗通货。",
+            bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w",
+            justify="left", wraplength=px(craft_inner - 2)).pack(
+                anchor="w", pady=(px(6), 0))
+
+        rules_panel = wui.RoundedPanel(
+            cc, width=craft_inner, scale=s, radius=10, fill=wui.SURFACE_ALT,
+            border="#283A50", pad_x=12, pad_y=6)
+        rules_panel.pack(fill="x", pady=(px(6), 0))
+        rb = rules_panel.body
+        tk.Label(rb, text="制作规则", bg=wui.SURFACE_ALT, fg=wui.TEXT_SOFT,
+                 font=(wui.FONT_UI, 9, "bold")).pack(anchor="w")
+        for text in (
+            "普通 / 魔法：点金石 → 崇高石 ×2 → 瓦尔宝珠",
+            "稀有（n < 6）：崇高石 ×(6−n) → 瓦尔宝珠",
+            "稀有（n = 6）：直接瓦尔宝珠",
+        ):
+            tk.Label(rb, text=text, bg=wui.SURFACE_ALT, fg=wui.TEXT_SOFT,
+                     font=(wui.FONT_UI, 9), anchor="w").pack(anchor="w", pady=(px(1), 0))
+        tk.Label(
+            rb,
+            text="已腐化跳过；稀有度读取 Rarity / 稀有度（0/1 词的稀有图仍按稀有处理），不靠词缀数判断。",
+            bg=wui.SURFACE_ALT, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
+            justify="left", wraplength=px(craft_inner - 34)).pack(
+                anchor="w", pady=(px(4), 0))
+        tk.Label(
+            rb,
+            text="标价：每张完成后立刻送本地预筛并排队查价（只查命中候选）；只查价仍用「开始扫描」。",
+            bg=wui.SURFACE_ALT, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
+            justify="left", wraplength=px(craft_inner - 34)).pack(
+                anchor="w", pady=(px(2), 0))
+        rules_panel.refresh_height()
+
+        slot_head = tk.Frame(cc, bg=wui.SURFACE)
+        slot_head.pack(fill="x", pady=(px(7), px(4)))
+        tk.Label(slot_head, text="通货格子", bg=wui.SURFACE, fg=wui.TEXT_SOFT,
+                 font=(wui.FONT_UI, 10, "bold")).pack(side="left")
+        tk.Label(slot_head, text="指向通货按对应热键记录", bg=wui.SURFACE,
+                 fg=wui.MUTED, font=(wui.FONT_UI, 9)).pack(side="right")
+        slot_row = tk.Frame(cc, bg=wui.SURFACE)
+        slot_row.pack(fill="x")
+        slot_gap = 6
+        slot_w = (craft_inner - 2 * slot_gap) / 3.0
+        self.craft_slot_pills: dict[str, wui.PillLabel] = {}
+        for index, orb in enumerate(wc.ORB_KEYS):
+            card = wui.RoundedPanel(
+                slot_row, width=slot_w, scale=s, radius=10, fill=wui.SURFACE_ALT,
+                border="#283A50", pad_x=10, pad_y=6)
+            if index:
+                card.pack(side="left", padx=(px(slot_gap), 0))
+            else:
+                card.pack(side="left")
+            cb = card.body
+            tk.Label(cb, text=wc.ORB_LABELS[orb], bg=wui.SURFACE_ALT, fg=wui.TEXT_SOFT,
+                     font=(wui.FONT_UI, 9, "bold")).pack(anchor="w")
+            value_row = tk.Frame(cb, bg=wui.SURFACE_ALT)
+            value_row.pack(fill="x", pady=(px(2), 0))
+            pill = wui.PillLabel(
+                value_row, self.hotkey_bindings["orb_" + orb], scale=s, kind="key",
+                height=20, pad_x=6, font_size=8, bold=True)
+            pill.pack(side="right")
+            self.craft_slot_pills[orb] = pill
+            tk.Label(value_row, textvariable=self.craft_position_vars[orb],
+                     bg=wui.SURFACE_ALT, fg=wui.FAINT, anchor="w",
+                     font=(wui.FONT_MONO, 9, "bold")).pack(
+                         side="left", fill="x", expand=True)
+            card.refresh_height()
+
+        tk.Label(cc, textvariable=self.craft_region_var, bg=wui.SURFACE,
+                 fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w",
+                 justify="left", wraplength=px(craft_inner - 2)).pack(
+                     anchor="w", pady=(px(6), 0))
+
+        risk = wui.RoundedPanel(
+            cc, width=craft_inner, scale=s, radius=10, fill=wui.WARNING_BG,
+            border=wui.WARNING_BORDER, pad_x=12, pad_y=6)
+        risk.pack(fill="x", pady=(px(6), 0))
+        rr = risk.body
+        self.craft_confirm_cb = wui.CheckRow(
+            rr, self.craft_confirm_var,
+            "高风险操作 · 自动移动鼠标、点击并消耗通货。\n"
+            "每张制好立即送预筛；可能导致封号或物品变化。\n"
+            "每次开始前需勾选，表示你已知晓并同意承担风险。",
+            command=self._on_craft_confirm_changed, scale=s, font_size=9,
+            fg=wui.WARNING_TEXT, accent=wui.WARNING, check_fg="#25190F")
+        self.craft_confirm_cb.pack(anchor="w")
+        risk.refresh_height()
+
+        craft_actions = tk.Frame(cc, bg=wui.SURFACE)
+        craft_actions.pack(fill="x", pady=(px(6), 0))
+        self.craft_start_btn = wui.RoundedButton(
+            craft_actions, "开始制图并标价", self._start_craft_from_button,
+            scale=s, kind="primary", hint=self.hotkey_bindings["craft"])
+        self.craft_start_btn.pack(side="left")
+        self.craft_stop_btn = wui.RoundedButton(
+            craft_actions, "停止", self.stop_craft, scale=s, kind="primary")
+        self.craft_stop_btn.pack(side="left", padx=(px(6), 0))
+        self.craft_progress_badge = wui.PillLabel(
+            craft_actions, "", scale=s, kind="accent", height=22, pad_x=8,
+            font_size=8, bold=True)
+        self.craft_progress_badge.pack(side="right")
+        self.craft_progress_var.trace_add("write", self._sync_craft_progress)
+        self.craft_status_label = tk.Label(
+            cc, textvariable=self.craft_status_var, bg=wui.SURFACE,
+            fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 9), anchor="w",
+            justify="left", wraplength=px(craft_inner - 2))
+        self.craft_status_label.pack(fill="x", pady=(px(5), 0))
+        tk.Label(
+            cc, text="坐标与通货位置自动保存，下次启动恢复。开始会清旧价格牌，每张制好立即标价。",
+            bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
+            justify="left", wraplength=px(craft_inner - 2)).pack(
+                anchor="w", pady=(px(3), 0))
+        self.craft_panel.refresh_height()
+
         # ---- Parsed attributes: one quiet surface, compact typographic grid --
         stats = wui.RoundedPanel(r, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
                                  border=wui.BORDER, pad_x=16, pad_y=8)
         stats.pack(fill="x", padx=px(outer), pady=(px(4), 0))
+        self.stats_panel = stats
         sb = stats.body
         stats_head = tk.Frame(sb, bg=wui.SURFACE)
         stats_head.pack(fill="x")
         tk.Label(stats_head, text="换界石属性", bg=wui.SURFACE, fg=wui.TEXT_SOFT,
                  font=(wui.FONT_UI, 10, "bold")).pack(side="left")
+        self.stats_toggle_btn = wui.RoundedButton(
+            stats_head, "展开", lambda: self._toggle_section("stats"), scale=s,
+            kind="secondary", size="compact")
+        self.stats_toggle_btn.pack(side="right")
         self.mod_note = tk.StringVar(value="")
         self.mod_note_label = tk.Label(stats_head, textvariable=self.mod_note,
                                        bg=wui.SURFACE, fg=wui.WARNING,
                                        font=(wui.FONT_UI, 8))
-        self.mod_note_label.pack(side="right")
-        filter_row = tk.Frame(sb, bg=wui.SURFACE)
-        filter_row.pack(fill="x", pady=(px(2), 0))
+        self.mod_note_label.pack(side="right", padx=(0, px(6)))
+        self.stats_content = tk.Frame(sb, bg=wui.SURFACE)
+        self.stats_content.pack(fill="x")
+        sc = self.stats_content
+        filter_row = tk.Frame(sc, bg=wui.SURFACE)
+        filter_row.pack(fill="x", pady=(px(6), 0))
         tk.Label(filter_row, text="本地预筛", bg=wui.SURFACE, fg=wui.MUTED,
                  font=(wui.FONT_UI, 9)).pack(side="left")
         self.prefilter_buttons: dict[int, wui.RoundedButton] = {}
@@ -858,8 +1005,8 @@ class WaystoneOverlayApp:
             filter_row, "预筛正则", self._open_prefilter_regex_dialog, scale=s,
             kind="primary", size="compact")
         self.prefilter_regex_btn.pack(side="left", padx=(px(6), 0))
-        wui.hairline(sb, wui.BORDER, s).pack(fill="x", pady=(px(2), px(4)))
-        metrics = tk.Frame(sb, bg=wui.SURFACE)
+        wui.hairline(sc, wui.BORDER, s).pack(fill="x", pady=(px(2), px(4)))
+        metrics = tk.Frame(sc, bg=wui.SURFACE)
         metrics.pack(fill="x")
         for col in range(4):
             metrics.columnconfigure(col, weight=1, uniform="metric")
@@ -901,18 +1048,30 @@ class WaystoneOverlayApp:
         tk.Label(scan_title, text="背包批量扫描", bg=wui.SURFACE, fg=wui.TEXT_SOFT,
                  font=(wui.FONT_UI, 11, "bold")).pack(anchor="w")
         self.scan_hotkey_hint_var = tk.StringVar(value=self._scan_hotkey_hint())
-        tk.Label(scan_title, textvariable=self.scan_hotkey_hint_var, bg=wui.SURFACE,
-                 fg=wui.MUTED, font=(wui.FONT_UI, 9)).pack(anchor="w", pady=(px(2), 0))
+        self.scan_toggle_btn = wui.RoundedButton(
+            scan_head, "展开", lambda: self._toggle_section("scan"), scale=s,
+            kind="secondary", size="compact")
+        self.scan_toggle_btn.pack(side="right")
         self.scan_badge = wui.PillLabel(scan_head, "未开始", scale=s, kind="neutral",
                                         height=22, pad_x=8, font_size=8)
         self.scan_badge.pack(side="right", anchor="e", padx=(0, px(6)))
-        self.scan_guide_btn = wui.RoundedButton(
-            scan_head, "标定说明", self._open_calibration_guide, scale=s,
-            kind="primary", size="compact")
-        self.scan_guide_btn.pack(side="right", anchor="e", padx=(0, px(6)))
-
         inner_w = content_w - 32
-        scope_row = tk.Frame(scan_body, bg=wui.SURFACE)
+        self.scan_content = tk.Frame(scan_body, bg=wui.SURFACE)
+        self.scan_content.pack(fill="x")
+        scan_content = self.scan_content
+        hint_row = tk.Frame(scan_content, bg=wui.SURFACE)
+        hint_row.pack(fill="x", pady=(px(8), 0))
+        self.scan_hotkey_hint_label = tk.Label(
+            hint_row, textvariable=self.scan_hotkey_hint_var, bg=wui.SURFACE,
+            fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w", justify="left",
+            wraplength=px(inner_w - 78))
+        self.scan_hotkey_hint_label.pack(side="left", fill="x", expand=True)
+        self.scan_guide_btn = wui.RoundedButton(
+            hint_row, "标定说明", self._open_calibration_guide, scale=s,
+            kind="primary", size="compact")
+        self.scan_guide_btn.pack(side="right", anchor="e", padx=(px(6), 0))
+
+        scope_row = tk.Frame(scan_content, bg=wui.SURFACE)
         scope_row.pack(fill="x", pady=(px(6), 0))
         self.full_backpack_btn = wui.RoundedButton(
             scope_row, "选择完整背包", self._select_full_backpack, scale=s,
@@ -928,7 +1087,7 @@ class WaystoneOverlayApp:
         self.scan_selection_label.pack(side="left", fill="x", expand=True,
                                        padx=(px(8), px(6)))
 
-        self.scan_details = tk.Frame(scan_body, bg=wui.SURFACE)
+        self.scan_details = tk.Frame(scan_content, bg=wui.SURFACE)
         details = self.scan_details
         details.pack(fill="x", pady=(px(8), 0))
         wui.hairline(details, wui.BORDER, s).pack(fill="x", pady=(0, px(6)))
@@ -1053,6 +1212,19 @@ class WaystoneOverlayApp:
             wraplength=int(round((content_w - 22) * s)))
         self.status_label.pack(side="left", fill="x", expand=True)
 
+        self._section_contents = {
+            "craft": self.craft_content, "stats": self.stats_content,
+            "scan": self.scan_content}
+        self._section_panels = {
+            "craft": self.craft_panel, "stats": self.stats_panel,
+            "scan": self.scan_panel}
+        self._section_toggles = {
+            "craft": self.craft_toggle_btn, "stats": self.stats_toggle_btn,
+            "scan": self.scan_toggle_btn}
+        self._set_expanded_section("scan", refit=False)
+        self._sync_craft_controls()
+        self._sync_craft_progress()
+
         # Style/state reactions are traces so every existing setter stays valid.
         self.result_var.trace_add("write", self._sync_result_style)
         self.status_var.trace_add("write", self._sync_status_style)
@@ -1078,6 +1250,57 @@ class WaystoneOverlayApp:
         self._fit_window_to_content(allow_shrink=True)
         _log(f"ui requested {r.winfo_width()}x{r.winfo_height()} scale={s:.2f}")
         self._install_window_fit_traces()
+
+    def _sync_section_toggles(self) -> None:
+        for name, button in self._section_toggles.items():
+            try:
+                button.set_text("收起" if self._expanded_section == name else "展开")
+            except (AttributeError, tk.TclError):
+                pass
+
+    def _set_expanded_section(self, section: str | None, *, refit: bool = True) -> None:
+        """Open one collapsible main-window section, collapsing the others."""
+        if section is not None and section not in self._section_contents:
+            return
+        self._expanded_section = section
+        for name, content in self._section_contents.items():
+            if name == section:
+                if not content.winfo_manager():
+                    content.pack(fill="x")
+            else:
+                content.pack_forget()
+        for panel in self._section_panels.values():
+            panel.refresh_height()
+        self._sync_section_toggles()
+        if refit:
+            self.root.update_idletasks()
+            self._fit_window_to_content(allow_shrink=True)
+
+    def _toggle_section(self, section: str) -> None:
+        self._set_expanded_section(None if self._expanded_section == section else section)
+
+    def _show_section(self, section: str) -> None:
+        if self._expanded_section != section:
+            self._set_expanded_section(section)
+
+    def _open_craft_section(self) -> None:
+        """Hero CTA: reveal the inline auto-craft controls (never a popup)."""
+        self._show_section("craft")
+
+    def _sync_craft_progress(self, *_args: Any) -> None:
+        try:
+            text = self.craft_progress_var.get().strip()
+            if text:
+                progress_kind = ("accent" if self.craft_active
+                                 else (self._craft_outcome_badge[1]
+                                       if self._craft_outcome_badge is not None else "success"))
+                self.craft_progress_badge.set(text, progress_kind)
+                if not self.craft_progress_badge.winfo_manager():
+                    self.craft_progress_badge.pack(side="right")
+            elif self.craft_progress_badge.winfo_manager():
+                self.craft_progress_badge.pack_forget()
+        except (AttributeError, tk.TclError):
+            pass
 
     def _install_window_fit_traces(self) -> None:
         """Dynamic messages wrap or grow: re-fit the window instead of clipping text."""
@@ -1831,6 +2054,7 @@ class WaystoneOverlayApp:
             self.craft_status_var.set("已恢复上次选取范围；还需记录三种通货位置。")
         _log(f"calibration restored: {','.join(restored)} "
              f"saved_at={data.get('saved_at', '')}")
+        self._sync_craft_controls()
         return True
 
     def _get_scan_pitch(self) -> float | None:
@@ -1879,6 +2103,8 @@ class WaystoneOverlayApp:
         if self.scan_active:
             self.scan_status_var.set("扫描进行中：请先停止扫描，再标定格间距。")
             return
+        if not self.craft_active:
+            self._show_section("scan")
         key = self.hotkey_bindings["pitch"]
         if self._pitch_measure_first is None:
             first = get_cursor_pos()
@@ -2020,6 +2246,7 @@ class WaystoneOverlayApp:
             return
         if self._pitch_measure_armed or self._pitch_measure_first is not None:
             self._cancel_pitch_calibration(notify=False)
+        self._craft_outcome_badge = None
         self.scan_pitch_var.set(pitch_text)
         self.scan_point_start = start
         self.scan_point_first_end = first_end
@@ -2031,6 +2258,7 @@ class WaystoneOverlayApp:
         self._update_scan_shape()
         self._set_scan_badge("已标定 3/3", "success")
         self._sync_scan_controls()
+        self._sync_craft_controls()
         self._save_calibration()
         message = (f"已选择保存的完整背包（{rows} 行 × {cols} 列 = {len(cells)} 格）。")
         self.scan_status_var.set(message)
@@ -2051,6 +2279,8 @@ class WaystoneOverlayApp:
         self._hide_scan_preview()
         self._update_scan_shape()
         self._save_calibration()
+        self._craft_outcome_badge = None
+        self._sync_craft_controls()
 
     def _toggle_scan_preview(self) -> None:
         if self.scan_preview is not None:
@@ -2112,6 +2342,9 @@ class WaystoneOverlayApp:
             self.scan_last_end_var.set(f"({x}, {y})")
         else:
             return
+        self._craft_outcome_badge = None
+        if not self.craft_active:
+            self._show_section("scan")
         self._hide_scan_preview()
         self._update_scan_shape()
         count = sum(p is not None for p in (self.scan_point_start, self.scan_point_first_end,
@@ -2119,6 +2352,7 @@ class WaystoneOverlayApp:
         if not self.scan_active:
             self._set_scan_badge(f"已标定 {count}/3", "success" if count == 3 else "accent")
         self._sync_scan_controls()
+        self._sync_craft_controls()
         self.scan_status_var.set(f"{self._point_label(which)}已记录：({x},{y})")
         if self._save_calibration():
             self.scan_status_var.set(self.scan_status_var.get() + " 已保存。")
@@ -2582,159 +2816,27 @@ class WaystoneOverlayApp:
                 self.craft_start_btn.set_text("开始制图并标价", hint=self.hotkey_bindings["craft"])
             self.craft_start_btn.set_kind("primary")
             self.craft_stop_btn.set_kind("primary")
+            ready = (self.scan_point_start is not None
+                     and self.scan_point_first_end is not None
+                     and self.scan_point_last_end is not None
+                     and self._get_scan_pitch() is not None
+                     and all(self.craft_orbs.get(o) is not None
+                             for o in wc.ORB_KEYS))
+            if self.craft_active:
+                summary = self.craft_progress_var.get().strip() or "制图中"
+                badge_kind = "accent"
+            elif ready and self.craft_confirm_var.get():
+                summary, badge_kind = "可开始", "success"
+            elif self._craft_outcome_badge is not None:
+                summary, badge_kind = self._craft_outcome_badge
+            elif not ready:
+                summary, badge_kind = "待设置", "neutral"
+            else:
+                summary, badge_kind = "待确认", "warning"
+            if hasattr(self, "craft_section_badge"):
+                self.craft_section_badge.set(summary, badge_kind)
         except (AttributeError, tk.TclError):
             pass
-
-    def _open_craft_dialog(self) -> None:
-        try:
-            if self._craft_window is not None and self._craft_window.winfo_exists():
-                self._craft_window.deiconify()
-                self._craft_window.lift()
-                return
-        except tk.TclError:
-            self._craft_window = None
-        s = self._ui_scale
-        px = lambda v: int(round(v * s))  # noqa: E731
-        dialog_w = 500
-        inner_w = dialog_w - 36
-        win = tk.Toplevel(self.root)
-        self._craft_window = win
-        self._craft_window_withdrawn = False
-        win.title("自动制作地图 — 换界石悬浮查价")
-        win.configure(bg=wui.BG)
-        win.resizable(False, False)
-        win.transient(self.root)
-        try:
-            win.attributes("-topmost", True)
-        except tk.TclError:
-            pass
-
-        def close_dialog() -> None:
-            if self.craft_active:
-                self._craft_close_pending = True
-                self.stop_craft()
-                self.craft_status_var.set("正在停止自动制图…完成后自动关闭窗口。")
-                return
-            self._ui_serial += 1
-            self._craft_close_pending = False
-            self._craft_window = None
-            self._craft_window_withdrawn = False
-            self.craft_slot_pills = {}
-            try:
-                win.destroy()
-            except tk.TclError:
-                pass
-
-        win.protocol("WM_DELETE_WINDOW", close_dialog)
-        body = tk.Frame(win, bg=wui.BG)
-        body.pack(fill="both", expand=True, padx=px(18), pady=px(14))
-        tk.Label(body, text="自动制作地图", bg=wui.BG, fg=wui.TEXT,
-                 font=(wui.FONT_UI, 14, "bold")).pack(anchor="w")
-        tk.Label(body, text="高风险 · 逐张自动制图；每张完成立即预筛并查价标价。制图会真实消耗通货。",
-                 bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9),
-                 justify="left", wraplength=px(inner_w - 2)).pack(
-                     anchor="w", pady=(px(2), 0))
-
-        rules_panel = wui.RoundedPanel(
-            body, width=inner_w, scale=s, radius=12, fill=wui.SURFACE,
-            border=wui.BORDER, pad_x=14, pad_y=8)
-        rules_panel.pack(fill="x", pady=(px(10), 0))
-        rb = rules_panel.body
-        tk.Label(rb, text="制作规则", bg=wui.SURFACE, fg=wui.TEXT_SOFT,
-                 font=(wui.FONT_UI, 10, "bold")).pack(anchor="w")
-        for text in (
-            "普通 / 魔法：点金石 → 崇高石 ×2 → 瓦尔宝珠",
-            "稀有（n < 6）：崇高石 ×(6−n) → 瓦尔宝珠",
-            "稀有（n = 6）：直接瓦尔宝珠",
-        ):
-            tk.Label(rb, text=text, bg=wui.SURFACE, fg=wui.TEXT_SOFT,
-                     font=(wui.FONT_UI, 9), anchor="w").pack(anchor="w", pady=(px(2), 0))
-        tk.Label(
-            rb,
-            text="已腐化跳过；稀有度读取 Rarity / 稀有度（0/1 词的稀有图仍按稀有处理），不靠词缀数判断。",
-            bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
-            justify="left", wraplength=px(inner_w - 28)).pack(
-                anchor="w", pady=(px(4), 0))
-        tk.Label(
-            rb,
-            text="标价：每张完成后立刻送本地预筛并排队查价（沿用当前预筛，只查命中候选）；只查价仍用主窗口「开始扫描」。",
-            bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
-            justify="left", wraplength=px(inner_w - 28)).pack(
-                anchor="w", pady=(px(3), 0))
-        rules_panel.refresh_height()
-
-        slot_head = tk.Frame(body, bg=wui.BG)
-        slot_head.pack(fill="x", pady=(px(10), px(4)))
-        tk.Label(slot_head, text="通货格子", bg=wui.BG, fg=wui.TEXT_SOFT,
-                 font=(wui.FONT_UI, 10, "bold")).pack(side="left")
-        tk.Label(slot_head, text="把鼠标放到通货上，按对应热键记录",
-                 bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9)).pack(side="right")
-        slot_row = tk.Frame(body, bg=wui.BG)
-        slot_row.pack(fill="x")
-        slot_gap = 6
-        slot_w = (inner_w - 2 * slot_gap) / 3.0
-        self.craft_slot_pills: dict[str, wui.PillLabel] = {}
-        for index, orb in enumerate(wc.ORB_KEYS):
-            card = wui.RoundedPanel(
-                slot_row, width=slot_w, scale=s, radius=10, fill=wui.SURFACE,
-                border="#283A50", pad_x=10, pad_y=7)
-            if index:
-                card.pack(side="left", padx=(px(slot_gap), 0))
-            else:
-                card.pack(side="left")
-            cb = card.body
-            tk.Label(cb, text=wc.ORB_LABELS[orb], bg=wui.SURFACE, fg=wui.TEXT_SOFT,
-                     font=(wui.FONT_UI, 10, "bold")).pack(anchor="w")
-            value_row = tk.Frame(cb, bg=wui.SURFACE)
-            value_row.pack(fill="x", pady=(px(2), 0))
-            pill = wui.PillLabel(
-                value_row, self.hotkey_bindings["orb_" + orb], scale=s, kind="key",
-                height=20, pad_x=6, font_size=8, bold=True)
-            pill.pack(side="right")
-            self.craft_slot_pills[orb] = pill
-            tk.Label(value_row, textvariable=self.craft_position_vars[orb],
-                     bg=wui.SURFACE, fg=wui.FAINT, anchor="w",
-                     font=(wui.FONT_MONO, 9, "bold")).pack(
-                         side="left", fill="x", expand=True)
-            card.refresh_height()
-
-        tk.Label(body, textvariable=self.craft_region_var, bg=wui.BG, fg=wui.MUTED,
-                 font=(wui.FONT_UI, 9), anchor="w", justify="left",
-                 wraplength=px(inner_w - 2)).pack(anchor="w", pady=(px(8), 0))
-
-        risk = wui.RoundedPanel(
-            body, width=inner_w, scale=s, radius=10, fill=wui.WARNING_BG,
-            border=wui.WARNING_BORDER, pad_x=12, pad_y=6)
-        risk.pack(fill="x", pady=(px(8), 0))
-        rr = risk.body
-        self.craft_confirm_cb = wui.CheckRow(
-            rr, self.craft_confirm_var,
-            "高风险操作 · 自动移动鼠标、点击并消耗通货；每张制好立即送预筛查价。\n"
-            "可能导致封号或物品变化；每次开始前需勾选，表示你已知晓并同意承担风险。",
-            command=self._on_craft_confirm_changed, scale=s, font_size=9,
-            fg=wui.WARNING_TEXT, accent=wui.WARNING, check_fg="#25190F")
-        self.craft_confirm_cb.pack(anchor="w")
-        risk.refresh_height()
-
-        action_row = tk.Frame(body, bg=wui.BG)
-        action_row.pack(fill="x", pady=(px(8), 0))
-        self.craft_start_btn = wui.RoundedButton(
-            action_row, "开始制图并标价", self._start_craft_from_button, scale=s,
-            kind="primary", hint=self.hotkey_bindings["craft"])
-        self.craft_start_btn.pack(side="left")
-        self.craft_stop_btn = wui.RoundedButton(
-            action_row, "停止", self.stop_craft, scale=s, kind="primary")
-        self.craft_stop_btn.pack(side="left", padx=(px(6), 0))
-        wui.RoundedButton(action_row, "关闭", close_dialog, scale=s,
-                          kind="secondary", size="compact").pack(side="right")
-        tk.Label(body, textvariable=self.craft_status_var, bg=wui.BG, fg=wui.TEXT_SOFT,
-                 font=(wui.FONT_UI, 9), anchor="w", justify="left",
-                 wraplength=px(inner_w - 2)).pack(anchor="w", pady=(px(6), 0))
-        tk.Label(body, text="标定与通货位置自动保存，下次启动恢复。开始会清旧价格牌，每张制好立即标价。",
-                 bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
-                 justify="left", wraplength=px(inner_w - 2)).pack(
-                     anchor="w", pady=(px(4), 0))
-        self._sync_craft_controls()
 
     def _capture_orb_hotkey(self, orb: str) -> None:
         label = wc.ORB_LABELS[orb]
@@ -2754,6 +2856,7 @@ class WaystoneOverlayApp:
                 message = f"与{wc.ORB_LABELS[conflict]}位置重合，未修改{label}位置；请分别指到各自格子。"
             else:
                 self.craft_orbs[orb] = (x, y)
+                self._craft_outcome_badge = None
                 self.craft_position_vars[orb].set(f"({x}, {y})")
                 count = sum(self.craft_orbs[o] is not None for o in wc.ORB_KEYS)
                 message = f"{label}位置已记录：({x}, {y})"
@@ -2765,6 +2868,7 @@ class WaystoneOverlayApp:
                 _log(f"craft orb {orb}=({x},{y})")
         self.craft_status_var.set(message)
         self.status_var.set(message)
+        self._sync_craft_controls()
 
     def _start_craft_from_button(self) -> None:
         if self.craft_active:
@@ -2791,6 +2895,8 @@ class WaystoneOverlayApp:
         if self.craft_active:
             self.stop_craft()
         else:
+            if not self.scan_active:
+                self._open_craft_section()
             self.start_craft_now()
 
     def start_craft_now(self) -> None:
@@ -2828,6 +2934,8 @@ class WaystoneOverlayApp:
             problem = (f"游戏窗口不在前台。请在游戏内按 {self.hotkey_bindings['craft']}，"
                        "或点「开始制图」后切回游戏。")
         if problem:
+            if not self.scan_active and self._expanded_section != "craft":
+                self._open_craft_section()
             self.craft_status_var.set(problem)
             self.status_var.set(problem)
             return
@@ -2846,7 +2954,9 @@ class WaystoneOverlayApp:
         self.clear_markers()
         self.craft_runner = runner
         self.craft_active = True
+        self._open_craft_section()
         self._craft_pitch = float(pitch) if pitch is not None else None
+        self._craft_outcome_badge = None
         self.scan_candidate_count = 0
         self.scan_filtered_count = 0
         self._ui_serial += 1
@@ -2856,12 +2966,6 @@ class WaystoneOverlayApp:
                             f"{self.hotkey_bindings['craft']} 停止。")
         self.last_clip_seq = clipboard_sequence()
         self._sync_craft_controls()
-        if self._craft_window is not None and self._craft_window.winfo_exists():
-            try:
-                self._craft_window.withdraw()
-                self._craft_window_withdrawn = True
-            except tk.TclError:
-                pass
         _log(f"craft start cells={len(cells)} pitch={pitch} "
              f"orbs={orb_positions}")
         runner.start()
@@ -2873,17 +2977,6 @@ class WaystoneOverlayApp:
         self.craft_status_var.set("正在停止自动制图…当前鼠标动作完成后停止。")
         self.status_var.set("正在停止自动制图…")
         _log("craft stop requested")
-
-    def _close_craft_window_now(self) -> None:
-        win = self._craft_window
-        self._craft_window = None
-        self._craft_window_withdrawn = False
-        self.craft_slot_pills = {}
-        try:
-            if win is not None:
-                win.destroy()
-        except tk.TclError:
-            pass
 
     def _queue_crafted_price(self, event: wc.CraftEvent) -> None:
         """Apply the normal local prefilter and lookup queue to a finished map."""
@@ -2926,7 +3019,13 @@ class WaystoneOverlayApp:
         self.last_clip_seq = clipboard_sequence()
         self.craft_confirm_var.set(False)
         self._craft_pitch = None
+        self._craft_outcome_badge = {
+            "finished": ("已完成", "success"),
+            "stopped": ("已停止", "warning"),
+            "error": ("出错", "danger"),
+        }.get(event.outcome, ("已完成", "success"))
         self._sync_craft_controls()
+        self._sync_craft_progress()
         message = event.message
         if event.outcome == "finished":
             message += (f" 已逐张本地预筛：候选 {self.scan_candidate_count} 张"
@@ -2939,20 +3038,6 @@ class WaystoneOverlayApp:
         _log(f"craft done outcome={event.outcome} identified={event.identified} "
              f"crafted={event.crafted} actions={event.actions} "
              f"candidates={self.scan_candidate_count} filtered={self.scan_filtered_count}")
-        self._restore_craft_window_after_run()
-
-    def _restore_craft_window_after_run(self) -> None:
-        win = self._craft_window
-        if self._craft_close_pending:
-            self._craft_close_pending = False
-            self._close_craft_window_now()
-        elif win is not None and self._craft_window_withdrawn:
-            try:
-                win.deiconify()
-                win.lift()
-                self._craft_window_withdrawn = False
-            except tk.TclError:
-                self._craft_window = None
 
     def _poll_craft_events(self) -> None:
         runner = self.craft_runner

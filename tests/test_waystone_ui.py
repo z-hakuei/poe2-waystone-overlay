@@ -138,6 +138,7 @@ class RedesignedUiTests(unittest.TestCase):
         saved_orbs = dict(app.craft_orbs)
         saved_vars = {orb: var.get() for orb, var in app.craft_position_vars.items()}
         saved_confirm = bool(app.craft_confirm_var.get())
+        saved_expanded = app._expanded_section
         original_pitch = app.scan_pitch_var.get()
 
         class DummyRunner:
@@ -158,6 +159,7 @@ class RedesignedUiTests(unittest.TestCase):
                 self.stop_requested = True
 
         try:
+            self.assertFalse(hasattr(app, "_craft_window"))
             self.assertEqual(app.craft_btn._text, "自动制图并标价")
             self.assertEqual(app.craft_btn._size, "default")
             self.assertEqual(app.craft_btn._hint, "F4")
@@ -165,15 +167,30 @@ class RedesignedUiTests(unittest.TestCase):
             # separate from settings and the utility command row.
             self.assertIs(app.craft_btn.master, app.result_state_lbl.master)
             self.assertIsNot(app.craft_btn.master, app.trade_btn.master)
+            # On launch the scan section is the one open accordion panel; the
+            # detailed attributes and auto-craft controls start collapsed.
+            self.assertEqual(app._expanded_section, "scan")
+            self.assertEqual(app.scan_toggle_btn._text, "收起")
+            self.assertEqual(app.stats_toggle_btn._text, "展开")
+            self.assertEqual(app.craft_toggle_btn._text, "展开")
+            self.assertTrue(app.scan_content.winfo_ismapped())
+            self.assertFalse(app.craft_content.winfo_ismapped())
+            self.assertEqual([w for w in root.winfo_children() if isinstance(w, tk.Toplevel)], [])
+
             for orb in wc.ORB_KEYS:
                 app.craft_orbs[orb] = None
                 app.craft_position_vars[orb].set("未记录")
             app.craft_confirm_var.set(False)
-            app._open_craft_dialog()
+            # Clicking the hero CTA reveals controls inline and collapses the
+            # other section; it must not create a separate window.
+            self.click(app.craft_btn)
             root.update()
-            win = app._craft_window
-            self.assertIsNotNone(win)
-            self.assertTrue(win.winfo_exists())
+            self.assertEqual(app._expanded_section, "craft")
+            self.assertEqual(app.craft_toggle_btn._text, "收起")
+            self.assertEqual(app.scan_toggle_btn._text, "展开")
+            self.assertTrue(app.craft_content.winfo_ismapped())
+            self.assertFalse(app.scan_content.winfo_ismapped())
+            self.assertEqual([w for w in root.winfo_children() if isinstance(w, tk.Toplevel)], [])
             self.assertEqual(app.craft_start_btn._hint, "F4")
             self.assertEqual(app.craft_slot_pills["alchemy"]._text, "F1")
             self.assertEqual(app.craft_slot_pills["exalt"]._text, "F2")
@@ -184,7 +201,7 @@ class RedesignedUiTests(unittest.TestCase):
                     if isinstance(child, tk.Label):
                         texts.append(str(child.cget("text")))
                     collect_labels(child)
-            collect_labels(win)
+            collect_labels(app.craft_content)
             self.assertIn("普通 / 魔法：点金石 → 崇高石 ×2 → 瓦尔宝珠", texts)
             self.assertIn("稀有（n < 6）：崇高石 ×(6−n) → 瓦尔宝珠", texts)
             self.assertIn("稀有（n = 6）：直接瓦尔宝珠", texts)
@@ -214,7 +231,13 @@ class RedesignedUiTests(unittest.TestCase):
             app._set_scan_point("first_end", (100, 100 + 2 * pitch))
             app._set_scan_point("last_end", (100 + 2 * pitch, 100 + 2 * pitch))
             root.update()
+            # Calibrating via hotkeys brings the scan section forward; the
+            # hero CTA can re-open the inline craft controls once calibrated.
+            self.assertEqual(app._expanded_section, "scan")
             self.assertIn("自选范围 · 2 列 × 2 行 = 4 格", app.craft_region_var.get())
+            app._open_craft_section()
+            root.update()
+            self.assertEqual(app._expanded_section, "craft")
             DummyRunner.instances = []
             with mock.patch.object(wo.wc, "CraftRunner", DummyRunner), \
                     mock.patch.object(wo.winput, "is_game_foreground", return_value=True):
@@ -229,8 +252,10 @@ class RedesignedUiTests(unittest.TestCase):
                 self.assertEqual(len(runner.cells), 4)
                 self.assertEqual(runner.orb_positions, coords)
                 self.assertTrue(app.craft_active)
-                self.assertEqual(win.state(), "withdrawn")
+                self.assertEqual(app._expanded_section, "craft")
+                self.assertTrue(app.craft_panel.winfo_ismapped())
                 self.assertEqual(app.craft_start_btn._text, "制图中…")
+                self.assertEqual(app.craft_section_badge._text, "0/4")
                 app.stop_craft()
                 self.assertTrue(runner.stop_requested)
                 self.assertIn("正在停止", app.craft_status_var.get())
@@ -242,21 +267,21 @@ class RedesignedUiTests(unittest.TestCase):
                 self.assertFalse(app.craft_confirm_var.get())
                 self.assertEqual(app.craft_status_var.get(), "测试完成")
                 self.assertEqual(app.craft_start_btn._text, "开始制图并标价")
-                self.assertTrue(win.winfo_exists())
-                self.assertEqual(win.state(), "normal")
+                self.assertEqual(app._expanded_section, "craft")
+                self.assertEqual(app.craft_section_badge._text, "已停止")
+                self.assertEqual([w for w in root.winfo_children() if isinstance(w, tk.Toplevel)], [])
         finally:
             if app.craft_runner is not None:
                 app.craft_runner.stop()
             app.craft_active = False
             app.craft_runner = None
-            if app._craft_window is not None:
-                app._close_craft_window_now()
             app.craft_confirm_var.set(saved_confirm)
             for orb, value in saved_orbs.items():
                 app.craft_orbs[orb] = value
                 app.craft_position_vars[orb].set(saved_vars[orb])
             app.craft_progress_var.set("")
             app.craft_status_var.set("自动制图尚未开始：先记录三种通货位置。")
+            app._craft_outcome_badge = None
             app.scan_pitch_var.set(original_pitch)
             app.scan_point_start = app.scan_point_first_end = app.scan_point_last_end = None
             for variable in (app.scan_start_var, app.scan_end_var, app.scan_last_end_var):
@@ -264,8 +289,10 @@ class RedesignedUiTests(unittest.TestCase):
             app._update_scan_shape()
             app._set_scan_badge("未开始", "neutral")
             app._sync_scan_controls()
+            app._sync_craft_controls()
             app.scan_status_var.set("批量扫描未开始。")
             app.status_var.set("就绪")
+            app._set_expanded_section(saved_expanded, refit=True)
             root.update()
 
     def test_each_finished_map_is_priced_immediately_without_end_of_batch_rescan(self) -> None:
@@ -273,6 +300,7 @@ class RedesignedUiTests(unittest.TestCase):
         saved_confirm = bool(app.craft_confirm_var.get())
         saved_scan_confirm = bool(app.scan_confirm_var.get())
         saved_pitch = app.scan_pitch_var.get()
+        saved_expanded = app._expanded_section
         saved_candidate_count = app.scan_candidate_count
         saved_filtered_count = app.scan_filtered_count
         saved_history = app.history
@@ -294,11 +322,11 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertFalse(app.scan_active)
             self.assertIn("请先勾选风险确认", app.scan_status_var.get())
 
-            app._open_craft_dialog()
+            app._open_craft_section()
             root.update()
-            win = app._craft_window
-            win.withdraw()
-            app._craft_window_withdrawn = True
+            self.assertEqual(app._expanded_section, "craft")
+            self.assertTrue(app.craft_content.winfo_ismapped())
+            self.assertFalse(app.scan_content.winfo_ismapped())
             app.craft_confirm_var.set(True)
             app.craft_active = True
             app.craft_runner = DummyRunner()
@@ -352,7 +380,8 @@ class RedesignedUiTests(unittest.TestCase):
             root.update()
             self.assertFalse(app.craft_active)
             self.assertFalse(app.scan_active)
-            self.assertEqual(win.state(), "normal")
+            self.assertEqual(app._expanded_section, "craft")
+            self.assertTrue(app.craft_content.winfo_ismapped())
             self.assertIn("候选 1 张已提交查价", app.craft_status_var.get())
             self.assertIn("未命中 1 张", app.craft_status_var.get())
             self.assertNotIn("重新扫", app.craft_status_var.get())
@@ -368,9 +397,7 @@ class RedesignedUiTests(unittest.TestCase):
             app.craft_active = False
             app.craft_runner = None
             app._craft_pitch = None
-            app._craft_close_pending = False
-            if app._craft_window is not None:
-                app._close_craft_window_now()
+            app._craft_outcome_badge = None
             app.craft_confirm_var.set(saved_confirm)
             app.scan_confirm_var.set(saved_scan_confirm)
             app.scan_candidate_count = saved_candidate_count
@@ -395,6 +422,8 @@ class RedesignedUiTests(unittest.TestCase):
             app.scan_markers.clear()
             app.active_lookups.clear()
             app.active_jobs.clear()
+            app._sync_craft_controls()
+            app._set_expanded_section(saved_expanded, refit=True)
             root.update()
 
     def test_whole_backpack_calibration_is_saved_and_restored(self) -> None:
@@ -587,11 +616,13 @@ class RedesignedUiTests(unittest.TestCase):
             app.login_btn, app.lookup_btn, app.clear_btn, app.topmost_btn,
             app.hotkey_btn, app.craft_btn, app.trade_btn,
             app.scan_start_btn, app.scan_stop_btn,
+            app.craft_start_btn, app.craft_stop_btn,
         ]
         section_controls = [
             *app.prefilter_buttons.values(), app.prefilter_regex_btn,
             app.scan_guide_btn, app.preview_btn, app.pitch_cal_btn,
-            app.full_backpack_btn,
+            app.full_backpack_btn, app.stats_toggle_btn, app.scan_toggle_btn,
+            app.craft_toggle_btn,
         ]
         self.assertEqual({b._size for b in main_commands}, {"default"})
         self.assertEqual({b._size for b in section_controls}, {"compact"})
@@ -599,11 +630,12 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertEqual(wui.BUTTON_HEIGHT, 32)
         self.assertEqual(wui.COMPACT_BUTTON_HEIGHT, 28)
         self.assertLess(wui.COMPACT_BUTTON_FONT_SIZE, wui.BUTTON_FONT_SIZE)
-        # Initially every switchable filter is selected, so the entire main
-        # window is one filled-blue action family; size conveys primary command
-        # vs section-local controls (off filters keep their compact geometry
-        # and only change state colour).
-        self.assertEqual({b._kind for b in main_buttons}, {"primary"})
+        # Primary commands keep the filled-blue language. Compact disclosure
+        # toggles are deliberately quieter secondary controls.
+        self.assertEqual({b._kind for b in main_commands}, {"primary"})
+        self.assertEqual({b._kind for b in app._section_toggles.values()}, {"secondary"})
+        self.assertTrue(all(b._kind == "primary" for b in section_controls
+                            if b not in set(app._section_toggles.values())))
 
         try:
             app._open_prefilter_regex_dialog()
@@ -629,12 +661,6 @@ class RedesignedUiTests(unittest.TestCase):
             assert_geometry(guide_buttons)
             self.assertEqual({b._size for b in guide_buttons}, {"compact"})
 
-            app._open_craft_dialog()
-            root.update()
-            craft_buttons = buttons_under(app._craft_window)
-            assert_geometry(craft_buttons)
-            self.assertEqual({b._kind for b in craft_buttons}, {"primary", "secondary"})
-            self.assertEqual({b._size for b in craft_buttons}, {"default", "compact"})
         finally:
             for attr in ("_prefilter_regex_window", "_hotkey_window"):
                 dialog = getattr(app, attr, None)
@@ -651,13 +677,12 @@ class RedesignedUiTests(unittest.TestCase):
                     pass
                 app._guide_window = None
                 app._guide_photo = None
-            if app._craft_window is not None:
-                app._close_craft_window_now()
             app.status_var.set("就绪")
             root.update()
 
     def test_no_visible_text_is_clipped_in_main_window_or_dialogs(self) -> None:
         root, app = self.root, self.app
+        saved_expanded = app._expanded_section
 
         def label_text(label: tk.Label) -> str:
             try:
@@ -669,6 +694,8 @@ class RedesignedUiTests(unittest.TestCase):
         def clipped_labels(widget: tk.Misc) -> list[tuple[int, int, str]]:
             found: list[tuple[int, int, str]] = []
             for child in widget.winfo_children():
+                if not child.winfo_ismapped():
+                    continue  # folded section contents are not on screen
                 if (isinstance(child, tk.Label) and child.winfo_width() > 0
                         and child.winfo_reqwidth() > child.winfo_width()):
                     found.append((child.winfo_width(), child.winfo_reqwidth(),
@@ -684,13 +711,33 @@ class RedesignedUiTests(unittest.TestCase):
             app._set_scan_point("first_end", (3456, 1980 + 5 * pitch))
             app._set_scan_point("last_end", (3456 + 2 * pitch, 1980 + 2 * pitch))
             root.update()
+            self.assertEqual(app._expanded_section, "scan")
             self.assertEqual(clipped_labels(root), [])
+            self.assertLessEqual(app.scan_confirm_cb._width,
+                                 app.scan_confirm_cb.master.winfo_width())
             for which, label in app.scan_point_labels.items():
                 pill = app.scan_point_key_pills[which]
                 self.assertEqual(pill.winfo_manager(), "pack", which)
                 self.assertLessEqual(
                     label.winfo_x() + label.winfo_width(), pill.winfo_x(), which)
             self.assertLessEqual(root.winfo_reqheight(), 860)
+
+            # Every foldout must also render without clipping when opened.
+            app._show_section("craft")
+            root.update()
+            self.assertEqual(clipped_labels(root), [])
+            self.assertLessEqual(app.craft_confirm_cb._width,
+                                 app.craft_confirm_cb.master.winfo_width())
+            self.assertLessEqual(root.winfo_reqheight(), 980)
+            app._show_section("stats")
+            root.update()
+            self.assertEqual(clipped_labels(root), [])
+            self.assertLessEqual(root.winfo_reqheight(), 860)
+            app._show_section("scan")
+            root.update()
+            self.assertEqual(clipped_labels(root), [])
+            self.assertFalse(app.craft_content.winfo_ismapped())
+            self.assertFalse(app.stats_content.winfo_ismapped())
 
             # Dialogs are checked too, not only the main screen.
             dialogs: list[tuple[str, object, str]] = []
@@ -704,16 +751,14 @@ class RedesignedUiTests(unittest.TestCase):
             app._open_calibration_guide()
             root.update()
             dialogs.append(("guide", app._guide_window, "_guide_window"))
-            app._open_craft_dialog()
-            root.update()
-            dialogs.append(("craft", app._craft_window, "_craft_window"))
             for name, dialog, _attr in dialogs:
                 self.assertTrue(dialog.winfo_exists(), name)
                 self.assertEqual(clipped_labels(dialog), [], name)
+            self.assertFalse(hasattr(app, "_craft_window"))
 
             # Long custom point shortcuts shorten/drop their in-card pill
             # instead of clipping the coordinate; the full binding stays in
-            # the scan header hint.
+            # the scan-content hint (no permanent header crowding).
             values = dict(app.hotkey_bindings)
             values["first_end"] = "Ctrl+Shift+S"
             values["last_end"] = "Ctrl+Alt+Shift+F12"
@@ -731,8 +776,6 @@ class RedesignedUiTests(unittest.TestCase):
                         pass
                 setattr(app, attr, None)
             app._guide_photo = None
-            if app._craft_window is not None:
-                app._close_craft_window_now()
             app._apply_hotkey_bindings(dict(hotkeys.DEFAULT_BINDINGS))
             for variable in (app.scan_start_var, app.scan_end_var, app.scan_last_end_var):
                 variable.set("—")
@@ -740,8 +783,10 @@ class RedesignedUiTests(unittest.TestCase):
             app._update_scan_shape()
             app._set_scan_badge("未开始", "neutral")
             app._sync_scan_controls()
+            app._sync_craft_controls()
             app.scan_status_var.set("批量扫描未开始。")
             app.status_var.set("就绪")
+            app._set_expanded_section(saved_expanded, refit=True)
             root.update()
 
     def test_hotkeys_are_configurable_and_saved(self) -> None:
@@ -1044,11 +1089,12 @@ class RedesignedUiTests(unittest.TestCase):
     def test_calibration_guide_button_opens_in_app_image(self) -> None:
         root, app = self.root, self.app
         self.assertEqual(app.scan_guide_btn._text, "标定说明")
-        self.assertIs(app.scan_guide_btn.master, app.scan_badge.master)
+        # The guide belongs inside the expandable scan content now; the
+        # persistent header only carries the title, status badge and toggle.
+        self.assertIs(app.scan_guide_btn.master.master, app.scan_content)
+        self.assertEqual(app.scan_guide_btn.master, app.scan_hotkey_hint_label.master)
         self.assertEqual(app.scan_guide_btn._kind, "primary")
-        self.assertLessEqual(
-            app.scan_guide_btn.winfo_x() + app.scan_guide_btn.winfo_width(),
-            app.scan_badge.winfo_x())
+        self.assertTrue(app.scan_guide_btn.winfo_ismapped())
         self.assertTrue(wo.calibration_guide_path().is_file())
         try:
             self.click(app.scan_guide_btn)
@@ -1181,7 +1227,11 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertEqual(root.title(), "换界石悬浮查价 v0.6.0")
         self.assertFalse(hasattr(app, "markers"))
         self.assertFalse(hasattr(app, "_scan_expanded"))
-        self.assertFalse(hasattr(app, "scan_toggle_btn"))
+        self.assertEqual(app._expanded_section, "scan")
+        self.assertEqual(app.scan_toggle_btn._text, "收起")
+        self.assertEqual(app.stats_toggle_btn._text, "展开")
+        self.assertEqual(app.craft_toggle_btn._text, "展开")
+        self.assertIs(app.scan_panel, app.scan_content.master.master)
         self.assertEqual(app.scan_details.winfo_manager(), "pack")
         self.assertTrue(app.scan_details.winfo_ismapped())
         self.assertEqual(app.footer.winfo_manager(), "pack")
@@ -1219,8 +1269,27 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(widget._kind, "primary")
             self.assertEqual(widget._main_font.cget("weight"), "bold")
 
-        # The scan workflow is fully visible from the start; there is no toggle.
+        # The scan workflow starts expanded, but its header is a real fold
+        # toggle. Collapse/expand adjusts the window height instead of leaving
+        # a large invisible gap; opening another section folds this one.
         self.assertEqual(app.scan_details.winfo_manager(), "pack")
+        self.assertTrue(app.scan_content.winfo_ismapped())
+        self.assertFalse(app.stats_content.winfo_ismapped())
+        self.assertFalse(app.craft_content.winfo_ismapped())
+        self.click(app.scan_toggle_btn)
+        self.assertEqual(app._expanded_section, None)
+        self.assertFalse(app.scan_content.winfo_ismapped())
+        self.assertEqual(app.scan_toggle_btn._text, "展开")
+        self.assertLess(root.winfo_height(), 600)
+        self.click(app.stats_toggle_btn)
+        self.assertEqual(app._expanded_section, "stats")
+        self.assertTrue(app.stats_content.winfo_ismapped())
+        self.assertFalse(app.scan_content.winfo_ismapped())
+        self.assertEqual(app.stats_toggle_btn._text, "收起")
+        self.click(app.scan_toggle_btn)
+        self.assertEqual(app._expanded_section, "scan")
+        self.assertTrue(app.scan_content.winfo_ismapped())
+        self.assertFalse(app.stats_content.winfo_ismapped())
         self.assertLessEqual(root.winfo_reqheight(), 860)
         self.assertGreaterEqual(app.login_banner_desc.winfo_width(),
                                 app.login_banner_desc.winfo_reqwidth())
