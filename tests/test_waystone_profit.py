@@ -218,8 +218,65 @@ class ProfitStatisticsTests(unittest.TestCase):
         self.assertEqual(seeded[1]["maps"][0]["price_chaos"], 2.0)
         self.assertEqual(seeded[2]["maps"][1]["price_chaos"], 4.0)
         hist = wprofit.summarize_history(seeded, wprofit.orb_costs_chaos(self.RATES))
-        self.assertEqual((hist.runs, hist.maps, hist.priced), (3, 5, 3))
-        self.assertAlmostEqual(hist.revenue_chaos, 12.5)
+        # Two seeded rounds have completed maps with no usable valuation
+        # (unpriced prefiltered map without tier / missing lookup record).
+        # They are excluded as incomplete rather than counted as zero-sale
+        # maps; only the fully valued single-map round remains.
+        self.assertEqual((hist.runs, hist.maps, hist.priced), (1, 1, 1))
+        self.assertEqual((hist.excluded_runs, hist.excluded_maps,
+                          hist.excluded_unresolved), (2, 4, 2))
+        self.assertAlmostEqual(hist.revenue_chaos, 2.0)
+        self.assertAlmostEqual(hist.average_per_60_chaos or 0, 96.0)
+
+    def test_history_excludes_quota_or_pending_lookup_rounds(self) -> None:
+        costs = wprofit.orb_costs_chaos(self.RATES)
+        rules = wprofit.default_fallback_rules()
+        complete = {
+            "outcome": "finished", "crafted": 2,
+            "actions": {"alchemy": 1, "exalt": 1, "vaal": 1},
+            "maps": [{"index": 0, "status": "ok", "price_chaos": 10.0},
+                     {"index": 1, "status": "prefiltered", "price_chaos": None,
+                      "tier": 16}],
+        }
+        quota_failed = {
+            "outcome": "finished", "crafted": 3,
+            "actions": {"alchemy": 1, "exalt": 1, "vaal": 2},
+            "maps": [{"index": 0, "status": "ok", "price_chaos": 30.0},
+                     {"index": 1, "status": "error", "price_chaos": None},
+                     {"index": 2, "status": "error", "price_chaos": None}],
+        }
+        still_pending = {
+            "outcome": "finished", "crafted": 2,
+            "actions": {"alchemy": 1, "exalt": 0, "vaal": 1},
+            "maps": [{"index": 0, "status": "ok", "price_chaos": 100.0},
+                     {"index": 1, "status": "pending", "price_chaos": None}],
+        }
+        # An error-aborted round remains eligible when every completed map
+        # has a value; the outcome name alone is not a reason to drop it.
+        stopped_complete = {
+            "outcome": "stopped", "crafted": 1, "actions": {"vaal": 1},
+            "maps": [{"index": 0, "status": "prefiltered", "price_chaos": None,
+                      "tier": 14}],
+        }
+        quota_summary = wprofit.summarize_run(quota_failed, costs, 12.0, rules)
+        self.assertEqual((quota_summary.trade2_priced, quota_summary.rule_valued,
+                          quota_summary.unresolved), (1, 0, 2))
+        self.assertFalse(quota_summary.complete)
+        pending_summary = wprofit.summarize_run(still_pending, costs, 12.0, rules)
+        self.assertFalse(pending_summary.complete)
+        hist = wprofit.summarize_history(
+            [complete, quota_failed, still_pending, stopped_complete], costs, 12.0, rules)
+        self.assertEqual((hist.runs, hist.maps, hist.priced), (2, 3, 2))
+        self.assertEqual((hist.excluded_runs, hist.excluded_maps,
+                          hist.excluded_unresolved), (2, 5, 3))
+        self.assertEqual((hist.finished_runs, hist.stopped_runs, hist.error_runs),
+                         (1, 1, 0))
+        # Only complete rounds: 10 + 2 = 12 revenue. Costs: finished round
+        # .1+.2+.3=.6 plus the stopped complete round's one Vaal .3 => .9.
+        self.assertAlmostEqual(hist.revenue_chaos, 12.0)
+        self.assertAlmostEqual(hist.cost_chaos or 0, 0.9)
+        self.assertAlmostEqual(hist.net_chaos or 0, 11.1)
+        self.assertAlmostEqual(hist.average_per_60_chaos or 0, 222.0)
 
 
 if __name__ == "__main__":

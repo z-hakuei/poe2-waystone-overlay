@@ -1575,6 +1575,87 @@ class RedesignedUiTests(unittest.TestCase):
             app._set_expanded_section(saved_expanded, refit=True)
             root.update()
 
+    def test_incomplete_lookup_round_is_excluded_from_profit_statistics(self) -> None:
+        root, app = self.root, self.app
+        saved_runs = app.profit.runs
+        saved_rules = {k: dict(v) for k, v in app.profit.fallback_rules.items()}
+        saved_acquisition = dict(app.profit.acquisition_cost)
+        saved_rates = dict(app.currency_rates.primary_per_unit)
+        saved_rates_available = app._profit_rates_available
+        saved_expanded = app._expanded_section
+        try:
+            app.profit.fallback_rules = wprofit.default_fallback_rules()
+            app.profit.acquisition_cost = wprofit.default_acquisition_cost()
+            app.currency_rates.primary_per_unit = {
+                "chaos": 1.0, "divine": 12.0, "alch": 0.1, "exalted": 0.2, "vaal": 0.3}
+            complete = {
+                "run_id": "complete-round", "outcome": "finished", "crafted": 2,
+                "actions": {"alchemy": 1, "exalt": 0, "vaal": 1},
+                "maps": [
+                    {"index": 0, "status": "ok", "price_chaos": 10.0},
+                    {"index": 1, "status": "prefiltered", "price_chaos": None, "tier": 14},
+                ]}
+            incomplete = {
+                "run_id": "quota-failed-round", "outcome": "finished", "crafted": 3,
+                "actions": {"alchemy": 1, "exalt": 1, "vaal": 2},
+                "maps": [
+                    {"index": 0, "status": "ok", "price_chaos": 20.0},
+                    {"index": 1, "status": "error", "price_chaos": None},
+                    {"index": 2, "status": "pending", "price_chaos": None},
+                ]}
+            app.profit.runs = [complete, incomplete]
+            app._refresh_profit_view()
+            root.update()
+            # The latest pack is not reported as a large fake loss: its two
+            # missing prices make its revenue unknown, and it is excluded.
+            self.assertIn("查价不完整", app.profit_current_caption_var.get())
+            self.assertIn("不计入历史统计", app.profit_current_caption_var.get())
+            self.assertEqual(app.profit_current_var.get(), "未定价 2 张")
+            self.assertEqual(app.profit_current_value.cget("fg"), wui.WARNING)
+            self.assertEqual(app.profit_badge._text, "未定价 2 张")
+            self.assertEqual(app.profit_badge._kind, "warning")
+            self.assertIn("未定价 2", app.profit_current_meta_var.get())
+            self.assertIn("已计价销售额 20.0 C", app.profit_current_breakdown_var.get())
+            self.assertIn("未按0计入", app.profit_current_breakdown_var.get())
+            # Historical average contains only the complete round:
+            # revenue 10, orb cost .4 => net 9.6, scaled by 60/2 => 288 C.
+            self.assertIn("仅完整轮次", app.profit_history_caption_var.get())
+            self.assertEqual(app.profit_history_var.get(), "+288.0 C / +24 D")
+            self.assertIn("1轮", app.profit_history_meta_var.get())
+            self.assertIn("2张", app.profit_history_meta_var.get())
+            self.assertIn("已剔除 1 轮不完整", app.profit_history_meta_var.get())
+            self.assertIn("已剔除 1 轮不完整记录", app.profit_history_breakdown_var.get())
+            self.assertIn("2 张未定价", app.profit_history_breakdown_var.get())
+            self.assertIn("未定价张不按0计入收益", app.profit_history_breakdown_var.get())
+            self.assertNotIn("quota-failed-round", str(app.profit_history_meta_var.get()))
+
+            # A pending/error map resolving later is promoted back in: once
+            # both missing prices arrive, the round becomes complete and is
+            # counted with its real 30C revenue and .9C orb cost.
+            for index in (1, 2):
+                app._record_profit_lookup(
+                    {"profit_run_id": "quota-failed-round", "profit_index": index},
+                    "ok", mock.Mock(total=1, suggested_chaos=5.0))
+                root.update()
+                if index == 1:
+                    self.assertIn("查价不完整", app.profit_current_caption_var.get())
+            self.assertNotIn("查价不完整", app.profit_current_caption_var.get())
+            self.assertEqual(app.profit_current_var.get(), "+29.1 C / +2.43 D")
+            self.assertNotIn("已剔除", app.profit_history_meta_var.get())
+            self.assertIn("2轮", app.profit_history_meta_var.get())
+            self.assertEqual(app.profit_history_var.get(), "+464.4 C / +38.7 D")
+        finally:
+            app.profit.runs = saved_runs
+            app.profit.fallback_rules = saved_rules
+            app.profit.acquisition_cost = saved_acquisition
+            app.currency_rates.primary_per_unit = saved_rates
+            app._profit_rates_available = saved_rates_available
+            app._refresh_profit_view()
+            app.profit.save()
+            app.status_var.set("就绪")
+            app._set_expanded_section(saved_expanded, refit=True)
+            root.update()
+
     def test_prefilter_controls_and_candidate_only_history(self) -> None:
         root, app = self.root, self.app
         self.assertEqual(app.prefilter_counts, {6, 7, 8})

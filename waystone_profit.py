@@ -191,11 +191,20 @@ class RunSummary:
     cost_chaos: float | None
     net_chaos: float | None
     rule_tiers: tuple[tuple[int, int], ...]
+    # Completed maps with no usable Trade2 price and no applicable tier
+    # fallback (pending / failed / no_match / malformed rows).  Such a round
+    # is incomplete and must not enter the historical average as if the
+    # missing sales were genuinely worth zero.
+    unresolved: int = 0
 
     @property
     def priced(self) -> int:
         """Maps with an observed or positive rule-based valuation."""
         return self.trade2_priced + self.rule_valued
+
+    @property
+    def complete(self) -> bool:
+        return self.crafted > 0 and self.unresolved == 0
 
 
 @dataclass(frozen=True)
@@ -218,6 +227,9 @@ class HistorySummary:
     finished_runs: int = 0
     stopped_runs: int = 0
     error_runs: int = 0
+    excluded_runs: int = 0
+    excluded_maps: int = 0
+    excluded_unresolved: int = 0
 
     @property
     def priced(self) -> int:
@@ -243,10 +255,15 @@ def summarize_run(run: Mapping[str, Any],
                   rules: Mapping[str, Mapping[str, Any]] | None = None,
                   acquisition: Mapping[str, Any] | None = None) -> RunSummary:
     maps = run.get("maps") if isinstance(run.get("maps"), list) else []
+    clean_rules = (normalize_fallback_rules(rules) if rules is not None
+                   else default_fallback_rules())
+    if clean_rules is None:
+        clean_rules = default_fallback_rules()
     prices: list[float] = []
     trade2_priced = 0
     rule_valued = 0
     rule_zero = 0
+    fallback_covered = 0
     rule_value_chaos = 0.0
     rule_tiers: dict[int, int] = {}
     for item in maps:
@@ -265,7 +282,10 @@ def summarize_run(run: Mapping[str, Any],
             tier = int(item.get("tier"))
         except (TypeError, ValueError):
             continue
-        fallback = tier_fallback_chaos(tier, chaos_divine, rules)
+        if str(tier) not in clean_rules:
+            continue
+        fallback_covered += 1
+        fallback = tier_fallback_chaos(tier, chaos_divine, clean_rules)
         if fallback is None:
             continue
         rule_tiers[tier] = rule_tiers.get(tier, 0) + 1
@@ -289,6 +309,7 @@ def summarize_run(run: Mapping[str, Any],
     acquisition_cost = acquisition_cost_chaos(crafted, acquisition, chaos_divine)
     cost = (orb_cost + acquisition_cost
             if orb_cost is not None and acquisition_cost is not None else None)
+    unresolved = max(0, crafted - min(crafted, trade2_priced + fallback_covered))
     return RunSummary(
         crafted=crafted, trade2_priced=trade2_priced, rule_valued=rule_valued,
         rule_zero=rule_zero, unpriced=max(0, crafted - valued),
@@ -297,6 +318,7 @@ def summarize_run(run: Mapping[str, Any],
         cost_chaos=cost,
         net_chaos=(revenue - cost) if cost is not None else None,
         rule_tiers=tuple(sorted(rule_tiers.items())),
+        unresolved=unresolved,
     )
 
 
@@ -307,15 +329,20 @@ def summarize_history(runs: Iterable[Mapping[str, Any]],
                       acquisition: Mapping[str, Any] | None = None) -> HistorySummary:
     """Scale all completed-map profit to a 60-map average.
 
-    Every ended run contributes its actually completed maps: finished packs,
-    manually stopped packs and packs ended by an error.  Only the maps whose
-    final Vaal validation completed are in ``crafted``; the unfinished current
-    map is not counted in the denominator, while orbs already spent remain in
-    the recorded cost.  Runs without a completed map and currently running
-    runs do not enter the baseline.
+    Only *complete* ended runs contribute.  A round is complete when every
+    completed map has a usable valuation (a numeric Trade2 result or an
+    applicable tier fallback).  A round with any pending/failed/no-match/
+    otherwise unpriced map is excluded in full: counting its missing sales as
+    zero would bias the average downward, especially after a rate-limit or
+    network incident.  Finished, manually stopped and error-aborted rounds
+    all remain eligible when complete.  Only maps whose final Vaal validation
+    completed are in ``crafted``; the unfinished current map is not counted
+    in the denominator, while orbs already spent remain in recorded cost.
+    Runs without a completed map and currently running runs do not enter.
     """
-    included: list[dict[str, Any]] = []
+    totals: list[RunSummary] = []
     finished_runs = stopped_runs = error_runs = 0
+    excluded_runs = excluded_maps = excluded_unresolved = 0
     for run in runs:
         if not isinstance(run, dict):
             continue
@@ -328,15 +355,19 @@ def summarize_history(runs: Iterable[Mapping[str, Any]],
             crafted = 0
         if crafted <= 0:
             continue
-        included.append(run)
+        summary = summarize_run(run, orb_costs, chaos_divine, rules, acquisition)
+        if not summary.complete:
+            excluded_runs += 1
+            excluded_maps += summary.crafted
+            excluded_unresolved += summary.unresolved
+            continue
+        totals.append(summary)
         if outcome == "finished":
             finished_runs += 1
         elif outcome == "stopped":
             stopped_runs += 1
         else:
             error_runs += 1
-    totals = [summarize_run(run, orb_costs, chaos_divine, rules, acquisition)
-              for run in included]
     maps = sum(item.crafted for item in totals)
     revenue = sum(item.revenue_chaos for item in totals)
     orb_cost = (sum(item.orb_cost_chaos for item in totals)
@@ -351,7 +382,7 @@ def summarize_history(runs: Iterable[Mapping[str, Any]],
         for tier, count in item.rule_tiers:
             rule_tiers[tier] = rule_tiers.get(tier, 0) + count
     return HistorySummary(
-        runs=len(included), maps=maps,
+        runs=len(totals), maps=maps,
         trade2_priced=sum(item.trade2_priced for item in totals),
         rule_valued=sum(item.rule_valued for item in totals),
         rule_zero=sum(item.rule_zero for item in totals),
@@ -364,6 +395,8 @@ def summarize_history(runs: Iterable[Mapping[str, Any]],
         average_gross_per_60_chaos=(revenue * HISTORY_PACK_SIZE / maps) if maps else 0.0,
         rule_tiers=tuple(sorted(rule_tiers.items())),
         finished_runs=finished_runs, stopped_runs=stopped_runs, error_runs=error_runs,
+        excluded_runs=excluded_runs, excluded_maps=excluded_maps,
+        excluded_unresolved=excluded_unresolved,
     )
 
 

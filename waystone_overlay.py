@@ -1374,9 +1374,10 @@ class WaystoneOverlayApp:
                      anchor="w", pady=(px(5), 0))
         tk.Label(
             self.profit_details_foot,
-            text="口径：未过预筛按规则补价，其余未定价按0；"
-                 "净收益=销售额−通货成本−收图成本（每包60张按成功张数折算）。"
-                 "历史含已结束及提前停止轮次的成品。",
+            text="口径：未过预筛按规则补价；查价失败/待查/无匹配等未定价张不按0计入收益。"
+                 "净收益=已计价销售额−通货成本−收图成本（每包60张按成功张数折算）；"
+                 "历史平均只计完整轮次（含提前停止或出错结束但已完成图均已计价的轮次），"
+                 "只要有一张已完成图未定价，整轮剔除，避免把缺数据当亏损。",
             bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
             justify="left", wraplength=px(profit_inner - 10)).pack(
                 anchor="w", pady=(px(2), px(1)))
@@ -1834,7 +1835,17 @@ class WaystoneOverlayApp:
                 label = f"{summary.runs}轮"
                 if details:
                     label += "（含" + "、".join(details) + "）"
+                if summary.excluded_runs:
+                    label += f" · 已剔除 {summary.excluded_runs} 轮不完整"
                 return label
+
+            def exclusion_detail(summary: wprofit.HistorySummary) -> str:
+                if not summary.excluded_runs:
+                    return ""
+                return (
+                    f"已剔除 {summary.excluded_runs} 轮不完整记录"
+                    f"（共 {summary.excluded_maps} 张成品，其中 {summary.excluded_unresolved} 张未定价）；"
+                    "这些轮次不参与平均，未定价张不按0计入收益。")
 
             latest = self.profit.runs[-1] if self.profit.runs else None
             if latest is None:
@@ -1853,7 +1864,14 @@ class WaystoneOverlayApp:
                 outcome = str(latest.get("outcome", ""))
                 outcome_text = {"finished": "已完成", "running": "制图中",
                                 "stopped": "已停止", "error": "出错"}.get(outcome, outcome or "未知")
-                if summary.cost_chaos is None:
+                if summary.unresolved > 0:
+                    # A quota/network failure (or pending lookup) makes the
+                    # round's revenue unknown.  Never present that as profit.
+                    self.profit_current_caption_var.set("当前包 · 查价不完整（不计入历史统计）")
+                    self.profit_current_var.set(f"未定价 {summary.unresolved} 张")
+                    self.profit_current_value.configure(fg=wui.WARNING)
+                    self.profit_badge.set(f"未定价 {summary.unresolved} 张", "warning")
+                elif summary.cost_chaos is None:
                     self.profit_current_caption_var.set("当前包 · 预估销售额（待汇率，未扣成本）")
                     self.profit_current_var.set(self._money(summary.revenue_chaos))
                     self.profit_current_value.configure(fg=wui.TEXT_SOFT)
@@ -1877,7 +1895,17 @@ class WaystoneOverlayApp:
                     f"{outcome_text} · 成品 {summary.crafted} 张 · Trade2 {summary.trade2_priced}"
                     f" · 规则补价 {summary.rule_valued + summary.rule_zero}"
                     f" · 未定价 {summary.unpriced}")
-                if summary.cost_chaos is None:
+                if summary.unresolved > 0 and summary.cost_chaos is None:
+                    self.profit_current_breakdown_var.set(
+                        f"已计价销售额 {self._money(summary.revenue_chaos)}（另有 {summary.unresolved} 张未定价）"
+                        " · 成本待汇率更新")
+                elif summary.unresolved > 0:
+                    self.profit_current_breakdown_var.set(
+                        f"已计价销售额 {self._dual_money(summary.revenue_chaos, divine_chaos)}"
+                        f"（另有 {summary.unresolved} 张未定价，未按0计入）\n"
+                        f"通货成本 {self._dual_money(summary.orb_cost_chaos, divine_chaos)}"
+                        f" · 收图成本 {self._dual_money(summary.acquisition_cost_chaos, divine_chaos)}")
+                elif summary.cost_chaos is None:
                     self.profit_current_breakdown_var.set(
                         f"预估销售额 {self._money(summary.revenue_chaos)} · 成本待汇率更新")
                 else:
@@ -1895,23 +1923,30 @@ class WaystoneOverlayApp:
                 self.profit.runs, costs, divine_chaos, self.profit.fallback_rules,
                 self.profit.acquisition_cost)
             if hist.runs == 0:
-                self.profit_history_caption_var.set("历史平均 · 每 60 张图")
+                self.profit_history_caption_var.set("历史平均 · 每 60 张图（仅完整轮次）")
                 self.profit_history_var.set("—")
-                self.profit_history_meta_var.set("暂无已完成的自动制图记录。")
-                self.profit_history_breakdown_var.set("")
+                if hist.excluded_runs:
+                    self.profit_history_meta_var.set(
+                        f"暂无可计入的完整轮次 · 已剔除 {hist.excluded_runs} 轮不完整"
+                        f"（{hist.excluded_maps} 张成品，其中 {hist.excluded_unresolved} 张未定价）")
+                    self.profit_history_breakdown_var.set(exclusion_detail(hist))
+                else:
+                    self.profit_history_meta_var.set("暂无已完成的自动制图记录。")
+                    self.profit_history_breakdown_var.set("")
                 self.profit_history_rule_var.set("")
                 self.profit_history_value.configure(fg=wui.TEXT_SOFT)
             elif hist.average_per_60_chaos is None:
-                self.profit_history_caption_var.set("历史平均 · 每 60 张图（含提前停止，待汇率）")
+                self.profit_history_caption_var.set("历史平均 · 每 60 张图（仅完整轮次，含提前停止，待汇率）")
                 self.profit_history_var.set(self._money(hist.average_gross_per_60_chaos))
                 self.profit_history_value.configure(fg=wui.TEXT_SOFT)
                 self.profit_history_meta_var.set(
                     f"{history_run_label(hist)} · {hist.maps}张 · Trade2 {hist.trade2_priced}"
                     f" · 规则补价 {hist.rule_valued + hist.rule_zero} · 未定价 {hist.unpriced}")
                 self.profit_history_breakdown_var.set(
-                    f"累计销售额 {self._money(hist.revenue_chaos)} · 成本待汇率更新")
+                    f"累计销售额 {self._money(hist.revenue_chaos)} · 成本待汇率更新"
+                    + (f"\n{exclusion_detail(hist)}" if hist.excluded_runs else ""))
             else:
-                self.profit_history_caption_var.set("历史平均 · 每 60 张图（含提前停止）")
+                self.profit_history_caption_var.set("历史平均 · 每 60 张图（仅完整轮次，含提前停止）")
                 self.profit_history_var.set(
                     self._dual_money(hist.average_per_60_chaos, divine_chaos, signed=True))
                 self.profit_history_value.configure(
@@ -1923,7 +1958,8 @@ class WaystoneOverlayApp:
                 self.profit_history_breakdown_var.set(
                     f"累计收益 {self._dual_money(hist.revenue_chaos, divine_chaos)}\n"
                     f"累计总成本 {self._dual_money(hist.cost_chaos, divine_chaos)} · 累计净收益 "
-                    f"{self._dual_money(hist.net_chaos, divine_chaos, signed=True)}")
+                    f"{self._dual_money(hist.net_chaos, divine_chaos, signed=True)}"
+                    + (f"\n{exclusion_detail(hist)}" if hist.excluded_runs else ""))
             if hist.runs:
                 self.profit_history_rule_var.set(
                     rule_text(hist.rule_tiers, hist.rule_value_chaos))
@@ -2996,9 +3032,9 @@ class WaystoneOverlayApp:
                 "accent": False,
                 "blocks": [
                     ("lead", "「收益统计」显示最近一包的预估收益、净收益，以及已完成整轮的历史平均；金额同时显示 C 和 D（按 poe.ninja 当前 1D 的 C 价换算）。"),
-                    ("p", "收益（预估销售额）= 通过预筛的 Trade2 建议价 + 未通过预筛的阶级补价。默认 T14 不计价、T15 按 2D/60 张、T16 按 2C/张；其他未定价情况按 0 计，不猜价。"),
+                    ("p", "收益（预估销售额）= 通过预筛的 Trade2 建议价 + 未通过预筛的阶级补价。默认 T14 不计价、T15 按 2D/60 张、T16 按 2C/张。查价失败、配额等待放弃、仍待查、无匹配等未定价张不猜价，也不按0计入收益。"),
                     ("p", "净收益 = 收益 − 通货成本（实际用掉的点金石/崇高石/瓦尔宝珠按 poe.ninja 折算）− 每包图收购成本（每包 60 张，按本轮成功制作张数 ÷ 60 分摊，默认 0）。"),
-                    ("p", "点「修改收益规则」可以填 T14/T15/T16 的数值和每包图收购成本（C / D 可选），保存后立即重算并保留。历史平均计入所有已结束轮次中实际完成的成品——包括完整完成、手动停止和出错前已做好的图，按累计净收益 ÷ 成品张数 × 60；未完成的那一张不计入成品张数，但已经花掉的通货仍计入成本。不含交易税、上架时间和未售出的风险。"),
+                    ("p", "点「修改收益规则」可以填 T14/T15/T16 的数值和每包图收购成本（C / D 可选），保存后立即重算并保留。历史平均只计「完整轮次」：已结束且有完成品，并且每一张已完成图都有可用估值——Trade2 建议价或预筛未过时的阶级补价。只要有一张已完成图处于待查、查价失败(含配额放弃)、无匹配或无法套用补价，整轮标为查价不完整并从历史平均剔除，避免把缺失收入按0计成亏损。完整轮次仍包括手动停止或出错前已做好的图，按累计净收益 ÷ 成品张数 × 60；未完成的那一张不计入成品张数，但已经花掉的通货仍计入成本。当前包遇到不完整时会明确显示「未定价 N 张／不计入历史统计」，仍可展开看已计价销售额与实际成本。后续迟到的成功查价会把该张补回；整轮齐全后自动重新计入。不含交易税、上架时间和未售出的风险。"),
                 ],
             },
             {
