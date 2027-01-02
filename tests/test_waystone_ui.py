@@ -1303,7 +1303,7 @@ class RedesignedUiTests(unittest.TestCase):
             app.profit.fallback_rules = wprofit.default_fallback_rules()
             app.profit.acquisition_cost = wprofit.default_acquisition_cost()
             app.profit.runs = [
-                {"run_id": "run-1", "outcome": "finished", "crafted": 4,
+                {"run_id": "run-1", "outcome": "stopped", "crafted": 4,
                  "actions": {"alchemy": 1, "exalt": 1, "vaal": 1},
                  "maps": [
                      {"index": 0, "status": "ok", "price_chaos": 10.0},
@@ -1339,10 +1339,13 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertIn("+2.4 C", app.profit_current_rule_var.get())
             self.assertEqual(app.profit_badge._text, "+7 C / +0.583 D")
             self.assertEqual(app.profit_badge._kind, "success")
-            # Finished maps scale to 60: 36.8 / 7 * 60 = 315.4 C.
+            # Completed maps from BOTH the finished and stopped runs scale to
+            # 60: 36.8 / 7 * 60 = 315.4 C.
             self.assertIn("每 60 张图", app.profit_history_caption_var.get())
+            self.assertIn("含提前停止", app.profit_history_caption_var.get())
             self.assertEqual(app.profit_history_var.get(), "+315.4 C / +26.3 D")
-            self.assertIn("2 轮 · 7 张成品", app.profit_history_meta_var.get())
+            self.assertIn("2轮（含提前停止1） · 7张",
+                          app.profit_history_meta_var.get())
             self.assertIn("T14×1（不计价）", app.profit_history_rule_var.get())
             self.assertIn("+2.8 C", app.profit_history_rule_var.get())
             self.assertIn("累计净收益 +36.8 C / +3.07 D",

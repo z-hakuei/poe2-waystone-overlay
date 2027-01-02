@@ -36,6 +36,7 @@ DEFAULT_FALLBACK_RULES: dict[str, dict[str, Any]] = {
 }
 ACQUISITION_PACK_SIZE = 60
 HISTORY_PACK_SIZE = 60
+HISTORY_OUTCOMES = frozenset({"finished", "stopped", "error"})
 DEFAULT_ACQUISITION_COST: dict[str, Any] = {"amount": 0.0, "unit": "C"}
 
 
@@ -214,6 +215,9 @@ class HistorySummary:
     average_per_60_chaos: float | None
     average_gross_per_60_chaos: float
     rule_tiers: tuple[tuple[int, int], ...]
+    finished_runs: int = 0
+    stopped_runs: int = 0
+    error_runs: int = 0
 
     @property
     def priced(self) -> int:
@@ -301,17 +305,38 @@ def summarize_history(runs: Iterable[Mapping[str, Any]],
                       chaos_divine: float | None = None,
                       rules: Mapping[str, Mapping[str, Any]] | None = None,
                       acquisition: Mapping[str, Any] | None = None) -> HistorySummary:
-    """Scale all completed packs to a 60-map average.
+    """Scale all completed-map profit to a 60-map average.
 
-    Only outcome=finished runs count.  Stopped/error runs remain visible as
-    the current pack when they are latest, but are excluded from the history
-    baseline to avoid biasing it with test/abandoned partial packs.
+    Every ended run contributes its actually completed maps: finished packs,
+    manually stopped packs and packs ended by an error.  Only the maps whose
+    final Vaal validation completed are in ``crafted``; the unfinished current
+    map is not counted in the denominator, while orbs already spent remain in
+    the recorded cost.  Runs without a completed map and currently running
+    runs do not enter the baseline.
     """
-    finished = [run for run in runs
-                if isinstance(run, dict) and run.get("outcome") == "finished"
-                and int(run.get("crafted", 0) or 0) > 0]
+    included: list[dict[str, Any]] = []
+    finished_runs = stopped_runs = error_runs = 0
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        outcome = run.get("outcome")
+        if outcome not in HISTORY_OUTCOMES:
+            continue
+        try:
+            crafted = int(run.get("crafted", 0) or 0)
+        except (TypeError, ValueError):
+            crafted = 0
+        if crafted <= 0:
+            continue
+        included.append(run)
+        if outcome == "finished":
+            finished_runs += 1
+        elif outcome == "stopped":
+            stopped_runs += 1
+        else:
+            error_runs += 1
     totals = [summarize_run(run, orb_costs, chaos_divine, rules, acquisition)
-              for run in finished]
+              for run in included]
     maps = sum(item.crafted for item in totals)
     revenue = sum(item.revenue_chaos for item in totals)
     orb_cost = (sum(item.orb_cost_chaos for item in totals)
@@ -326,7 +351,7 @@ def summarize_history(runs: Iterable[Mapping[str, Any]],
         for tier, count in item.rule_tiers:
             rule_tiers[tier] = rule_tiers.get(tier, 0) + count
     return HistorySummary(
-        runs=len(finished), maps=maps,
+        runs=len(included), maps=maps,
         trade2_priced=sum(item.trade2_priced for item in totals),
         rule_valued=sum(item.rule_valued for item in totals),
         rule_zero=sum(item.rule_zero for item in totals),
@@ -338,6 +363,7 @@ def summarize_history(runs: Iterable[Mapping[str, Any]],
         average_per_60_chaos=(net * HISTORY_PACK_SIZE / maps) if net is not None and maps else None,
         average_gross_per_60_chaos=(revenue * HISTORY_PACK_SIZE / maps) if maps else 0.0,
         rule_tiers=tuple(sorted(rule_tiers.items())),
+        finished_runs=finished_runs, stopped_runs=stopped_runs, error_runs=error_runs,
     )
 
 
@@ -471,10 +497,10 @@ def bootstrap_from_logs(history_records: Iterable[dict[str, Any]],
                         log_text: str) -> list[dict[str, Any]]:
     """Seed completed-pack history from logs written before this feature existed.
 
-    Only finished runs with at least one crafted map are imported.  A lookup
-    belongs to the latest run started no later than its timestamp and before
-    the following run start.  This is how the existing two complete 60-map
-    packs can immediately participate in the 60-map average.
+    Every ended run (finished, stopped or error) with at least one completed
+    map is imported.  A lookup belongs to the latest run started no later than
+    its timestamp and before the following run start.  This is how existing
+    complete 60-map packs can immediately participate in the 60-map average.
     """
     history_records = list(history_records)
     starts: list[float] = []
@@ -505,7 +531,7 @@ def bootstrap_from_logs(history_records: Iterable[dict[str, Any]],
                     actions = ast.literal_eval(done.group(4))
                 except (ValueError, SyntaxError):
                     actions = {}
-                if done.group(1) == "finished" and int(done.group(3)) > 0:
+                if done.group(1) in HISTORY_OUTCOMES and int(done.group(3)) > 0:
                     raw_runs.append({
                         **current, "outcome": done.group(1),
                         "identified": int(done.group(2)), "crafted": int(done.group(3)),
@@ -554,7 +580,7 @@ def bootstrap_from_logs(history_records: Iterable[dict[str, Any]],
             "run_id": f"pre-{int(start)}-{run['crafted']}",
             "started_at": _dt.datetime.fromtimestamp(start).astimezone().isoformat(timespec="seconds"),
             "finished_at": _dt.datetime.fromtimestamp(run["end_epoch"]).astimezone().isoformat(timespec="seconds"),
-            "outcome": "finished",
+            "outcome": run["outcome"],
             "identified": run["identified"], "crafted": run["crafted"],
             "actions": {orb: int(run["actions"].get(orb, 0)) for orb in ORB_RATE_IDS},
             "maps": maps,

@@ -1245,7 +1245,7 @@ class WaystoneOverlayApp:
             self.profit_content,
             text="口径：未过预筛按可编辑阶级规则补价，其余未定价按 0。"
                  "净收益 = 销售额 − 通货成本 − 收图成本（每包 60 张，按成功张数 ÷ 60 折算）。"
-                 "历史仅计已完成整轮，折算每 60 张；不含交易税、上架时间和未卖出风险。",
+                 "历史计入已结束轮次（含提前停止）中实际完成的成品，折算每 60 张；不含税/上架/未售风险。",
             bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
             justify="left", wraplength=px(profit_inner - 2)).pack(
                 anchor="w", pady=(px(3), px(2)))
@@ -1641,6 +1641,17 @@ class WaystoneOverlayApp:
                     chunks.append(f"T{tier}×{count}（{rate}）")
                 return "未通过预筛：" + " · ".join(chunks) + f" → 规则补价 +{value:,.1f} C"
 
+            def history_run_label(summary: wprofit.HistorySummary) -> str:
+                details: list[str] = []
+                if summary.stopped_runs:
+                    details.append(f"提前停止{summary.stopped_runs}")
+                if summary.error_runs:
+                    details.append(f"出错{summary.error_runs}")
+                label = f"{summary.runs}轮"
+                if details:
+                    label += "（含" + "、".join(details) + "）"
+                return label
+
             latest = self.profit.runs[-1] if self.profit.runs else None
             if latest is None:
                 self.profit_current_caption_var.set("当前包 · 预估净收益")
@@ -1707,23 +1718,23 @@ class WaystoneOverlayApp:
                 self.profit_history_rule_var.set("")
                 self.profit_history_value.configure(fg=wui.TEXT_SOFT)
             elif hist.average_per_60_chaos is None:
-                self.profit_history_caption_var.set("历史平均 · 每 60 张图（待汇率）")
+                self.profit_history_caption_var.set("历史平均 · 每 60 张图（含提前停止，待汇率）")
                 self.profit_history_var.set(self._money(hist.average_gross_per_60_chaos))
                 self.profit_history_value.configure(fg=wui.TEXT_SOFT)
                 self.profit_history_meta_var.set(
-                    f"{hist.runs} 轮 · {hist.maps} 张成品 · Trade2 {hist.trade2_priced}"
+                    f"{history_run_label(hist)} · {hist.maps}张 · Trade2 {hist.trade2_priced}"
                     f" · 规则补价 {hist.rule_valued + hist.rule_zero} · 未定价 {hist.unpriced}")
                 self.profit_history_breakdown_var.set(
                     f"累计销售额 {self._money(hist.revenue_chaos)} · 成本待汇率更新")
             else:
-                self.profit_history_caption_var.set("历史平均 · 每 60 张图")
+                self.profit_history_caption_var.set("历史平均 · 每 60 张图（含提前停止）")
                 self.profit_history_var.set(
                     self._dual_money(hist.average_per_60_chaos, divine_chaos, signed=True))
                 self.profit_history_value.configure(
                     fg=wui.GREEN if (hist.average_per_60_chaos or 0) > 0 else
                     (wui.RED if (hist.average_per_60_chaos or 0) < 0 else wui.TEXT_SOFT))
                 self.profit_history_meta_var.set(
-                    f"{hist.runs} 轮 · {hist.maps} 张成品 · Trade2 {hist.trade2_priced}"
+                    f"{history_run_label(hist)} · {hist.maps}张 · Trade2 {hist.trade2_priced}"
                     f" · 规则补价 {hist.rule_valued + hist.rule_zero} · 未定价 {hist.unpriced}")
                 self.profit_history_breakdown_var.set(
                     f"累计收益 {self._dual_money(hist.revenue_chaos, divine_chaos)}\n"
@@ -2728,7 +2739,7 @@ class WaystoneOverlayApp:
                     ("lead", "「收益统计」显示最近一包的预估收益、净收益，以及已完成整轮的历史平均；金额同时显示 C 和 D（按 poe.ninja 当前 1D 的 C 价换算）。"),
                     ("p", "收益（预估销售额）= 通过预筛的 Trade2 建议价 + 未通过预筛的阶级补价。默认 T14 不计价、T15 按 2D/60 张、T16 按 2C/张；其他未定价情况按 0 计，不猜价。"),
                     ("p", "净收益 = 收益 − 通货成本（实际用掉的点金石/崇高石/瓦尔宝珠按 poe.ninja 折算）− 每包图收购成本（每包 60 张，按本轮成功制作张数 ÷ 60 分摊，默认 0）。"),
-                    ("p", "点「修改收益规则」可以填 T14/T15/T16 的数值和每包图收购成本（C / D 可选），保存后立即重算并保留。历史平均只统计已完成的整轮，按累计净收益 ÷ 成品张数 × 60；不含交易税、上架时间和未售出的风险。"),
+                    ("p", "点「修改收益规则」可以填 T14/T15/T16 的数值和每包图收购成本（C / D 可选），保存后立即重算并保留。历史平均计入所有已结束轮次中实际完成的成品——包括完整完成、手动停止和出错前已做好的图，按累计净收益 ÷ 成品张数 × 60；未完成的那一张不计入成品张数，但已经花掉的通货仍计入成本。不含交易税、上架时间和未售出的风险。"),
                 ],
             },
             {
