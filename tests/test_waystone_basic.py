@@ -183,6 +183,27 @@ class RateLimitHeaderTests(unittest.TestCase):
         self.assertIn("自动重试", str(caught.exception))
         self.assertIn("正在发送搜索请求…", seen)
 
+    def test_long_local_quota_wait_fails_fast_with_actionable_message(self) -> None:
+        http = wa.Trade2Http()
+        http.search_limiter.update_from_headers({
+            "x-rate-limit-rules": "Ip",
+            "x-rate-limit-ip": "5:10:60,15:60:300,30:300:1800,300:21600:3600",
+            "x-rate-limit-ip-state": "1:10:0,1:60:0,1:300:0,300:21600:0",
+        })
+        seen: list[str] = []
+        before = time.monotonic()
+        with mock.patch.object(wa, "_open_url", side_effect=AssertionError("must not send")):
+            with self.assertRaises(wa.TradeQuotaWaitError) as caught:
+                http.search({}, progress=seen.append)
+        self.assertLess(time.monotonic() - before, 0.5)  # did not sleep for ~6 hours
+        message = str(caught.exception)
+        self.assertIn("搜索配额暂时用尽", message)
+        self.assertIn("300 次/6 小时", message)
+        self.assertIn("卡在「候选」", message)
+        self.assertIn("手动重查", message)
+        self.assertGreater(caught.exception.wait_seconds, 21000)
+        self.assertTrue(any("配额暂时用尽" in msg for msg in seen))
+
 
 class PriceDisplayTests(unittest.TestCase):
     @staticmethod

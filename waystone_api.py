@@ -71,6 +71,10 @@ DEFAULT_RATE_WINDOWS: tuple[tuple[int, float], ...] = ((1, 5.0),)
 # boundary 429 after exactly 15 successes in a 60s window, so use 3s here.
 DEFAULT_LATENCY_COMPENSATION = 3.0
 MAX_429_RETRY_AFTER = 60.0
+# Do not park the single lookup worker for minutes/hours on a long server-side
+# window (e.g. 300 searches / 6 hours).  Short pacing waits stay automatic;
+# a longer local wait becomes an explicit recoverable error in the UI.
+MAX_LOCAL_QUOTA_WAIT = 60.0
 
 
 class WaystoneParseError(ValueError):
@@ -88,6 +92,16 @@ class TradeRateLimitError(TradeApiError):
         super().__init__(message)
         self.wait_seconds = max(0.0, float(wait_seconds))
         self.policy = policy
+
+
+class TradeQuotaWaitError(TradeApiError):
+    """A server-reported quota window would block for too long; fail fast."""
+
+    def __init__(self, message: str, wait_seconds: float,
+                 blockers: Iterable[tuple[int, float]] = ()) -> None:
+        super().__init__(message)
+        self.wait_seconds = max(0.0, float(wait_seconds))
+        self.blockers = tuple(blockers)
 
 
 class TradeQueryTooComplexError(TradeApiError):
@@ -504,7 +518,8 @@ class RateLimiter:
             updated.append(_RateWindow(limit, window, times))
         self._windows = updated
 
-    def wait(self, on_wait: Callable[[float, list[tuple[int, float]]], None] | None = None) -> float:
+    def wait(self, on_wait: Callable[[float, list[tuple[int, float]]], None] | None = None,
+             *, max_wait: float | None = None) -> float:
         total_slept = 0.0
         while True:
             now = time.monotonic()
@@ -521,6 +536,11 @@ class RateLimiter:
                 for rule in self._windows:
                     rule.times.append(stamp)
                 return total_slept
+            if max_wait is not None and delay > max_wait:
+                # Some server windows are hours long and the state header only
+                # gives a count, not timestamps.  Sleeping here would block the
+                # whole lookup queue while UI badges remain at "候选".
+                raise TradeQuotaWaitError("", delay, blockers)
             if on_wait is not None:
                 try:
                     on_wait(delay, blockers)
@@ -579,7 +599,28 @@ class Trade2Http:
             else:
                 announce(f"等待{stage}配额：约 {math.ceil(delay)} 秒后继续…")
 
-        limiter.wait(on_wait)
+        try:
+            limiter.wait(on_wait, max_wait=MAX_LOCAL_QUOTA_WAIT)
+        except TradeQuotaWaitError as exc:
+            def short_window(seconds: float) -> str:
+                if seconds >= 3600:
+                    return f"{seconds / 3600:g} 小时"
+                if seconds >= 60:
+                    return f"{seconds / 60:g} 分钟"
+                return f"{math.ceil(seconds)} 秒"
+
+            rules = "、".join(
+                f"{limit} 次/{short_window(window)}" for limit, window in exc.blockers[:2]
+            )
+            duration = (f"{exc.wait_seconds / 3600:.1f} 小时"
+                        if exc.wait_seconds >= 3600
+                        else f"{math.ceil(exc.wait_seconds)} 秒")
+            message = (
+                f"Trade2 {stage}配额暂时用尽：{rules}。按本地保守估算还需等待约 {duration}；"
+                "为避免整轮一直卡在「候选」，已停止本次和排队的自动查价。请稍后手动重查。"
+            )
+            announce(message)
+            raise TradeQuotaWaitError(message, exc.wait_seconds, exc.blockers) from None
         retried_429 = False
         while True:
             announce(f"正在发送{stage}请求…")
