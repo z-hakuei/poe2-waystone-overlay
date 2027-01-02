@@ -1999,11 +1999,11 @@ class RedesignedUiTests(unittest.TestCase):
             min_chaos=8.0, min_label="8 C", listings=[], trade_url="https://example.invalid/",
             median_display="13.3 C", min_display="8 C",
             suggested_chaos=9.5, suggested_display="9.5 C"))
-        self.assertEqual(app.result_var.get(), "建议 9.5 C")
+        self.assertEqual(app.result_var.get(), "建议 9 C")
         self.assertEqual(app.result_label.cget("fg"), wui.PRICE_C)
         self.assertEqual(app.result_state_lbl.cget("text"), "建议挂单价 · 低端四分位")
         self.assertIn("最低 8 C", app.result_detail_var.get())
-        self.assertIn("中位 13.3 C", app.result_detail_var.get())
+        self.assertIn("中位 13 C", app.result_detail_var.get())
         self.assertIn("共 27 笔", app.result_detail_var.get())
 
         # Currency units are colour-coded by value: Divine > Chaos > Exalted.
@@ -2020,9 +2020,9 @@ class RedesignedUiTests(unittest.TestCase):
             min_chaos=0.4, min_label="0.4 C", listings=[], trade_url="https://example.invalid/",
             median_display="0.8 E", min_display="0.6 E",
             suggested_chaos=0.35, suggested_display="0.7 E"))
-        self.assertEqual(app.result_var.get(), "建议 0.7 E")
+        self.assertEqual(app.result_var.get(), "建议 0 E")
         self.assertEqual(app.result_label.cget("fg"), wui.PRICE_E)
-        self.assertIn("最低 0.6 E", app.result_detail_var.get())
+        self.assertIn("最低 0 E", app.result_detail_var.get())
 
         app._show_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=0, sample_size=0, median_chaos=None,
@@ -2050,7 +2050,7 @@ class RedesignedUiTests(unittest.TestCase):
             min_chaos=8.0, min_label="8 C", listings=[], median_display="13.3 C",
             min_display="8 C", suggested_chaos=9.5, suggested_display="9.5 C"))
         root.update()
-        self.assertEqual(marker._text, "9.5")
+        self.assertEqual(marker._text, "9")
         self.assertEqual(marker._unit, "C")
         self.assertEqual(marker._fg, wui.PRICE_C)
         # The compact badge also colour-codes D / E (same text, different unit).
@@ -2065,7 +2065,7 @@ class RedesignedUiTests(unittest.TestCase):
             min_chaos=None, min_label=None, listings=[], median_display="0.8 E",
             suggested_chaos=0.35, suggested_display="0.7 E"))
         self.assertEqual((marker._text, marker._unit, marker._fg),
-                         ("0.7", "E", wui.PRICE_E))
+                         ("0", "E", wui.PRICE_E))
         marker.set_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=27, sample_size=10, median_chaos=13.3,
             min_chaos=8.0, min_label="8 C", listings=[], median_display="13.3 C",
@@ -2075,7 +2075,7 @@ class RedesignedUiTests(unittest.TestCase):
         items = marker.canvas.find_all()
         self.assertGreater(len(items), 2)
         self.assertEqual({marker.canvas.type(item) for item in items}, {"text"})
-        self.assertEqual(marker.canvas.itemcget(items[-2], "text"), "9.5")
+        self.assertEqual(marker.canvas.itemcget(items[-2], "text"), "9")
         self.assertEqual(marker.canvas.itemcget(items[-1], "text"), "C")
         # Different font sizes must share one baseline (not each own vertical centre).
         main_y = marker.canvas.coords(items[-2])[1]

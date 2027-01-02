@@ -216,14 +216,14 @@ class PriceDisplayTests(unittest.TestCase):
 
     def test_under_1c_uses_exalted(self) -> None:
         rates = self._rates()
-        self.assertEqual(rates.format_chaos_price(0.4), ("0.8", "E"))
-        self.assertEqual(rates.format_chaos_price(0.999999), ("2", "E"))
+        self.assertEqual(rates.format_chaos_price(0.4), ("0", "E"))
+        self.assertEqual(rates.format_chaos_price(0.999999), ("1", "E"))
 
     def test_1c_through_under_5d_stays_chaos(self) -> None:
         rates = self._rates()
         self.assertEqual(rates.format_chaos_price(1.0), ("1", "C"))
         self.assertEqual(rates.format_chaos_price(49.0), ("49", "C"))
-        self.assertEqual(rates.format_chaos_price(49.9), ("49.9", "C"))
+        self.assertEqual(rates.format_chaos_price(49.9), ("49", "C"))
 
     def test_chaos_is_used_unless_listings_are_all_divine(self) -> None:
         rates = self._rates()
@@ -237,7 +237,7 @@ class PriceDisplayTests(unittest.TestCase):
         # All-Divine listings still fall back to C when the computed value is
         # fractional D (e.g. 5.5 D from quartile interpolation), or below 1 D.
         self.assertEqual(rates.format_chaos_price(55.0, ["divine"]), ("55", "C"))
-        self.assertEqual(rates.format_chaos_price(78.84, ["divine"]), ("78.8", "C"))
+        self.assertEqual(rates.format_chaos_price(78.84, ["divine"]), ("78", "C"))
         self.assertEqual(rates.format_chaos_price(4.0, ["divine"]), ("4", "C"))
 
     def test_divine_requires_all_listings_divine_and_whole_divine_value(self) -> None:
@@ -250,6 +250,12 @@ class PriceDisplayTests(unittest.TestCase):
 
     def test_price_text_uses_uppercase_e(self) -> None:
         self.assertEqual(wa.price_text(20, "exalted"), "20 E")
+        # Listed asking prices are also display prices: drop the fractional
+        # part, never round 1.9 up to 2.
+        self.assertEqual(wa.price_text(1.9, "divine"), "1 D")
+        self.assertEqual(wa.price_text(0.4, "chaos"), "0 C")
+        self.assertEqual(wa.floor_price_number(100000.9), "100,000")
+        self.assertEqual(wa.floor_price_display("13.3 C"), "13 C")
 
     def test_suggested_listing_price_is_low_end_quartile(self) -> None:
         self.assertEqual(
@@ -274,9 +280,9 @@ class PriceDisplayTests(unittest.TestCase):
                 return [{"listing": {"price": {"amount": 0.4, "currency": "chaos"}}}]
 
         res = wa.lookup_waystone(stats, rates=rates, http=StubHttp())
-        self.assertEqual(res.median_display, "0.8 E")
-        self.assertEqual(res.min_display, "0.8 E")
-        self.assertEqual(res.suggested_display, "0.8 E")
+        self.assertEqual(res.median_display, "0 E")
+        self.assertEqual(res.min_display, "0 E")
+        self.assertEqual(res.suggested_display, "0 E")
         self.assertEqual(res.suggested_chaos, 0.4)
 
     def test_lookup_display_currency_follows_fetched_listing_currencies(self) -> None:

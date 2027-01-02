@@ -774,14 +774,14 @@ class CurrencyRates:
             divines = chaos_amount / (divine / chaos)
             whole = round(divines)
             if whole >= 1 and math.isclose(divines, whole, rel_tol=1e-9, abs_tol=1e-6):
-                return compact_number(float(whole)), "D"
+                return floor_price_number(float(whole)), "D"
             # Non-whole Divine asking price -> show the Chaos equivalent.
-            return compact_number(chaos_amount), "C"
+            return floor_price_number(chaos_amount), "C"
         if chaos and chaos_amount < 1.0:
             exalted = rates.get("exalted")
             if exalted:
-                return compact_number(chaos_amount * chaos / exalted), "E"
-        return compact_number(chaos_amount), "C"
+                return floor_price_number(chaos_amount * chaos / exalted), "E"
+        return floor_price_number(chaos_amount), "C"
 
 
 def compact_number(x: float) -> str:
@@ -794,6 +794,31 @@ def compact_number(x: float) -> str:
     if x >= 1:
         return f"{x:.2f}".rstrip("0").rstrip(".")
     return f"{x:.3f}".rstrip("0").rstrip(".")
+
+
+def floor_price_number(x: float) -> str:
+    """Format an asking price as a whole number, always rounding down.
+
+    Prices are computed from fractional rates and quartile interpolation, but
+    the UI shows integer amounts only.  31.25 C -> 31 C, 0.8 E -> 0 E.
+    Profit statistics and their C/D equivalents deliberately keep using
+    ``compact_number`` so those numbers remain as precise as before.
+    """
+    return f"{math.floor(float(x)):,}"
+
+
+def floor_price_display(text: str | None) -> str | None:
+    """Normalize a previously formatted price label to an integer amount."""
+    if text is None:
+        return None
+    parts = str(text).rsplit(" ", 1)
+    if len(parts) != 2:
+        return text
+    try:
+        amount = float(parts[0].replace(",", ""))
+    except ValueError:
+        return text
+    return f"{floor_price_number(amount)} {parts[1]}"
 
 
 def suggest_listing_price(chaos_values: list[float]) -> float | None:
@@ -824,7 +849,7 @@ def price_text(amount: float, currency: str) -> str:
         "alch": "alch", "vaal": "vaal", "regal": "regal", "chance": "chance",
         "transmute": "transmute", "aug": "aug", "annul": "annul",
     }.get(currency, currency)
-    return f"{compact_number(amount)} {symbol}"
+    return f"{floor_price_number(amount)} {symbol}"
 
 
 def summarize_listings(entries: list[dict[str, Any]], rates: CurrencyRates) -> list[dict[str, Any]]:
@@ -845,7 +870,7 @@ def summarize_listings(entries: list[dict[str, Any]], rates: CurrencyRates) -> l
             "currency": currency,
             "chaos": c,
             "label": price_text(amount, currency),
-            "chaos_label": (f"{compact_number(c)} C" if c is not None else None),
+            "chaos_label": (f"{floor_price_number(c)} C" if c is not None else None),
         })
     return out
 

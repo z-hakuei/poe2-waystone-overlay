@@ -574,21 +574,23 @@ class CompactMarker:
         if res.total <= 0:
             self._set("无匹配", BLUE)
         elif res.suggested_display is not None:
-            parts = res.suggested_display.rsplit(" ", 1)
+            display = wa.floor_price_display(res.suggested_display) or res.suggested_display
+            parts = display.rsplit(" ", 1)
             if len(parts) == 2:
                 self._set(parts[0], wui.price_color(parts[1]), unit=parts[1])
             else:
-                self._set(res.suggested_display, GOLD)
+                self._set(display, GOLD)
         elif res.suggested_chaos is not None:
-            self._set(wa.compact_number(res.suggested_chaos), wui.price_color("C"), unit="C")
+            self._set(wa.floor_price_number(res.suggested_chaos), wui.price_color("C"), unit="C")
         elif res.median_display is not None:
-            parts = res.median_display.rsplit(" ", 1)
+            display = wa.floor_price_display(res.median_display) or res.median_display
+            parts = display.rsplit(" ", 1)
             if len(parts) == 2:
                 self._set(parts[0], wui.price_color(parts[1]), unit=parts[1])
             else:
-                self._set(res.median_display, GOLD)
+                self._set(display, GOLD)
         elif res.median_chaos is not None:
-            self._set(wa.compact_number(res.median_chaos), wui.price_color("C"), unit="C")
+            self._set(wa.floor_price_number(res.median_chaos), wui.price_color("C"), unit="C")
         elif res.listings:
             self._set(res.listings[len(res.listings) // 2]["label"], GOLD)
         elif res.min_label:
@@ -4002,15 +4004,15 @@ class WaystoneOverlayApp:
             self.result_var.set("没有匹配的挂单")
             self.result_detail_var.set("没有符合条件的挂单")
             return
-        median_text = res.median_display
+        median_text = wa.floor_price_display(res.median_display)
         if median_text is None and res.median_chaos is not None:
-            median_text = f"{wa.compact_number(res.median_chaos)} C"
-        suggested_text = res.suggested_display
+            median_text = f"{wa.floor_price_number(res.median_chaos)} C"
+        suggested_text = wa.floor_price_display(res.suggested_display)
         if suggested_text is None and res.suggested_chaos is not None:
-            suggested_text = f"{wa.compact_number(res.suggested_chaos)} C"
-        min_text = res.min_display
+            suggested_text = f"{wa.floor_price_number(res.suggested_chaos)} C"
+        min_text = wa.floor_price_display(res.min_display)
         if min_text is None and res.min_chaos is not None:
-            min_text = f"{wa.compact_number(res.min_chaos)} C"
+            min_text = f"{wa.floor_price_number(res.min_chaos)} C"
         if suggested_text is not None:
             self.result_var.set(f"建议 {suggested_text}")
             detail_parts = []
