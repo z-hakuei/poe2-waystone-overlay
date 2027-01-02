@@ -64,9 +64,10 @@ class PaletteContrastTests(unittest.TestCase):
         self.assertEqual(wui.price_color("E"), wui.PRICE_E)
         for colour in (wui.PRICE_D, wui.PRICE_C, wui.PRICE_E):
             self.assertGreaterEqual(_contrast(colour, wui.HERO), 4.5)
-        # More expensive unit -> brighter / higher-contrast price colour.
-        self.assertGreater(_contrast(wui.PRICE_D, wui.HERO), _contrast(wui.PRICE_C, wui.HERO))
-        self.assertGreater(_contrast(wui.PRICE_C, wui.HERO), _contrast(wui.PRICE_E, wui.HERO))
+        # Requested semantic mapping: D red, C gold, E green (unchanged).
+        self.assertEqual(wui.PRICE_D, "#FF8585")
+        self.assertEqual(wui.PRICE_C, "#FFE08A")
+        self.assertEqual(wui.PRICE_E, "#79C7A4")
 
 
 class RedesignedUiTests(unittest.TestCase):
@@ -1903,25 +1904,35 @@ class RedesignedUiTests(unittest.TestCase):
             root.update()
             self.assertEqual(overlay.items, {first: 14, second: 16})
             self.assertEqual(labels(overlay),
-                             [("T14", "#FF9F43"), ("T16", "#4ADFFF")])
+                             [("T14", "#4ADFFF"), ("T16", "#FF9F43")])
             canvas_items = overlay.canvas.find_all()
-            # Text-only like the price badge: no rectangles, borders or filled tags.
-            self.assertEqual({overlay.canvas.type(i) for i in canvas_items}, {"text"})
-            texts = [str(overlay.canvas.itemcget(i, "text")) for i in canvas_items]
+            # Lettering stays transparent/outlined (no filled tag), while each
+            # T14/T16 cell also gets a high-contrast coloured border.
+            self.assertEqual({overlay.canvas.type(i) for i in canvas_items},
+                             {"text", "rectangle"})
+            texts = [str(overlay.canvas.itemcget(i, "text")) for i in canvas_items
+                     if overlay.canvas.type(i) == "text"]
             self.assertEqual(set(texts), {"T14", "T16"})
             self.assertNotIn("存仓", " ".join(texts))
             # Each label has an 8-way dark outline behind the coloured fill.
-            self.assertEqual(len(canvas_items), 18)
+            rectangles = [i for i in canvas_items if overlay.canvas.type(i) == "rectangle"]
+            self.assertEqual(len(rectangles), 4)
+            self.assertEqual(len(canvas_items), 22)
+            self.assertEqual(
+                [overlay.canvas.itemcget(i, "outline") for i in rectangles],
+                ["#071018", "#4ADFFF", "#071018", "#FF9F43"])
+            self.assertTrue(all(overlay.canvas.itemcget(i, "fill") == ""
+                                for i in rectangles))  # border only, no filled tag
             self.assertEqual(sum(overlay.canvas.itemcget(i, "fill") == wui.BG
-                                 for i in canvas_items), 16)
+                                 for i in canvas_items if overlay.canvas.type(i) == "text"), 16)
             self.assertEqual(overlay._font.cget("family"), wui.FONT_DISPLAY)
             self.assertEqual(int(overlay._font.cget("size")), 12)
             self.assertEqual(overlay.win.attributes("-transparentcolor"),
                              wo.TRANSPARENT_KEY)
             self.assertEqual(overlay.canvas.cget("bg"), wo.TRANSPARENT_KEY)
             self.assertTrue(overlay.win.attributes("-topmost"))
-            self.assertEqual(wo.TIER_HIGHLIGHT_COLORS[14], "#FF9F43")
-            self.assertEqual(wo.TIER_HIGHLIGHT_COLORS[16], "#4ADFFF")
+            self.assertEqual(wo.TIER_HIGHLIGHT_COLORS[14], "#4ADFFF")
+            self.assertEqual(wo.TIER_HIGHLIGHT_COLORS[16], "#FF9F43")
             # One click-through window covers both cells (not one window per cell).
             self.assertEqual(len(overlay.items), 2)
             self.assertEqual(overlay.win.winfo_reqwidth(), overlay.canvas.winfo_reqwidth())
@@ -1948,7 +1959,7 @@ class RedesignedUiTests(unittest.TestCase):
                              {(420, 300): 14, (540, 300): 16})
             self.assertEqual(app.scan_filtered_count, saved_filtered + 2)
             self.assertEqual(labels(app.tier_highlight),
-                             [("T14", "#FF9F43"), ("T16", "#4ADFFF")])
+                             [("T14", "#4ADFFF"), ("T16", "#FF9F43")])
             # A T15 map keeps its normal prefilter/candidate-only behaviour.
             app._highlight_stash_tier(
                 wa.WaystoneStats(tier=15, mod_count=6, pack_size=None,

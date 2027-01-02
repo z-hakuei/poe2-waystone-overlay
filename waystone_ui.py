@@ -62,11 +62,11 @@ BUTTON_SPECS = {
                 COMPACT_BUTTON_FONT_SIZE, COMPACT_BUTTON_RADIUS, BUTTON_BOLD),
 }
 
-# Price-unit colours: Divine (highest value) > Chaos > Exalted (lowest value).
-# Brightness/contrast follows the same order on the dark console and the
-# transparent in-game badges.  The letter itself always remains visible too.
-PRICE_D = "#FFE08A"
-PRICE_C = "#8FD1FF"
+# Price-unit colours requested by the user: E stays green, C uses gold and
+# D uses red.  The letter itself always remains visible too, so colour is never
+# the only cue.  All three keep >= 4.5:1 contrast on the dark surfaces.
+PRICE_D = "#FF8585"
+PRICE_C = "#FFE08A"
 PRICE_E = "#79C7A4"
 
 

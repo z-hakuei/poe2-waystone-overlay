@@ -171,7 +171,7 @@ BLUE = wui.BLUE
 TRANSPARENT_KEY = "#010203"   # chroma key for -transparentcolor (not used by any design color)
 # High-contrast, text-labelled borders for the two tiers worth pulling out for
 # storage.  Text labels (not colour alone) carry the "存仓" meaning.
-TIER_HIGHLIGHT_COLORS = {14: "#FF9F43", 16: "#4ADFFF"}
+TIER_HIGHLIGHT_COLORS = {14: "#4ADFFF", 16: "#FF9F43"}
 
 
 # ---------------------------------------------------------------------------
@@ -547,13 +547,14 @@ class CompactMarker:
 
 
 class TierHighlightOverlay:
-    """Click-through transparent T14 / T16 labels with outlined lettering.
+    """Click-through T14 / T16 label plus same-colour highlight border.
 
-    The tier mark uses the same text-only treatment as the price badges below
-    the cell: a coloured display face with a dark 8-way outline on a fully
-    transparent canvas, no box, no border and no filled tag.  One Toplevel
-    holds every label in the current scan/craft pass.  The label sits in the
-    upper half of the cell so a candidate's price badge still fits below it.
+    The lettering keeps the price-badge treatment requested by the user: a
+    coloured display face with a dark 8-way outline on a transparent canvas,
+    no filled background or tag.  A coloured highlight border around the cell
+    (with a dark halo for contrast) makes the maps easy to pick out.  One
+    Toplevel holds every label/border in the current scan/craft pass.  The
+    label sits in the upper half so a candidate's price badge still fits below.
     """
 
     _OUTLINE = CompactMarker._OUTLINE
@@ -583,26 +584,42 @@ class TierHighlightOverlay:
             return
         s = max(1.0, float(getattr(self.app, "_ui_scale", 1.0)))
         outline = max(1, int(round(1.5 * s)))
-        margin = max(2, int(round(2 * s)))
+        margin = max(4, int(round(4 * s)))
+        frame = max(2, int(round(2.2 * s)))
+        halo_px = max(1, int(round(1.3 * s)))
+        half = self.pitch * 0.48
         line_h = self._font.metrics("linespace")
-        labels: list[tuple[int, int, str, str]] = []
+        labels: list[tuple[int, int, int, str, str]] = []
         for (cx, cy), tier in self.items.items():
             color = TIER_HIGHLIGHT_COLORS.get(tier)
             if color is None:
                 continue
             text = f"T{tier}"
-            labels.append((int(round(cx)),
+            labels.append((int(round(cx)), int(round(cy)),
                            int(round(cy + self._Y_OFFSET * self.pitch)),
                            text, color))
         if not labels:
             return
-        widths = [self._font.measure(text) for _cx, _cy, text, _color in labels]
-        left = min(cx - width // 2 for (cx, _cy, _t, _c), width
-                   in zip(labels, widths)) - outline - margin
-        top = min(cy - line_h // 2 for _cx, cy, _t, _c in labels) - outline - margin
-        right = max(cx + (width + 1) // 2 for (cx, _cy, _t, _c), width
-                    in zip(labels, widths)) + outline + margin
-        bottom = max(cy + (line_h + 1) // 2 for _cx, cy, _t, _c in labels) + outline + margin
+        widths = [self._font.measure(text) for _cx, _cy, _ly, text, _color in labels]
+        # Include both the cell border and the outlined glyphs in the
+        # transparent overlay window.
+        left = min(
+            min(cx - half, cx - width / 2 - outline)
+            for (cx, _cy, _ly, _t, _c), width in zip(labels, widths)
+        ) - margin
+        top = min(
+            min(cy - half, ly - line_h / 2 - outline)
+            for _cx, cy, ly, _t, _c in labels
+        ) - margin
+        right = max(
+            max(cx + half, cx + width / 2 + outline)
+            for (cx, _cy, _ly, _t, _c), width in zip(labels, widths)
+        ) + margin
+        bottom = max(
+            max(cy + half, ly + line_h / 2 + outline)
+            for _cx, cy, ly, _t, _c in labels
+        ) + margin
+        left, top, right, bottom = (int(round(v)) for v in (left, top, right, bottom))
         width, height = max(1, right - left), max(1, bottom - top)
         if self.win is None or self.canvas is None:
             win = tk.Toplevel(self.app.root)
@@ -618,10 +635,19 @@ class TierHighlightOverlay:
         canvas = self.canvas
         canvas.delete("all")
         canvas.configure(width=width, height=height)
-        for cx, cy, text, color in labels:
-            lx, ly = cx - left, cy - top
+        for cx, cy, label_y, text, color in labels:
+            lx, ly = cx - left, label_y - top
+            # Colored high-contrast cell border, with a dark halo underneath
+            # so it stays visible over both bright and dark map icons.
+            cell_x, cell_y = lx, cy - top
+            canvas.create_rectangle(
+                cell_x - half, cell_y - half, cell_x + half, cell_y + half,
+                outline="#071018", width=frame + 2 * halo_px)
+            canvas.create_rectangle(
+                cell_x - half, cell_y - half, cell_x + half, cell_y + half,
+                outline=color, width=frame)
             # Exact same 8-way dark text outline + fill treatment as the price
-            # badge; nothing opaque is drawn behind the glyphs.
+            # badge; no filled tag/box is drawn behind the glyphs.
             for dx, dy in self._OUTLINE:
                 canvas.create_text(lx + dx * outline, ly + dy * outline, text=text,
                                    anchor="center", fill=wui.BG, font=self._font)
@@ -2697,7 +2723,7 @@ class WaystoneOverlayApp:
                     ("p", f"1. 先标定：{hk['start']} / {hk['first_end']} / {hk['last_end']} 标地图范围；{hk['orb_alchemy']} / {hk['orb_exalt']} / {hk['orb_vaal']} 记录点金石、崇高石、瓦尔宝珠的位置。只需做一次。"),
                     ("p", f"2. 自动制图：按 {hk['craft']} 展开「自动制图并标价」→ 在窗口最下方勾选一次共用高风险确认（本次运行有效）→ 点「开始制图并标价」→ 切回游戏后不要动鼠标。再按 {hk['craft']} 停止。"),
                     ("p", f"3. 只查价：按 {hk['scan']} 扫描已有地图，不消耗通货、不改变物品。单张：鼠标指向地图按 Ctrl+C；按 {hk['query']} 重查。按 {hk['clear']} 停止/清除标记。"),
-                    ("p", "T14 / T16 地图会用橙 / 青色的透明描边文字直接标出 T14 / T16，不加边框；没通过预筛也会显示，方便挑出来放进仓库。"),
+                    ("p", "T14 / T16 地图会用透明描边文字 + 同色高亮边框标出：T14 青色、T16 橙色；没通过预筛也会显示，方便挑出来放进仓库。"),
                     ("warn", "自动制图会真实消耗通货、改变物品，并可能违反 GGG 第三方工具政策导致封号。第一次请只放少量地图试跑。"),
                     ("note", "下面是可以按需再查的详细说明。"),
                 ],
@@ -2719,7 +2745,7 @@ class WaystoneOverlayApp:
                 "title": "T14 / T16 高亮",
                 "accent": False,
                 "blocks": [
-                    ("lead", "扫描或制图识别到 T14 / T16 时，会在格子上方显示橙色 T14 或青色 T16。它和下方价格牌一样是透明背景 + 深色字体描边，只显示 T 阶，不加边框、不加底框，也不挡鼠标点击。"),
+                    ("lead", "扫描或制图识别到 T14 / T16 时，会在格子周围画同色高亮边框，并在格子上方显示青色 T14 或橙色 T16。文字和下方价格牌一样是透明背景 + 深色字体描边，只显示 T 阶，没有填充底框，也不挡鼠标点击。"),
                     ("p", f"是否通过预筛都会标，通过预筛的还会同时显示下方价格牌。按 {hk['clear']} /「清除」或开始新一轮时消失。T15 等其他阶级不会加这种标识，物品本身不会被改变。"),
                 ],
             },
