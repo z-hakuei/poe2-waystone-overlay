@@ -1763,6 +1763,83 @@ class RedesignedUiTests(unittest.TestCase):
             app._sync_craft_progress()
             root.update()
 
+    def test_after_backpack_scan_server_wait_keeps_hero_countdown_visible(self) -> None:
+        root, app = self.root, self.app
+        saved_lookups = app.active_lookups
+        saved_jobs = app.active_jobs
+        saved_result = app.result_var.get()
+        saved_detail = app.result_detail_var.get()
+        saved_scan_run_id = app.scan_run_id
+        saved_scan_active = app.scan_active
+        saved_scan_thread = app.scan_thread
+        saved_progress = app.scan_progress_var.get()
+        saved_scan_status = app.scan_status_var.get()
+        saved_candidates = app.scan_candidate_count
+        saved_filtered = app.scan_filtered_count
+        saved_clip = app.last_clip_seq
+        saved_badge = (app.scan_badge._text, app.scan_badge._kind)
+        try:
+            app.active_lookups = {93001: None, 93002: None, 93003: None}
+            app.active_jobs = {rid: {} for rid in app.active_lookups}
+            app._clear_lookup_wait()
+            app._remember_lookup_wait(
+                93001,
+                "Trade2 搜索限流中（HTTP 429）：服务器要求等待约 29 秒，已暂停排队，稍后自动重试。")
+            # This is what the last candidate submission looked like while the
+            # scan was still running; completion must replace it with wait info.
+            app.result_var.set("查价中…")
+            app.result_detail_var.set("已排队（待查 3 个）")
+            app.scan_active = True
+            app.scan_thread = None
+            app.scan_candidate_count = 3
+            app.scan_filtered_count = 2
+            app.scan_run_id += 1
+            sid = app.scan_run_id
+            app.scan_progress_var.set("5/12")
+            app.scan_events.put(("done", sid, "finished", 5, 7, 12, ""))
+            app._poll_scan_events()
+            root.update()
+            self.assertFalse(app.scan_active)
+            self.assertIsNone(app.scan_thread)
+            self.assertIn("扫描完成：12 格中识别 5 张换界石", app.scan_status_var.get())
+            self.assertIn("查价会继续排队", app.scan_status_var.get())
+            # Same persistent hero contract as the auto-craft pack end.
+            self.assertEqual(app.result_var.get(), "查价等待中…")
+            self.assertIn("HTTP 429", app.result_detail_var.get())
+            self.assertIn("29 秒", app.result_detail_var.get())
+            self.assertIn("队列还有 3 张候选待查", app.result_detail_var.get())
+            self.assertIn("预计", app.result_detail_var.get())
+            self.assertIn("等待服务器限流冷却", app.result_state_lbl.cget("text"))
+            self.assertEqual(app.result_label.cget("fg"), wui.WARNING)
+            # The saved deadline drives the visible countdown for scans too.
+            app._lookup_wait["until"] = time.monotonic() + 42.2
+            app._render_lookup_wait()
+            self.assertIn("约还需 43 秒", app.result_detail_var.get())
+            self.assertIn("队列还有 3 张候选待查", app.result_detail_var.get())
+        finally:
+            while True:
+                try:
+                    app.scan_events.get_nowait()
+                except queue.Empty:
+                    break
+            app.active_lookups = saved_lookups
+            app.active_jobs = saved_jobs
+            app._clear_lookup_wait()
+            app.scan_run_id = saved_scan_run_id
+            app.scan_active = saved_scan_active
+            app.scan_thread = saved_scan_thread
+            app.scan_candidate_count = saved_candidates
+            app.scan_filtered_count = saved_filtered
+            app.last_clip_seq = saved_clip
+            app.scan_progress_var.set(saved_progress)
+            app.scan_status_var.set(saved_scan_status)
+            app.result_var.set(saved_result)
+            app.result_detail_var.set(saved_detail)
+            app._set_scan_badge(*saved_badge)
+            app._sync_scan_controls()
+            app._sync_progress()
+            root.update()
+
     def test_prefilter_controls_and_candidate_only_history(self) -> None:
         root, app = self.root, self.app
         self.assertEqual(app.prefilter_counts, {6, 7, 8})

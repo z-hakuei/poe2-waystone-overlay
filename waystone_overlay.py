@@ -2723,15 +2723,15 @@ class WaystoneOverlayApp:
         self.result_detail_var.set(text[:400])
         return True
 
-    def _show_lookup_wait_after_craft(self) -> None:
-        """On pack end keep showing a persistent queue/throttle status."""
+    def _show_lookup_wait_after_batch(self, *, batch_done: str = "本包已制完") -> None:
+        """After a craft pack or backpack scan keep queue/throttle status visible."""
         if self._render_lookup_wait(force=True):
             return
         queued = len(self.active_lookups)
         if queued > 0:
             self.result_var.set("查价中…")
             self.result_detail_var.set(
-                f"本包已制完；仍有 {queued} 张候选在排队/查价，价格会逐张更新。")
+                f"{batch_done}；仍有 {queued} 张候选在排队/查价，价格会逐张更新。")
 
     def _submit_or_cached(self, stats: wa.WaystoneStats, marker: Any, *,
                           force: bool = False, source: str = "",
@@ -4070,6 +4070,10 @@ class WaystoneOverlayApp:
                         self._set_scan_badge("出错", "danger")
                     self._sync_scan_controls()
                     self._sync_progress()
+                    # Backpack scanning uses its own status block, but the
+                    # shared hero must keep the live throttle wait and queue
+                    # count visible after the scan finishes just like crafting.
+                    self._show_lookup_wait_after_batch(batch_done="背包扫描已结束")
         except queue.Empty:
             pass
         except Exception as exc:
@@ -4571,7 +4575,7 @@ class WaystoneOverlayApp:
                         "它们仍会继续查价。")
         self.craft_status_var.set(message)
         self.status_var.set(message[:180])
-        self._show_lookup_wait_after_craft()
+        self._show_lookup_wait_after_batch()
         _log(f"craft done outcome={event.outcome} identified={event.identified} "
              f"crafted={event.crafted} actions={event.actions} "
              f"candidates={self.scan_candidate_count} filtered={self.scan_filtered_count} "
