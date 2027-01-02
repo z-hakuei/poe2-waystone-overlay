@@ -564,6 +564,12 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(app.full_backpack_btn._text, "选择完整背包")
             self.click(app.full_backpack_btn)
             self.assertIn("还没有保存的完整背包", app.scan_status_var.get())
+            self.assertEqual(app.craft_full_backpack_btn._text, "选择完整背包")
+            self.assertEqual(app.craft_full_backpack_btn._kind, "primary")
+            self.assertEqual(app.craft_full_backpack_btn._size, "compact")
+            self.click(app.craft_full_backpack_btn)
+            root.update()
+            self.assertIn("还没有保存的完整背包", app.craft_status_var.get())
             self.assertEqual(app.scan_selection_var.get(), "未标定")
 
             app.scan_pitch_var.set("100")
@@ -668,6 +674,23 @@ class RedesignedUiTests(unittest.TestCase):
             selected = wcal.load_calibration(path)
             self.assertEqual(selected["scan_points"]["last_end"], [1300, 600])
 
+            # The extra button inside the auto-craft panel restores the same
+            # shared preset and reports feedback in the visible craft status.
+            app._set_scan_point("first_end", (100, 300))
+            app._set_scan_point("last_end", (400, 300))
+            root.update()
+            self.assertIn("自选范围 · 3 列 × 2 行 = 6 格", app.craft_region_var.get())
+            self.click(app.craft_full_backpack_btn)
+            root.update()
+            self.assertEqual(app.scan_point_first_end, (100, 600))
+            self.assertEqual(app.scan_point_last_end, (1300, 600))
+            self.assertEqual(app.scan_selection_var.get(), "整个背包 · 5 行 × 12 列 = 60 格")
+            self.assertEqual(app.craft_region_var.get(),
+                             "当前选取范围：整个背包 · 5 行 × 12 列 = 60 格")
+            self.assertIn("已选择保存的完整背包", app.craft_status_var.get())
+            self.assertIn("已选择保存的完整背包", app.scan_status_var.get())
+            self.assertIn("60 格", app.status_var.get())
+
             # And it survives another restart without any recalibration.
             clear_memory()
             self.assertTrue(app._restore_calibration())
@@ -727,7 +750,8 @@ class RedesignedUiTests(unittest.TestCase):
         section_controls = [
             *app.prefilter_buttons.values(), app.prefilter_regex_btn,
             app.scan_guide_btn, app.preview_btn, app.pitch_cal_btn,
-            app.full_backpack_btn, app.stats_toggle_btn, app.scan_toggle_btn,
+            app.full_backpack_btn, app.craft_full_backpack_btn,
+            app.stats_toggle_btn, app.scan_toggle_btn,
             app.profit_toggle_btn, app.profit_rules_btn, app.craft_toggle_btn, app.help_btn,
             app.craft_rules_help_btn, app.profit_details_btn,
         ]

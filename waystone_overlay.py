@@ -1351,10 +1351,18 @@ class WaystoneOverlayApp:
                          side="left", fill="x", expand=True)
             card.refresh_height()
 
-        tk.Label(cc, textvariable=self.craft_region_var, bg=wui.SURFACE,
+        craft_scope_row = tk.Frame(cc, bg=wui.SURFACE)
+        craft_scope_row.pack(fill="x", pady=(px(6), 0))
+        self.craft_full_backpack_btn = wui.RoundedButton(
+            craft_scope_row, "选择完整背包",
+            lambda: self._select_full_backpack(from_craft=True), scale=s,
+            kind="primary", size="compact")
+        self.craft_full_backpack_btn.pack(side="right")
+        tk.Label(craft_scope_row, textvariable=self.craft_region_var, bg=wui.SURFACE,
                  fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w",
-                 justify="left", wraplength=px(craft_inner - 2)).pack(
-                     anchor="w", pady=(px(6), 0))
+                 justify="left", wraplength=px(craft_inner - 120)).pack(
+                     side="left", fill="x", expand=True, padx=(0, px(6)),
+                     pady=(px(4), 0))
 
         craft_actions = tk.Frame(cc, bg=wui.SURFACE)
         craft_actions.pack(fill="x", pady=(px(6), 0))
@@ -3659,18 +3667,23 @@ class WaystoneOverlayApp:
         except (AttributeError, tk.TclError, TypeError, ValueError):
             pass
 
-    def _select_full_backpack(self) -> None:
+    def _select_full_backpack(self, *, from_craft: bool = False) -> None:
         """Restore the saved 5×12 full-backpack preset for this display setup."""
+        def report(message: str) -> None:
+            self.scan_status_var.set(message)
+            if from_craft:
+                self.craft_status_var.set(message)
+
         if self.scan_active or self.craft_active:
             message = "扫描或自动制图进行中，请先停止后再切换选取范围。"
-            self.scan_status_var.set(message)
+            report(message)
             self.status_var.set(message)
             return
         preset = self.full_backpack
         if not isinstance(preset, dict):
             message = ("还没有保存的完整背包：请先把整个背包（5 行 × 12 列 = 60 格）"
                        "用 F5/F6/F7/F9 标定一次。")
-            self.scan_status_var.set(message)
+            report(message)
             self.status_var.set(message)
             return
         try:
@@ -3688,7 +3701,7 @@ class WaystoneOverlayApp:
                 raise ValueError("保存的范围不是 5 行 × 12 列完整背包")
         except Exception as exc:
             message = f"保存的完整背包标定无效（{exc}），请重新标定一次。"
-            self.scan_status_var.set(message)
+            report(message)
             self.status_var.set(message)
             return
         if self._pitch_measure_armed or self._pitch_measure_first is not None:
@@ -3708,7 +3721,7 @@ class WaystoneOverlayApp:
         self._sync_craft_controls()
         self._save_calibration()
         message = (f"已选择保存的完整背包（{rows} 行 × {cols} 列 = {len(cells)} 格）。")
-        self.scan_status_var.set(message)
+        report(message)
         self.status_var.set(message)
         _log(f"full backpack preset selected: cols={cols} rows={rows} cells={len(cells)} "
              f"pitch={pitch_text}")
