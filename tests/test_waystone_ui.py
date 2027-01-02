@@ -6,6 +6,7 @@ exercise the drawn controls with Tk events and verify layout/state feedback.
 from __future__ import annotations
 
 import os
+import json
 import queue
 import shutil
 import sys
@@ -18,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hotkeys  # noqa: E402
 import trade_auth  # noqa: E402
 import waystone_api as wa  # noqa: E402
+import waystone_calibration as wcal  # noqa: E402
 import waystone_craft as wc  # noqa: E402
 import waystone_history as wh  # noqa: E402
 import waystone_overlay as wo  # noqa: E402
@@ -73,10 +75,12 @@ class RedesignedUiTests(unittest.TestCase):
         cls.session_file = Path(__file__).parent / f"_poesessid_test_ui_{os.getpid()}.dat"
         cls.history_file = Path(__file__).parent / f"_history_test_ui_{os.getpid()}.jsonl"
         cls.prefilter_regex_file = Path(__file__).parent / f"_prefilter_regex_test_ui_{os.getpid()}.json"
+        cls.calibration_file = Path(__file__).parent / f"_calibration_test_ui_{os.getpid()}.json"
         cls.login_profile_dir = Path(__file__).parent / f"_login_profile_test_ui_{os.getpid()}"
         shutil.rmtree(cls.login_profile_dir, ignore_errors=True)
         cls.history_file.unlink(missing_ok=True)
         cls.prefilter_regex_file.unlink(missing_ok=True)
+        cls.calibration_file.unlink(missing_ok=True)
         for leftover in (cls.hotkey_config_file,
                          cls.hotkey_config_file.with_name(cls.hotkey_config_file.name + ".tmp"),
                          cls.session_file, cls.session_file.with_name(cls.session_file.name + ".tmp")):
@@ -85,6 +89,7 @@ class RedesignedUiTests(unittest.TestCase):
             os.environ, {"WAYSTONE_OVERLAY_HOTKEYS": str(cls.hotkey_config_file),
                          "WAYSTONE_OVERLAY_SESSION": str(cls.session_file),
                          "WAYSTONE_OVERLAY_HISTORY": str(cls.history_file),
+                         "WAYSTONE_OVERLAY_CALIBRATION": str(cls.calibration_file),
                          "WAYSTONE_OVERLAY_PREFILTER_REGEX": str(cls.prefilter_regex_file),
                          "WAYSTONE_OVERLAY_LOGIN_PROFILE": str(cls.login_profile_dir)})
         cls.hotkey_env.start()
@@ -115,6 +120,8 @@ class RedesignedUiTests(unittest.TestCase):
                              cls.session_file.with_name(cls.session_file.name + ".tmp"),
                              cls.history_file,
                              cls.prefilter_regex_file,
+                             cls.calibration_file,
+                             cls.calibration_file.with_name(cls.calibration_file.name + ".tmp"),
                              cls.session_file.with_name("login_result.txt")):
                 leftover.unlink(missing_ok=True)
             shutil.rmtree(cls.login_profile_dir, ignore_errors=True)
@@ -393,6 +400,96 @@ class RedesignedUiTests(unittest.TestCase):
             app.scan_status_var.set("批量扫描未开始。")
             app.status_var.set("就绪")
             root.update()
+
+    def test_whole_backpack_calibration_is_saved_and_restored(self) -> None:
+        root, app = self.root, self.app
+        path = app.calibration_path
+        original_pitch = app.scan_pitch_var.get()
+        self.assertEqual(path, self.calibration_file)
+
+        def clear_memory() -> None:
+            app.scan_pitch_var.set(original_pitch)
+            for variable in (app.scan_start_var, app.scan_end_var, app.scan_last_end_var):
+                variable.set("—")
+            app.scan_point_start = app.scan_point_first_end = app.scan_point_last_end = None
+            for orb in wc.ORB_KEYS:
+                app.craft_orbs[orb] = None
+                app.craft_position_vars[orb].set("未记录")
+            app._update_scan_shape()
+            app._set_scan_badge("未开始", "neutral")
+            app._sync_scan_controls()
+            app.scan_status_var.set("批量扫描未开始。")
+            app.craft_status_var.set("自动制图尚未开始：先记录三种通货位置。")
+            app.status_var.set("就绪")
+            root.update()
+
+        try:
+            path.unlink(missing_ok=True)
+            path.with_name(path.name + ".tmp").unlink(missing_ok=True)
+            clear_memory()
+            app.scan_pitch_var.set("100")
+            app._set_scan_point("start", (100, 100))
+            app._set_scan_point("first_end", (100, 600))
+            app._set_scan_point("last_end", (1300, 600))
+            root.update()
+            self.assertEqual(app.scan_shape_var.get(), "将扫 12 列 × 5 行 = 60 格")
+            self.assertIn("整个背包", app.scan_hotkey_hint_var.get())
+            self.assertIn("已保存", app.scan_status_var.get())
+            self.assertIn("下次启动自动恢复", app.status_var.get())
+            first = wcal.load_calibration(path)
+            self.assertEqual(first["pitch"], "100")
+            self.assertEqual(first["scan_points"], {
+                "start": [100, 100], "first_end": [100, 600], "last_end": [1300, 600]})
+
+            orb_coords = {"alchemy": (1400, 100), "exalt": (1450, 100), "vaal": (1500, 100)}
+            with mock.patch.object(wo.winput, "is_game_foreground", return_value=True):
+                for orb, pos in orb_coords.items():
+                    with mock.patch.object(wo, "get_cursor_pos", return_value=pos):
+                        app._capture_orb_hotkey(orb)
+            self.assertIn("已保存", app.craft_status_var.get())
+            saved = wcal.load_calibration(path)
+            self.assertEqual(saved["orb_positions"], {
+                orb: list(pos) for orb, pos in orb_coords.items()})
+
+            # Simulate restarting the app: memory is cleared, then the startup
+            # restore path reads the one saved whole-backpack snapshot.
+            clear_memory()
+            self.assertTrue(app._restore_calibration())
+            root.update()
+            self.assertEqual(app.scan_pitch_var.get(), "100")
+            self.assertEqual(app.scan_point_start, (100, 100))
+            self.assertEqual(app.scan_point_first_end, (100, 600))
+            self.assertEqual(app.scan_point_last_end, (1300, 600))
+            self.assertEqual(app.scan_start_var.get(), "(100, 100)")
+            self.assertEqual(app.scan_end_var.get(), "(100, 600)")
+            self.assertEqual(app.scan_last_end_var.get(), "(1300, 600)")
+            self.assertEqual(app.scan_shape_var.get(), "将扫 12 列 × 5 行 = 60 格")
+            self.assertEqual(app.scan_badge._text, "已标定 3/3")
+            for orb, pos in orb_coords.items():
+                self.assertEqual(app.craft_orbs[orb], pos)
+                self.assertEqual(app.craft_position_vars[orb].get(), f"({pos[0]}, {pos[1]})")
+            self.assertIn("已恢复上次标定", app.scan_status_var.get())
+            self.assertIn("整个背包", app.scan_status_var.get())
+            self.assertIn("三种通货位置", app.scan_status_var.get())
+            self.assertIn("无需重新标定", app.scan_status_var.get())
+            self.assertIn("可直接开始", app.craft_status_var.get())
+            self.assertIn("当前标定位置：整个背包", app.craft_region_var.get())
+
+            # Coordinates are physical pixels tied to the display / UI scale;
+            # do not blindly reuse them after that setup changes.
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw["display"] = [0, 0, 1280, 720]
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            clear_memory()
+            self.assertFalse(app._restore_calibration())
+            self.assertIsNone(app.scan_point_start)
+            self.assertEqual(app.scan_shape_var.get(), "等待三点标定")
+            self.assertIn("显示器分辨率", app.scan_status_var.get())
+            self.assertIn("请重新标定整个背包", app.scan_status_var.get())
+        finally:
+            path.unlink(missing_ok=True)
+            path.with_name(path.name + ".tmp").unlink(missing_ok=True)
+            clear_memory()
 
     def test_button_system_is_uniform_across_main_window_and_dialogs(self) -> None:
         root, app = self.root, self.app

@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hotkeys  # noqa: E402
 import trade_auth  # noqa: E402
 import waystone_api as wa  # noqa: E402
+import waystone_calibration as wcal  # noqa: E402
 import waystone_craft as wc  # noqa: E402
 import waystone_history as wh  # noqa: E402
 import waystone_prefilter as wp  # noqa: E402
@@ -1252,6 +1253,61 @@ class AutoCraftRuleTests(unittest.TestCase):
         ])
         self.assertEqual(cells[1][1] - cells[0][1], 100)
         self.assertEqual(cells[3][0] - cells[0][0], 100)
+
+
+class WholeBackpackCalibrationPersistenceTests(unittest.TestCase):
+    def test_roundtrip_full_5_by_12_backpack_and_three_orb_positions(self) -> None:
+        path = Path(__file__).parent / "_calibration_roundtrip_test.json"
+        points = {"start": (100, 100), "first_end": (100, 600), "last_end": (1300, 600)}
+        orbs = {"alchemy": (1400, 100), "exalt": (1450, 100), "vaal": (1500, 100)}
+        try:
+            path.unlink(missing_ok=True)
+            self.assertTrue(wcal.save_calibration(
+                path, pitch="100", scan_points=points, orb_positions=orbs,
+                display=(0, 0, 1920, 1080), ui_scale=1.0))
+            loaded = wcal.load_calibration(path)
+            self.assertEqual(loaded["pitch"], "100")
+            self.assertEqual(loaded["scan_points"], {
+                "start": [100, 100], "first_end": [100, 600], "last_end": [1300, 600]})
+            self.assertEqual(loaded["orb_positions"], {
+                "alchemy": [1400, 100], "exalt": [1450, 100], "vaal": [1500, 100]})
+            self.assertEqual(loaded["display"], [0, 0, 1920, 1080])
+            self.assertEqual(loaded["ui_scale"], 1.0)
+            # A 5x12 rectangle is exactly 60 snapped cells.
+            from waystone_input import enumerate_cells
+            cells, cols, rows = enumerate_cells(
+                points["start"], points["first_end"], points["last_end"], 100)
+            self.assertEqual((cols, rows, len(cells)), (12, 5, 60))
+        finally:
+            path.unlink(missing_ok=True)
+            path.with_name(path.name + ".tmp").unlink(missing_ok=True)
+
+    def test_invalid_snapshot_is_rejected_without_overwriting_good_file(self) -> None:
+        path = Path(__file__).parent / "_calibration_invalid_test.json"
+        try:
+            path.unlink(missing_ok=True)
+            # Duplicate orb positions and non-positive pitch must be refused.
+            self.assertFalse(wcal.save_calibration(
+                path, pitch="100",
+                scan_points={"start": (1, 1), "first_end": (1, 2), "last_end": (2, 2)},
+                orb_positions={"alchemy": (5, 5), "exalt": (5, 5), "vaal": (7, 7)},
+                display=(0, 0, 1920, 1080), ui_scale=1.0))
+            self.assertFalse(path.exists())
+            self.assertFalse(wcal.save_calibration(
+                path, pitch="bad",
+                scan_points={"start": (1, 1), "first_end": (1, 2), "last_end": (2, 2)},
+                orb_positions=None, display=(0, 0, 1920, 1080), ui_scale=1.0))
+            path.write_text("{broken", encoding="utf-8")
+            self.assertEqual(wcal.load_calibration(path), {})
+            path.write_text(json.dumps({"schema": 1, "pitch": "100",
+                                        "scan_points": {"start": [1, 1]}}),
+                            encoding="utf-8")
+            loaded = wcal.load_calibration(path)
+            self.assertNotIn("scan_points", loaded)
+            self.assertNotIn("orb_positions", loaded)
+        finally:
+            path.unlink(missing_ok=True)
+            path.with_name(path.name + ".tmp").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
