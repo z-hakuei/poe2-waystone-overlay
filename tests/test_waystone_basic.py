@@ -978,6 +978,7 @@ class AutoCraftRuleTests(unittest.TestCase):
 
         clock = Clock()
         io = FakeIO()
+        started_at = clock.now
         runner = wc.CraftRunner(io, cells, orb_positions,
                                 sleep_fn=clock.sleep, clock_fn=clock.time)
         runner.start()
@@ -1006,6 +1007,9 @@ class AutoCraftRuleTests(unittest.TestCase):
         self.assertEqual(io.maps[cells[3]], {"rarity": "Rare", "mods": 6, "corrupted": True})
         self.assertEqual(io.maps[cells[4]], {"rarity": "Rare", "mods": 6, "corrupted": True})
         self.assertEqual(io.cursor, (5, 5))
+        # Fast path: 15 currency uses on 6 cells previously spent ~21 seconds
+        # in fixed waits; adaptive confirmation keeps the fake-clock run below 7s.
+        self.assertLess(clock.now - started_at, 7.0)
 
     def test_runner_aborts_after_exalt_does_not_increase_count(self) -> None:
         class Clock:
@@ -1077,6 +1081,94 @@ class AutoCraftRuleTests(unittest.TestCase):
         self.assertEqual(io.applied, ["exalt"])
         self.assertEqual(runner.action_counts, {"alchemy": 0, "exalt": 1, "vaal": 0})
         self.assertEqual(finished.crafted, 0)
+
+    def test_runner_polls_copy_until_delayed_state_update_without_second_click(self) -> None:
+        class Clock:
+            now = 0.0
+
+            def sleep(self, seconds: float) -> None:
+                self.now += seconds
+
+            def time(self) -> float:
+                return self.now
+
+        cell = (100, 100)
+        orb_positions = {"alchemy": (10, 10), "exalt": (20, 20), "vaal": (30, 30)}
+        orb_clipboard = {"alchemy": "Orb of Alchemy", "exalt": "Exalted Orb",
+                         "vaal": "Vaal Orb"}
+
+        class DelayedIO:
+            cursor = (5, 5)
+            seq = 0
+            clipboard = ""
+            held = None
+
+            def __init__(self) -> None:
+                self.mods = 5
+                self.corrupted = False
+                self.exalt_reads = 0
+                self.delay_reads: int | None = None
+                self.applied: list[str] = []
+
+            def cursor_pos(self): return self.cursor
+
+            def move_cursor(self, x, y):
+                self.cursor = (int(x), int(y))
+                return True
+
+            def game_is_foreground(self): return True
+
+            def right_click(self):
+                self.held = next((orb for orb, pos in orb_positions.items() if pos == self.cursor), None)
+
+            def left_click(self):
+                orb, self.held = self.held, None
+                if self.cursor != cell or orb is None:
+                    return
+                self.applied.append(orb)
+                if orb == "exalt":
+                    self.delay_reads = 2  # two stale reads before game shows the new mod
+                elif orb == "vaal":
+                    self.corrupted = True
+
+            def send_copy(self):
+                self.seq += 1
+                orb = next((name for name, pos in orb_positions.items() if pos == self.cursor), None)
+                if orb is not None:
+                    self.clipboard = "Rarity: Currency\n" + orb_clipboard[orb] + "\n"
+                else:
+                    if self.delay_reads is not None:
+                        if self.delay_reads > 0:
+                            self.delay_reads -= 1
+                        else:
+                            self.mods = 6
+                            self.delay_reads = None
+                        self.exalt_reads += 1
+                    self.clipboard = craft_text("Rare", self.mods, self.corrupted)
+
+            def clipboard_sequence(self): return self.seq
+
+            def read_clipboard_text(self): return self.clipboard
+
+        clock = Clock()
+        io = DelayedIO()
+        runner = wc.CraftRunner(io, [cell], orb_positions,
+                                sleep_fn=clock.sleep, clock_fn=clock.time)
+        runner.start()
+        runner.join(3.0)
+        finished = None
+        while not runner.events.empty():
+            event = runner.events.get_nowait()
+            if isinstance(event, wc.CraftFinished):
+                finished = event
+        self.assertIsNotNone(finished)
+        self.assertEqual(finished.outcome, "finished", finished.message)
+        self.assertEqual(runner.crafted, 1)
+        self.assertEqual(runner.action_counts, {"alchemy": 0, "exalt": 1, "vaal": 1})
+        # One Exalt click, then at least three read-only copies (two stale reads).
+        self.assertEqual(io.applied, ["exalt", "vaal"])
+        self.assertGreaterEqual(io.exalt_reads, 3)
+        self.assertEqual((io.mods, io.corrupted), (6, True))
 
     def test_runner_preflight_rejects_wrong_orb_slot_before_any_click(self) -> None:
         class Clock:

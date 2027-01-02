@@ -46,11 +46,17 @@ _ORB_NAME_ALIASES: dict[str, frozenset[str]] = {
 MAX_RARE_AFFIXES = 6
 ALCHEMY_RESULT_AFFIXES = 4
 
-_MOVE_SETTLE_S = 0.08
-_HOVER_READ_S = 0.22
-_AFTER_ORB_CLICK_S = 0.22
-_AFTER_ITEM_CLICK_S = 0.75
-_AFTER_COPY_S = 0.06
+# Fast path: short fixed pauses, then re-read the item until the expected state
+# transition is visible (bounded by _ACTION_CONFIRM_TIMEOUT_S).  A slower PC
+# simply takes another read; it is never sent a second currency click by this
+# confirmation loop.
+_MOVE_SETTLE_S = 0.035
+_HOVER_READ_S = 0.16
+_AFTER_ORB_CLICK_S = 0.10
+_AFTER_ITEM_CLICK_S = 0.06
+_AFTER_COPY_S = 0.025
+_ACTION_CONFIRM_RETRY_S = 0.06
+_ACTION_CONFIRM_TIMEOUT_S = 1.30
 _COPY_TIMEOUT_S = 1.30
 _COPY_RETRY_TIMEOUT_S = 0.90
 _POLL_STEP_S = 0.02
@@ -372,15 +378,31 @@ class CraftRunner:
                     self.io.left_click()
                     self.action_counts[orb] += 1
                     self._sleep(_AFTER_ITEM_CLICK_S)
-                    self._require_game()
-                    after_text = self._copy_text()
-                    if not wa.looks_like_waystone(after_text):
-                        raise _AbortRun("使用通货后复制到的不是换界石，状态不确定")
-                    try:
-                        after = wa.parse_waystone_text(after_text)
-                    except Exception as exc:
-                        raise _AbortRun(f"使用通货后解析失败，状态不确定：{exc}") from exc
-                    error = validate_after_action(orb, before, after)
+                    # Do not make the user wait a large fixed delay after every
+                    # click.  Poll by copying only (never by clicking again)
+                    # until the expected transition appears or the bounded
+                    # confirmation window expires.
+                    confirm_deadline = self._clock() + _ACTION_CONFIRM_TIMEOUT_S
+                    after = None
+                    error = "尚未读到状态更新"
+                    while True:
+                        self._require_game()
+                        after_text = self._copy_text()
+                        if not wa.looks_like_waystone(after_text):
+                            error = "使用通货后复制到的不是换界石，状态不确定"
+                        else:
+                            try:
+                                after = wa.parse_waystone_text(after_text)
+                            except Exception as exc:
+                                error = f"使用通货后解析失败，状态不确定：{exc}"
+                                after = None
+                            else:
+                                error = validate_after_action(orb, before, after) or ""
+                                if not error:
+                                    break
+                        if self._clock() >= confirm_deadline:
+                            break
+                        self._sleep(_ACTION_CONFIRM_RETRY_S)
                     if error:
                         raise _AbortRun(
                             f"第 {index + 1} 格使用{label}后校验失败：{error}。"
