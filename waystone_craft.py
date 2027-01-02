@@ -190,12 +190,14 @@ class CraftIO(Protocol):
 
 @dataclass(frozen=True)
 class CraftEvent:
-    kind: str          # cell | preflight | plan | action | crafted | skip
+    kind: str          # cell | preflight | plan | action | crafted | skip | price
     index: int = 0
     total: int = 0
     orb: str = ""
     message: str = ""
     plan: CraftPlan | None = None
+    stats: wa.WaystoneStats | None = None
+    cell: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -361,6 +363,12 @@ class CraftRunner:
                 except CraftRuleError as exc:
                     self.events.put(CraftEvent(
                         "skip", index=index, total=total, message=str(exc)))
+                    # A skipped map is already in a terminal state (for example
+                    # already corrupted).  It will not be changed by any orb,
+                    # so it is safe to offer its final stats to the local
+                    # prefilter right away too.
+                    self.events.put(CraftEvent(
+                        "price", index=index, total=total, stats=stats, cell=(x, y)))
                     continue
                 self.events.put(CraftEvent(
                     "plan", index=index, total=total, plan=plan,
@@ -420,6 +428,11 @@ class CraftRunner:
                 self.events.put(CraftEvent(
                     "crafted", index=index, total=total,
                     message=f"第 {index + 1} 格完成"))
+                # Vaal validation just read the final item. Submit this map to
+                # the local prefilter/lookup queue now, while the worker moves
+                # on to craft the next map (no second full inventory pass).
+                self.events.put(CraftEvent(
+                    "price", index=index, total=total, stats=before, cell=(x, y)))
         except _StopLoop:
             outcome = "stopped"
             message = "已停止自动制图。当前地图可能只完成了一部分，请手动检查。"

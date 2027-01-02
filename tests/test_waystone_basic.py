@@ -999,6 +999,20 @@ class AutoCraftRuleTests(unittest.TestCase):
         self.assertEqual(len(io.applied), 15)
         self.assertEqual(sum(1 for e in events
                              if isinstance(e, wc.CraftEvent) and e.kind == "skip"), 2)
+        price_events = [e for e in events
+                        if isinstance(e, wc.CraftEvent) and e.kind == "price"]
+        self.assertEqual([e.index for e in price_events], [0, 1, 2, 3, 4])
+        self.assertTrue(all(e.stats is not None and e.stats.corrupted
+                            and e.stats.mod_count == 6 for e in price_events))
+        self.assertEqual([e.cell for e in price_events], cells[:5])
+        # The first finished map is offered to the price pipeline before the
+        # runner begins/finishes the second map.
+        crafted_at = [i for i, e in enumerate(events)
+                      if isinstance(e, wc.CraftEvent) and e.kind == "crafted"]
+        price_at = [i for i, e in enumerate(events)
+                    if isinstance(e, wc.CraftEvent) and e.kind == "price"]
+        self.assertLess(crafted_at[0], price_at[0])
+        self.assertLess(price_at[0], crafted_at[1])
         # Rare with one affix takes five Exalteds, not Alchemy; a Rare six-mod
         # goes straight to Vaal; pre-corrupted and non-waystone cells are skipped.
         self.assertEqual(io.maps[cells[2]], {"rarity": "Rare", "mods": 6, "corrupted": True})
