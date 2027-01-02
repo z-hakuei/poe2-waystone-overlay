@@ -743,7 +743,10 @@ class WaystoneOverlayApp:
         self.full_backpack: dict[str, Any] | None = None
         self.scan_status_var = tk.StringVar(value="批量扫描未开始。")
         self.scan_progress_var = tk.StringVar(value="")
-        self.scan_confirm_var = tk.BooleanVar(value=False)
+        # One shared high-risk acknowledgement for both synthetic-input
+        # workflows.  Old attribute names stay aliases to the same BooleanVar.
+        self.risk_confirm_var = tk.BooleanVar(value=False)
+        self.scan_confirm_var = self.risk_confirm_var
         # Auto-crafting: same map grid, plus three fixed currency-slot positions.
         self.craft_active = False
         self.craft_runner: wc.CraftRunner | None = None
@@ -757,7 +760,7 @@ class WaystoneOverlayApp:
             value="自动制图尚未开始：先记录三种通货位置。")
         self.craft_progress_var = tk.StringVar(value="")
         self._craft_outcome_badge: tuple[str, str] | None = None
-        self.craft_confirm_var = tk.BooleanVar(value=False)
+        self.craft_confirm_var = self.risk_confirm_var
         self.craft_region_var = tk.StringVar(
             value=f"当前选取范围：{self.scan_selection_var.get()}")
         self.scan_selection_var.trace_add(
@@ -1098,21 +1101,6 @@ class WaystoneOverlayApp:
                  justify="left", wraplength=px(craft_inner - 2)).pack(
                      anchor="w", pady=(px(6), 0))
 
-        risk = wui.RoundedPanel(
-            cc, width=craft_inner, scale=s, radius=10, fill=wui.WARNING_BG,
-            border=wui.WARNING_BORDER, pad_x=12, pad_y=6)
-        risk.pack(fill="x", pady=(px(6), 0))
-        rr = risk.body
-        self.craft_confirm_cb = wui.CheckRow(
-            rr, self.craft_confirm_var,
-            "高风险操作 · 自动移动鼠标、点击并消耗通货。\n"
-            "每张制好立即送预筛；可能导致封号或物品变化。\n"
-            "勾选一次后本次运行期间持续有效；可随时手动取消。",
-            command=self._on_craft_confirm_changed, scale=s, font_size=9,
-            fg=wui.WARNING_TEXT, accent=wui.WARNING, check_fg="#25190F")
-        self.craft_confirm_cb.pack(anchor="w")
-        risk.refresh_height()
-
         craft_actions = tk.Frame(cc, bg=wui.SURFACE)
         craft_actions.pack(fill="x", pady=(px(6), 0))
         self.craft_start_btn = wui.RoundedButton(
@@ -1239,12 +1227,12 @@ class WaystoneOverlayApp:
                      anchor="w", pady=(px(5), 0))
         tk.Label(
             self.profit_content,
-            text="口径：未过预筛按可编辑阶级规则补价，其余未定价按 0。"
-                 "净收益 = 销售额 − 通货成本 − 收图成本（每包 60 张，按成功张数 ÷ 60 折算）。"
-                 "历史计入已结束轮次（含提前停止）中实际完成的成品，折算每 60 张；不含税/上架/未售风险。",
+            text="口径：未过预筛按规则补价，其余未定价按0；"
+                 "净收益=销售额−通货成本−收图成本（每包60张按成功张数折算）。"
+                 "历史含已结束及提前停止轮次的成品。",
             bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
             justify="left", wraplength=px(profit_inner - 2)).pack(
-                anchor="w", pady=(px(3), px(2)))
+                anchor="w", pady=(px(2), px(1)))
         self.profit_panel.refresh_height()
 
         # ---- Parsed attributes: one quiet surface, compact typographic grid --
@@ -1436,20 +1424,6 @@ class WaystoneOverlayApp:
         self.scan_shape_label.bind("<Configure>", self._fit_scan_shape_wrap)
         self.scan_shape_label.pack(side="right", fill="x", expand=True)
 
-        risk = wui.RoundedPanel(details, width=inner_w, scale=s, radius=10,
-                                fill=wui.WARNING_BG, border=wui.WARNING_BORDER,
-                                pad_x=12, pad_y=6)
-        risk.pack(fill="x", pady=(px(6), 0))
-        rb = risk.body
-        self.scan_confirm_cb = wui.CheckRow(
-            rb, self.scan_confirm_var,
-            "高风险操作 · 自动移动鼠标并发送 Ctrl+Alt+C。\n"
-            "可能导致封号；勾选表示我已知晓并同意承担风险。",
-            command=self._on_scan_confirm_changed, scale=s, font_size=9,
-            fg=wui.WARNING_TEXT, accent=wui.WARNING, check_fg="#25190F")
-        self.scan_confirm_cb.pack(anchor="w")
-        risk.refresh_height()
-
         scan_actions = tk.Frame(details, bg=wui.SURFACE)
         self.scan_actions = scan_actions
         scan_actions.pack(fill="x", pady=(px(6), 0))
@@ -1477,12 +1451,32 @@ class WaystoneOverlayApp:
         self.scan_status_label.pack(fill="x", pady=(px(4), 0))
         scan_panel.refresh_height()
 
+        # ---- Shared high-risk acknowledgement: always visible at the bottom --
+        # It applies to both synthetic-input workflows (auto-craft and batch
+        # scan).  There is deliberately only one checkbox/card in the UI.
+        risk = wui.RoundedPanel(
+            r, width=content_w, scale=s, radius=12, fill=wui.WARNING_BG,
+            border=wui.WARNING_BORDER, pad_x=8, pad_y=2)
+        risk.pack(fill="x", padx=px(outer))
+        self.risk_panel = risk
+        self.risk_confirm_cb = wui.CheckRow(
+            risk.body, self.risk_confirm_var,
+            "高风险操作 · 移动鼠标、点击、发送 Ctrl+Alt+C；制图消耗通货。\n"
+            "可能封号或改变物品；勾选即同意，本次运行有效，可手动取消。",
+            command=self._on_risk_confirm_changed, scale=s, font_size=9,
+            fg=wui.WARNING_TEXT, accent=wui.WARNING, check_fg="#25190F")
+        self.risk_confirm_cb.pack(anchor="w")
+        # Compatibility aliases: both workflows share exactly this checkbox.
+        self.craft_confirm_cb = self.risk_confirm_cb
+        self.scan_confirm_cb = self.risk_confirm_cb
+        risk.refresh_height()
+
         # ---- Status footer ---------------------------------------------------
         self.status_var = tk.StringVar(value="就绪")
         footer = tk.Frame(r, bg=wui.BG)
         self.footer = footer
         self._footer_padx = px(outer)
-        self._footer_pady = (px(6), px(8))
+        self._footer_pady = (px(4), px(4))
         footer.pack(fill="x", padx=self._footer_padx, pady=self._footer_pady)
         dot_size = px(10)
         self.status_dot = tk.Canvas(footer, width=dot_size, height=dot_size, bg=wui.BG,
@@ -1503,7 +1497,7 @@ class WaystoneOverlayApp:
         self._section_toggles = {
             "craft": self.craft_toggle_btn, "profit": self.profit_toggle_btn,
             "stats": self.stats_toggle_btn, "scan": self.scan_toggle_btn}
-        self._set_expanded_section("scan", refit=False)
+        self._set_expanded_section("craft", refit=False)
         self._sync_craft_controls()
         self._sync_craft_progress()
 
@@ -2182,9 +2176,11 @@ class WaystoneOverlayApp:
         except (AttributeError, tk.TclError):
             pass
 
-    def _on_scan_confirm_changed(self) -> None:
+    def _on_risk_confirm_changed(self) -> None:
+        """The single shared checkbox gates both scan and auto-craft."""
         self._sync_scan_controls()
         self._sync_status_style()
+        self._sync_craft_controls()
 
     def _set_scan_badge(self, text: str, kind: str) -> None:
         try:
@@ -2699,7 +2695,7 @@ class WaystoneOverlayApp:
                 "blocks": [
                     ("lead", "把符合配方的换界石自动做成可出售的地图，并查参考价；也可以只扫描查价，不消耗通货。"),
                     ("p", f"1. 先标定：{hk['start']} / {hk['first_end']} / {hk['last_end']} 标地图范围；{hk['orb_alchemy']} / {hk['orb_exalt']} / {hk['orb_vaal']} 记录点金石、崇高石、瓦尔宝珠的位置。只需做一次。"),
-                    ("p", f"2. 自动制图：按 {hk['craft']} 展开「自动制图并标价」→ 勾选一次高风险确认（本次运行有效）→ 点「开始制图并标价」→ 切回游戏后不要动鼠标。再按 {hk['craft']} 停止。"),
+                    ("p", f"2. 自动制图：按 {hk['craft']} 展开「自动制图并标价」→ 在窗口最下方勾选一次共用高风险确认（本次运行有效）→ 点「开始制图并标价」→ 切回游戏后不要动鼠标。再按 {hk['craft']} 停止。"),
                     ("p", f"3. 只查价：按 {hk['scan']} 扫描已有地图，不消耗通货、不改变物品。单张：鼠标指向地图按 Ctrl+C；按 {hk['query']} 重查。按 {hk['clear']} 停止/清除标记。"),
                     ("p", "T14 / T16 地图会用橙 / 青色的透明描边文字直接标出 T14 / T16，不加边框；没通过预筛也会显示，方便挑出来放进仓库。"),
                     ("warn", "自动制图会真实消耗通货、改变物品，并可能违反 GGG 第三方工具政策导致封号。第一次请只放少量地图试跑。"),
@@ -2743,7 +2739,7 @@ class WaystoneOverlayApp:
                 "title": "只读扫描、单图、范围与保存",
                 "accent": False,
                 "blocks": [
-                    ("p", f"• 只查价：展开「背包批量扫描」、勾选风险确认后，按 {hk['scan']} 或点「开始扫描」。程序逐格移动鼠标并发送 Ctrl+Alt+C，只对本地预筛命中的候选查价。按 {hk['clear']} /「清除」停止并清掉悬浮标记。"),
+                    ("p", f"• 只查价：在主窗口最下方勾选共用高风险确认，再展开「背包批量扫描」，按 {hk['scan']} 或点「开始扫描」。程序逐格移动鼠标并发送 Ctrl+Alt+C，只对本地预筛命中的候选查价。按 {hk['clear']} /「清除」停止并清掉悬浮标记。"),
                     ("p", "• 单图查价：鼠标指向换界石按 Ctrl+C，主窗口会显示 Trade2 建议挂单价；按 F8 可重查当前剪贴板。"),
                     ("p", "• 预筛：展开「换界石属性」可切换 6 / 7 / 8 词开关，也可以设置自定义正则。所有按键都能在「设置」里修改。"),
                     ("p", "• 范围与保存：「当前选取范围」会显示实际格数。完整背包是 5 行 × 12 列 = 60 格，可用「选择完整背包」一键恢复。范围、间距、完整背包预设和三种通货位置会自动保存；显示器分辨率或缩放改变后需要重标。"),
@@ -3323,7 +3319,7 @@ class WaystoneOverlayApp:
         if self.scan_active:
             return
         if not self.scan_confirm_var.get():
-            self.scan_status_var.set("请先勾选风险确认。")
+            self.scan_status_var.set("请先勾选风险确认（在窗口最下方，与自动制图共用）。")
             return
         if (self.scan_point_start is None or self.scan_point_first_end is None
                 or self.scan_point_last_end is None):
@@ -3363,7 +3359,7 @@ class WaystoneOverlayApp:
                 f"自动制图进行中，请先按 {self.hotkey_bindings['craft']} 停止，再开始扫描。")
             return False
         if not self.scan_confirm_var.get():
-            self.scan_status_var.set("请先勾选风险确认（自动移动鼠标并发送 Ctrl+Alt+C）。")
+            self.scan_status_var.set("请先在窗口最下方勾选共用高风险确认（自动移动鼠标并发送 Ctrl+Alt+C）。")
             return False
         if (self.scan_point_start is None or self.scan_point_first_end is None
                 or self.scan_point_last_end is None):
@@ -3786,9 +3782,6 @@ class WaystoneOverlayApp:
         self._sync_progress()
 
     # ---- auto-crafting -----------------------------------------------------
-    def _on_craft_confirm_changed(self) -> None:
-        self._sync_craft_controls()
-
     def _sync_craft_controls(self, *_args: Any) -> None:
         if not hasattr(self, "craft_start_btn"):
             return
@@ -3844,7 +3837,7 @@ class WaystoneOverlayApp:
                 count = sum(self.craft_orbs[o] is not None for o in wc.ORB_KEYS)
                 message = f"{label}位置已记录：({x}, {y})"
                 if count == len(wc.ORB_KEYS):
-                    message += "；三种通货位置已齐，勾选风险确认即可开始。"
+                    message += "；三种通货位置已齐，在窗口最下方勾选高风险确认即可开始。"
                     if self._save_calibration():
                         message += " 已保存。"
                 play_soft_chime()
@@ -3889,7 +3882,7 @@ class WaystoneOverlayApp:
         if self.scan_active:
             problem = "批量扫描进行中，请先停止扫描，再开始自动制图。"
         elif not self.craft_confirm_var.get():
-            problem = "请先勾选自动制图风险确认（自动点击并消耗通货）。"
+            problem = "请先在窗口最下方勾选共用高风险确认（自动点击并消耗通货）。"
         elif (self.scan_point_start is None or self.scan_point_first_end is None
               or self.scan_point_last_end is None):
             problem = "请先在主窗口标定三点扫描格（地图沿用该区域）。"
