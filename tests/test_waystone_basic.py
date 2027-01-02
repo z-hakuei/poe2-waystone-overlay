@@ -848,6 +848,52 @@ class AutoCraftRuleTests(unittest.TestCase):
         self.assertEqual(wc.detect_currency("瓦爾寶珠"), "vaal")
         self.assertIsNone(wc.detect_currency("Perfect Exalted Orb"))
 
+    def test_detect_currency_accepts_actual_tooltip_samples_with_optional_price_tag(self) -> None:
+        alchemy = """物品種類: 可堆疊通貨
+稀有度: 通貨
+點金石[1.13E]
+--------
+堆疊數量: 829 / 20
+--------
+將一件普通或魔法物品升級成帶有 4 條隨機詞綴的稀有物品
+--------
+右鍵點擊此物品，再左鍵點擊一件普通或魔法物品來使用。當前詞綴將不會保留。
+按住 Shift 點擊以分開堆疊"""
+        exalt = """物品種類: 可堆疊通貨
+稀有度: 通貨
+崇高石
+--------
+堆疊數量: 481 / 20
+--------
+為一件稀有物品新增一項隨機詞綴
+--------
+右鍵點擊此物品，再左鍵點擊一件稀有物品來使用。稀有物品最多可以擁有六個屬性。
+按住 Shift 點擊以分開堆疊"""
+        vaal = """物品種類: 可堆疊通貨
+稀有度: 通貨
+瓦爾寶珠[3.52E]
+--------
+堆疊數量: 138 / 20
+--------
+隨機改造一件物品並使其汙染
+--------
+右鍵點擊此物品，再左鍵點擊一件物品來使其腐化。請注意，已汙染的物品無法再使用通貨改變其屬性。
+按住 Shift 點擊以分開堆疊"""
+        self.assertEqual(wc.detect_currency(alchemy), "alchemy")
+        self.assertEqual(wc.detect_currency(exalt), "exalt")
+        self.assertEqual(wc.detect_currency(vaal), "vaal")
+        # The suffix is optional: plain extracted tooltip lines also work.
+        self.assertEqual(wc.detect_currency("點金石"), "alchemy")
+        self.assertEqual(wc.detect_currency("崇高石"), "exalt")
+        self.assertEqual(wc.detect_currency("瓦爾寶珠"), "vaal")
+
+    def test_detect_currency_accepts_english_priced_names(self) -> None:
+        self.assertEqual(wc.detect_currency("Orb of Alchemy[0.4E]"), "alchemy")
+        self.assertEqual(wc.detect_currency("Exalted Orb [12E]"), "exalt")
+        self.assertEqual(wc.detect_currency("Vaal Orb[2C]"), "vaal")
+        # A variant still must not be mistaken for the base orb.
+        self.assertIsNone(wc.detect_currency("Greater Exalted Orb[12E]"))
+
     def test_runner_crafts_rarities_and_skips_corrupted_or_nonmaps(self) -> None:
         class Clock:
             now = 0.0

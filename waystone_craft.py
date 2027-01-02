@@ -108,9 +108,19 @@ def plan_for(stats: Any) -> CraftPlan:
 
 
 def detect_currency(text: str) -> str | None:
-    """Identify a known base currency from its copied tooltip name line."""
+    """Identify a known base currency from its copied tooltip name line.
+
+    Other overlays can append a price tag to the copied name, for example
+    ``點金石[1.13E]`` or ``Orb of Alchemy [1.13E]``. Strip only trailing
+    bracketed annotations before the exact base-currency name comparison;
+    this still rejects Greater/Perfect variants.
+    """
     for raw in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        name = raw.strip().strip("*").strip().casefold()
+        name = (raw.replace("\u200b", "").replace("\xa0", " ").strip()
+                .strip("*").strip())
+        while name.endswith("]") and "[" in name:
+            name = name.rsplit("[", 1)[0].rstrip()
+        name = name.casefold()
         for orb in ORB_KEYS:
             if name in _ORB_NAME_ALIASES[orb]:
                 return orb
