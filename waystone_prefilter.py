@@ -2,9 +2,11 @@
 
 The rule is deliberately high-recall.  v2.1 came from the 2027-01-01 history
 report; v2.2 (2027-01-02) keeps its stat/pair rules and makes every T16+ map a
-direct candidate after new labels showed all sampled T16 maps were >=3C.  It
-is only a coarse candidate mark: a candidate still has to be price-checked,
-and a match is not a promise of a particular selling price.
+direct candidate after new labels showed all sampled T16 maps were >=3C.
+v2.3 additionally makes every exact 8-modifier map a direct candidate,
+regardless of its other stats or tier.  It is only a coarse candidate mark:
+a candidate still has to be price-checked, and a match is not a promise of a
+particular selling price.
 """
 from __future__ import annotations
 
@@ -18,7 +20,7 @@ from typing import Iterable
 
 from waystone_api import WaystoneStats
 
-RULE_NAME = "历史高召回规则 v2.2 2027-01-02 (T16全收+含组合)"
+RULE_NAME = "历史高召回规则 v2.3 2027-01-02 (8词全收+T16全收+含组合)"
 DEFAULT_COUNTS: frozenset[int] = frozenset({6, 7, 8})
 
 
@@ -117,9 +119,25 @@ def _tier_has() -> str:
     return f"(?=[\\s\\S]*換界石（階級\\s*{_ge_digits(16)}）)"
 
 
+def _eight_modifiers_has() -> str:
+    """Regex branch for texts with exactly eight real prefix/suffix headers."""
+    header = (
+        r"(?m:^[ \t]*\{(?=[^\r\n]*(?i:前綴|後綴|前缀|后缀|prefix|suffix))"
+        r"(?![^\r\n]*(?i:implicit|enchant))[^\r\n]*\}[ \t]*$)"
+    )
+    eight = r"(?:[\s\S]*?" + header + "){8}"
+    nine = r"(?:[\s\S]*?" + header + "){9}"
+    # Matches at least eight affix headers and rejects a ninth.  Parser exact
+    # count == 8 is authoritative at runtime; this keeps the exported regex
+    # equivalent for the same pasted text.
+    # Anchor at the beginning of the copied text: an unanchored negative
+    # lookahead could start after the first header and only see eight left.
+    return f"\\A(?={eight})(?!{nine})"
+
+
 @lru_cache(maxsize=1)
 def builtin_regex() -> str:
-    """Return a regex equivalent to the built-in v2.2 rule (zh-TW copy).
+    """Return a regex equivalent to the built-in v2.3 rule (zh-TW copy).
 
     Python lookaheads let us express pairs without depending on the order of
     stat lines.  The app's parsed-number rule remains authoritative; this is
@@ -135,6 +153,10 @@ def builtin_regex() -> str:
     # conditional T16 branch missed the 38 plain T16 maps that had no
     # secondary stat qualifier.
     parts.append(_tier_has())
+    # v2.3: every exact 8-modifier map is a direct candidate regardless of
+    # tier or stat rolls.  The affix headers are present in advanced copies
+    # (Ctrl+Alt+C), which is what gives the parser an exact count.
+    parts.append(_eight_modifiers_has())
     return "(?:" + "|".join(parts) + ")"
 
 
@@ -174,6 +196,10 @@ def custom_matches(stats: WaystoneStats, patterns: Iterable[str]) -> tuple[str, 
 def rule_reasons(stats: WaystoneStats) -> tuple[str, ...]:
     """Return human-readable reasons the historical high-recall rule hit."""
     reasons: list[str] = []
+    # v2.3: eight-mod rolls are valuable even with no unusually high stat:
+    # allow every exact 8-modifier map through local prefilter unconditionally.
+    if bool(stats.mod_count_is_exact) and stats.mod_count == 8:
+        reasons.append("8词全收")
     # v2.2: T16+ is now a direct catch-all.  New 2027-01-02 labels showed the
     # old secondary-stat gate missed 38 plain T16 maps, all worth >=3C
     # (3-4C), while every sampled T16 was >=3C (104/104 unique texts).
@@ -227,13 +253,12 @@ def classify(stats: WaystoneStats,
              custom_patterns: Iterable[str] = ()) -> PrefilterDecision:
     """Classify locally; never performs network/API calls.
 
-    Default counts are 6 (补漏), 7 and 8.  History shows that restricting to
-    7/8 only would miss twelve >=5C six-mod examples (all T16 or high monster
-    stats), hence the default-on 6-mod safety net.  The rule combines single
-    high thresholds with systematic pair/synergy clauses; see ``rule_reasons``.
-    If the parser could only estimate the affix count, do not trust the count
-    as a hard gate — let the historical rule decide so a valuable map is not
-    dropped by a bad count.
+    Default counts are 6 (补漏), 7 and 8.  When the 8-mod switch is enabled
+    (default), every exact 8-modifier map is a candidate via the direct
+    ``8词全收`` rule, regardless of tier/stats.  The 7/6 switches still
+    require the historical stat/pair clauses.  If the parser could only
+    estimate the affix count, do not trust the count as a hard gate — let the
+    historical rule decide so a valuable map is not dropped by a bad count.
     """
     reasons = rule_reasons(stats)
     allowed = tuple(sorted(set(int(x) for x in allowed_counts)))

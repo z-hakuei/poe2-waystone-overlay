@@ -1266,7 +1266,7 @@ class RedesignedUiTests(unittest.TestCase):
         try:
             shown = app._prefilter_regex_text.get("1.0", "end-1c")
             self.assertEqual(shown, wp.builtin_regex())
-            self.assertIn("2.2", app._prefilter_regex_summary_var.get())
+            self.assertIn("2.3", app._prefilter_regex_summary_var.get())
             with mock.patch.object(root, "clipboard_clear") as clear, \
                     mock.patch.object(root, "clipboard_append") as append, \
                     mock.patch.object(root, "update_idletasks"):
@@ -1917,7 +1917,7 @@ class RedesignedUiTests(unittest.TestCase):
         if app._expanded_section != "craft":
             app._show_section("craft")
             root.update()
-        self.assertEqual(root.title(), "换界石悬浮查价 v0.6.0")
+        self.assertEqual(root.title(), "换界石悬浮查价 v0.6.1")
         self.assertFalse(hasattr(app, "markers"))
         self.assertFalse(hasattr(app, "_scan_expanded"))
         self.assertEqual(app._expanded_section, "craft")
@@ -2323,6 +2323,93 @@ class RedesignedUiTests(unittest.TestCase):
             app._craft_pitch = saved_pitch
             root.update()
             self.assertIsNone(app.tier_highlight)
+
+    def test_exact_seven_and_eight_mod_maps_get_non_overlapping_corner_markers(self) -> None:
+        root, app = self.root, self.app
+        saved_pitch = app._craft_pitch
+        low = dict(
+            pack_size=10, monster_effectiveness=13, item_rarity=25,
+            drop_chance=110, monster_rarity=18, mod_count_is_exact=True,
+            rarity="rare")
+
+        def bbox_in_screen(canvas: tk.Canvas, item: int) -> tuple[int, int, int, int]:
+            x1, y1, x2, y2 = canvas.bbox(item)
+            win = canvas.winfo_toplevel()
+            return (x1 + win.winfo_rootx(), y1 + win.winfo_rooty(),
+                    x2 + win.winfo_rootx(), y2 + win.winfo_rooty())
+
+        def intersects(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+            return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
+
+        try:
+            app._clear_tier_highlights()
+            app._craft_pitch = 100.0
+            eight = wa.WaystoneStats(tier=16, mod_count=8, **low)
+            seven = wa.WaystoneStats(tier=15, mod_count=7, **low)
+            self.assertTrue(app._prefilter_decision(eight).candidate)
+            self.assertIn("8词全收", app._prefilter_decision(eight).rule_reasons)
+            self.assertFalse(app._prefilter_decision(seven).candidate)
+            first, second = (620, 360), (760, 360)
+            app._highlight_stash_tier(eight, first, 100.0)
+            app._highlight_stash_tier(seven, second, 100.0)
+            root.update()
+            overlay = app.mod_count_overlay
+            tier_overlay = app.tier_highlight
+            self.assertIsNotNone(overlay)
+            self.assertIsNotNone(tier_overlay)
+            # T14/T16 overlays keep their own data and rendering conventions.
+            self.assertEqual(tier_overlay.items, {first: 16})
+            self.assertEqual(overlay.items, {first: 8, second: 7})
+            canvas = overlay.canvas
+            self.assertEqual({canvas.type(i) for i in canvas.find_all()}, {"text"})
+            main_items = [i for i in canvas.find_all()
+                          if canvas.itemcget(i, "fill") == wo.MOD_COUNT_MARKER_COLOR]
+            self.assertEqual({canvas.itemcget(i, "text") for i in main_items}, {"8词", "7词"})
+            # One coloured caption + eight dark outline copies per map.
+            self.assertEqual(len(canvas.find_all()), 18)
+            self.assertEqual(sum(canvas.itemcget(i, "fill") == wui.BG
+                                 for i in canvas.find_all()), 16)
+            self.assertEqual(overlay._font.cget("family"), wui.FONT_UI)
+            self.assertEqual(int(overlay._font.cget("size")), 10)
+            self.assertEqual(overlay.win.attributes("-transparentcolor"),
+                             wo.TRANSPARENT_KEY)
+            self.assertTrue(overlay.win.attributes("-topmost"))
+            # Caption is in the top-right quadrant of its own cell (right of
+            # the centred T label and above the lower-centre price badge).
+            by_text = {canvas.itemcget(i, "text"): bbox_in_screen(canvas, i) for i in main_items}
+            for text, cx, cy in (("8词", *first), ("7词", *second)):
+                x1, y1, x2, y2 = by_text[text]
+                self.assertGreater((x1 + x2) / 2, cx)
+                self.assertLess((y1 + y2) / 2, cy)
+                self.assertLessEqual(x2, cx + 100 * 0.48)
+                self.assertGreaterEqual(x1, cx)
+                self.assertLess(y2, cy - 5)
+            self.assertFalse(intersects(by_text["8词"], by_text["7词"]))
+            # On a T16 8-mod map both marks coexist.  The lavender caption
+            # does not intersect the orange T16 glyph box.
+            colors = set(wo.TIER_HIGHLIGHT_COLORS.values())
+            t_main = [i for i in tier_overlay.canvas.find_all()
+                      if tier_overlay.canvas.type(i) == "text"
+                      and tier_overlay.canvas.itemcget(i, "fill") in colors]
+            self.assertEqual([tier_overlay.canvas.itemcget(i, "text") for i in t_main], ["T16"])
+            self.assertFalse(intersects(by_text["8词"], bbox_in_screen(tier_overlay.canvas, t_main[0])))
+
+            # A guessed count is not a definite 7/8-mod map: no marker.
+            estimated = wa.WaystoneStats(tier=15, mod_count=8, **{
+                **low, "mod_count_is_exact": False})
+            before = dict(overlay.items)
+            app._highlight_stash_tier(estimated, (900, 360), 100.0)
+            root.update()
+            self.assertEqual(app.mod_count_overlay.items, before)
+            self.assertNotIn((900, 360), app.mod_count_overlay.items)
+
+            app._clear_tier_highlights()
+            self.assertIsNone(app.mod_count_overlay)
+            self.assertIsNone(app.tier_highlight)
+        finally:
+            app._clear_tier_highlights()
+            app._craft_pitch = saved_pitch
+            root.update()
 
 
 if __name__ == "__main__":

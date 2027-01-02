@@ -482,7 +482,7 @@ class PrefilterTests(unittest.TestCase):
         # Not only the effectiveness+item-rarity example: generic two-of-five
         # near-threshold synergy and other mined pairs must also qualify.
         def st(**kw):
-            base = dict(tier=15, mod_count=8, pack_size=10, monster_effectiveness=13,
+            base = dict(tier=15, mod_count=7, pack_size=10, monster_effectiveness=13,
                         item_rarity=25, drop_chance=110, monster_rarity=18,
                         mod_count_is_exact=True)
             base.update(kw)
@@ -518,13 +518,14 @@ class PrefilterTests(unittest.TestCase):
             values = dict(tier=15, mr=18, eff=13, iir=25, drop=110, pack=10)
             values.update(kw)
             return wa.WaystoneStats(
-                tier=values["tier"], mod_count=8, pack_size=values["pack"],
+                tier=values["tier"], mod_count=values.get("mod_count", 7),
+                pack_size=values["pack"],
                 monster_effectiveness=values["eff"], item_rarity=values["iir"],
                 drop_chance=values["drop"], monster_rarity=values["mr"],
                 mod_count_is_exact=True, raw_text=text(**values))
 
         pattern = wp.builtin_regex()
-        self.assertGreater(len(pattern), 1000)  # full v2.2 builtin, not the short stash v1
+        self.assertGreater(len(pattern), 1000)  # full v2.3 builtin, not the short stash v1
         self.assertTrue(re.search(pattern, self._sample().raw_text))
         low = stats()
         self.assertFalse(wp.rule_reasons(low))
@@ -571,6 +572,56 @@ class PrefilterTests(unittest.TestCase):
             self.assertFalse(wp.classify(custom, custom_patterns=["(["]).candidate)
         finally:
             path.unlink(missing_ok=True)
+
+    def test_v23_every_exact_eight_modifier_map_is_candidate_and_marked_by_regex(self) -> None:
+        low_fields = dict(
+            pack_size=10, monster_effectiveness=13, item_rarity=25,
+            drop_chance=110, monster_rarity=18)
+
+        def raw(n: int) -> str:
+            lines = ["物品種類: 換界石", "稀有度: 稀有", "換界石（階級 14）", "--------",
+                     "物品等級: 80", "--------"]
+            for i in range(n):
+                kind = "前綴" if i % 2 == 0 else "後綴"
+                lines.extend([f'{{ {kind} "測試{i}"(階層：1) }}', f"怪物增加 {i + 1}% 測試效果"])
+            lines.extend(["--------",
+                          "可用於地圖裝置以進入地圖。每個換界石只能被使用一次。"])
+            return "\n".join(lines)
+
+        # A low-roll T14 8-mod map used to miss every stat/tier clause.  It now
+        # passes unconditionally while the explicit 8-mod switch is on.
+        eight = wa.WaystoneStats(tier=14, mod_count=8, mod_count_is_exact=True,
+                                 rarity="rare", raw_text=raw(8), **low_fields)
+        decision = wp.classify(eight)
+        self.assertTrue(decision.candidate)
+        self.assertIn("8词全收", decision.rule_reasons)
+        self.assertEqual(wp.rule_reasons(eight), ("8词全收",))
+        self.assertIn("v2.3", wp.RULE_NAME)
+        # Turning off the 8词 count switch is still an explicit opt-out.
+        self.assertFalse(wp.classify(eight, allowed_counts=(6, 7)).candidate)
+        self.assertFalse(wp.classify(eight, allowed_counts=()).candidate)
+
+        # Only definite 8-mod counts get the unconditional rule; 7-mod maps
+        # still use the historical stat/pair rules, and estimates are not
+        # mislabeled as an exact eight.
+        seven = wa.WaystoneStats(tier=14, mod_count=7, mod_count_is_exact=True,
+                                 rarity="rare", raw_text=raw(7), **low_fields)
+        self.assertFalse(wp.classify(seven).candidate)
+        self.assertEqual(wp.rule_reasons(seven), ())
+        estimated = wa.WaystoneStats(tier=14, mod_count=8, mod_count_is_exact=False,
+                                     rarity="rare", **low_fields)
+        self.assertFalse(wp.classify(estimated).candidate)
+        self.assertEqual(wp.rule_reasons(estimated), ())
+
+        pattern = wp.builtin_regex()
+        parsed8 = wa.parse_waystone_text(raw(8))
+        self.assertEqual((parsed8.tier, parsed8.mod_count, parsed8.mod_count_is_exact),
+                         (14, 8, True))
+        self.assertEqual(bool(re.search(pattern, raw(8))), bool(wp.classify(parsed8).candidate))
+        self.assertIsNotNone(re.search(pattern, raw(8)))
+        # The exported regex uses the same exact boundary as the numeric rule.
+        self.assertIsNone(re.search(pattern, raw(7)))
+        self.assertIsNone(re.search(pattern, raw(9)))
 
 
 class HotkeyConfigTests(unittest.TestCase):

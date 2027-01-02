@@ -45,7 +45,7 @@ import waystone_prefilter as wp
 import waystone_profit as wprofit
 import waystone_ui as wui
 
-APP_VERSION = "v0.6.0"
+APP_VERSION = "v0.6.1"
 APP_TITLE = f"换界石悬浮查价 {APP_VERSION}"
 # The user's full inventory is 5 rows by 12 columns.  These dimensions let
 # the scope label distinguish the complete backpack from a partial selection.
@@ -223,6 +223,11 @@ TRANSPARENT_KEY = "#010203"   # chroma key for -transparentcolor (not used by an
 # High-contrast, text-labelled borders for the two tiers worth pulling out for
 # storage.  Text labels (not colour alone) carry the "存仓" meaning.
 TIER_HIGHLIGHT_COLORS = {14: "#4ADFFF", 16: "#FF9F43"}
+# 7/8-mod maps get a quiet lavender corner caption, clear of both the centred
+# tier caption above and the price badge below.  The number stays readable in
+# the text, so colour is never the only cue.
+MOD_COUNT_MARKERS = frozenset({7, 8})
+MOD_COUNT_MARKER_COLOR = "#D8B4FE"
 
 
 # ---------------------------------------------------------------------------
@@ -739,6 +744,107 @@ class TierHighlightOverlay:
         self.canvas = None
 
 
+class ModCountOverlay:
+    """Small transparent corner captions for exact 7/8-modifier maps.
+
+    The caption lives inside the cell's upper-right corner.  It does not use
+    a frame, move the existing centred T14/T16 caption, or enter the
+    lower-centre price-badge area, so all previous overlays remain readable.
+    Only exact counts are marked: a plain Ctrl+C estimate can over-count
+    hybrid modifiers and must not be presented as a definite 7/8-mod map.
+    """
+
+    _OUTLINE = TierHighlightOverlay._OUTLINE
+
+    def __init__(self, app: "WaystoneOverlayApp") -> None:
+        self.app = app
+        self.items: dict[tuple[int, int], int] = {}
+        self.pitch = 0.0
+        self.alive = True
+        self.win: tk.Toplevel | None = None
+        self.canvas: tk.Canvas | None = None
+        self._font = tkfont.Font(root=app.root, family=wui.FONT_UI,
+                                 size=10, weight="bold")
+
+    def add(self, cell_center: tuple[int, int], mod_count: int,
+            pitch: float) -> bool:
+        count = int(mod_count)
+        if not self.alive or count not in MOD_COUNT_MARKERS:
+            return False
+        self.items[(int(cell_center[0]), int(cell_center[1]))] = count
+        if pitch and pitch > 0:
+            self.pitch = float(pitch)
+        self._draw()
+        return True
+
+    def _draw(self) -> None:
+        if not self.items or self.pitch <= 0 or not self.alive:
+            return
+        s = max(1.0, float(getattr(self.app, "_ui_scale", 1.0)))
+        outline = max(1, int(round(1.5 * s)))
+        margin = max(3, int(round(3 * s)))
+        inset = max(2, int(round(3 * s)))
+        half = self.pitch * 0.48
+        line_h = self._font.metrics("linespace")
+        labels: list[tuple[int, int, int, str]] = []
+        for (cx, cy), count in self.items.items():
+            text = f"{count}词"
+            width = self._font.measure(text)
+            # Top-right corner inside the cell: x is right of the centred
+            # T14/T16 caption; y stays above the price badge at bottom-centre.
+            tx = int(round(cx + half - inset - width / 2))
+            ty = int(round(cy - half + inset + line_h / 2))
+            labels.append((tx, ty, width, text))
+        if not labels:
+            return
+        left = min(tx - width / 2 - outline for tx, _ty, width, _text in labels) - margin
+        right = max(tx + width / 2 + outline for tx, _ty, width, _text in labels) + margin
+        top = min(ty - line_h / 2 - outline for _tx, ty, _width, _text in labels) - margin
+        bottom = max(ty + line_h / 2 + outline for _tx, ty, _width, _text in labels) + margin
+        left, top, right, bottom = (int(round(v)) for v in (left, top, right, bottom))
+        width, height = max(1, right - left), max(1, bottom - top)
+        if self.win is None or self.canvas is None:
+            win = tk.Toplevel(self.app.root)
+            self.win = win
+            win.withdraw()
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            win.configure(bg=TRANSPARENT_KEY)
+            win.attributes("-transparentcolor", TRANSPARENT_KEY)
+            self.canvas = tk.Canvas(
+                win, bg=TRANSPARENT_KEY, highlightthickness=0, bd=0, relief="flat")
+            self.canvas.pack()
+        canvas = self.canvas
+        canvas.delete("all")
+        canvas.configure(width=width, height=height)
+        for tx, ty, _text_width, text in labels:
+            lx, ly = tx - left, ty - top
+            for dx, dy in self._OUTLINE:
+                canvas.create_text(lx + dx * outline, ly + dy * outline, text=text,
+                                   anchor="center", fill=wui.BG, font=self._font)
+            canvas.create_text(lx, ly, text=text, anchor="center",
+                               fill=MOD_COUNT_MARKER_COLOR, font=self._font)
+        if self.win is None:
+            return
+        self.win.geometry(f"{width}x{height}{left:+d}{top:+d}")
+        self.win.update_idletasks()
+        if not self.win.winfo_ismapped():
+            self.win.deiconify()
+        self.app.root.update_idletasks()
+        set_clickthrough(self.win)
+
+    def destroy(self) -> None:
+        self.alive = False
+        self.items.clear()
+        if self.win is not None:
+            try:
+                self.win.destroy()
+            except Exception:
+                pass
+        self.win = None
+        self.canvas = None
+
+
 # ---------------------------------------------------------------------------
 # Background lookups
 # ---------------------------------------------------------------------------
@@ -815,6 +921,7 @@ class WaystoneOverlayApp:
         # Batch scan state
         self.scan_markers: list[CompactMarker] = []
         self.tier_highlight: TierHighlightOverlay | None = None
+        self.mod_count_overlay: ModCountOverlay | None = None
         self.scan_point_start: tuple[int, int] | None = None
         self.scan_point_first_end: tuple[int, int] | None = None
         self.scan_point_last_end: tuple[int, int] | None = None
@@ -2777,7 +2884,7 @@ class WaystoneOverlayApp:
                  fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 9, "bold")).pack(
                      anchor="w", pady=(px(2), 0))
         tk.Label(body,
-                 text="内置 v2.2 是按解析出的数值判断（所有 T16+ 直接入选），下面显示同一规则导出的等效正则（繁體中文原文）。"
+                 text="内置 v2.3 按解析出的数值判断（所有精确 8词图直接入选，T16+ 也直接入选），下面显示同一规则导出的等效正则（繁體中文原文）。"
                       "可复制后改造；自定义正则每行一条，用 Python re.search 匹配完整原文，命中即候选（不受词数开关限制）。",
                  bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w",
                  justify="left", wraplength=px(560)).pack(
@@ -2837,7 +2944,7 @@ class WaystoneOverlayApp:
     def _update_prefilter_regex_summary(self) -> None:
         try:
             self._prefilter_regex_summary_var.set(
-                f"当前生效：内置 v2.2 数值规则 + {len(self.custom_prefilter_patterns)} 条自定义正则")
+                f"当前生效：内置 v2.3 数值规则 + {len(self.custom_prefilter_patterns)} 条自定义正则")
         except (AttributeError, tk.TclError):
             pass
 
@@ -3082,6 +3189,7 @@ class WaystoneOverlayApp:
                     ("p", f"2. 自动制图：按 {hk['craft']} 展开「自动制图并标价」→ 在窗口最下方勾选一次共用高风险确认（本次运行有效）→ 点「开始制图并标价」→ 切回游戏后不要动鼠标。再按 {hk['craft']} 停止。"),
                     ("p", f"3. 只查价：按 {hk['scan']} 扫描已有地图，不消耗通货、不改变物品。单张：鼠标指向地图按 Ctrl+C；按 {hk['query']} 重查。按 {hk['clear']} 停止/清除标记。"),
                     ("p", "T14 / T16 地图会用透明描边文字 + 同色高亮边框标出：T14 青色、T16 橙色；没通过预筛也会显示，方便挑出来放进仓库。"),
+                    ("p", "精确识别为 7 词或 8 词的图会在格子右上角显示淡紫色「7词 / 8词」小标记：同样是透明背景 + 深色描边，不画边框、不移动上方 T14/T16 标签，也不占下方价格牌的位置。词数只是估算值时不打确定词数标记；7/8 词标记与预筛是否通过无关。"),
                     ("warn", "自动制图会真实消耗通货、改变物品，并可能违反 GGG 第三方工具政策导致封号。第一次请只放少量地图试跑。"),
                     ("note", "下面是可以按需再查的详细说明。"),
                 ],
@@ -3105,6 +3213,7 @@ class WaystoneOverlayApp:
                 "blocks": [
                     ("lead", "扫描或制图识别到 T14 / T16 时，会在格子周围画同色高亮边框，并在格子上方显示青色 T14 或橙色 T16。文字和下方价格牌一样是透明背景 + 深色字体描边，只显示 T 阶，没有填充底框，也不挡鼠标点击。"),
                     ("p", f"是否通过预筛都会标，通过预筛的还会同时显示下方价格牌。按 {hk['clear']} /「清除」或开始新一轮时消失。T15 等其他阶级不会加这种标识，物品本身不会被改变。"),
+                    ("p", "精确识别到 7/8 词时，在格子右上角另加淡紫色「7词 / 8词」小标记：不画边框，不移动 T14/T16 标签和下方价格牌的位置。词数只是估算值时不打确定词数标记；标记与是否通过预筛无关。8词图在「8词」开关开启时（默认开启）全部直接进候选，7词图仍照常按数值规则筛选。"),
                 ],
             },
             {
@@ -3991,19 +4100,36 @@ class WaystoneOverlayApp:
 
     def _highlight_stash_tier(self, stats: wa.WaystoneStats,
                               cell: tuple[int, int], pitch: float) -> None:
-        """Mark every T14/T16 map with a storage frame, candidate or not."""
+        """Mark T14/T16 frames and exact 7/8-mod corner captions.
+
+        Both marks are independent of the prefilter decision: they help pick
+        maps for storage even when the map is not price-checked.
+        """
         tier = int(getattr(stats, "tier", 0) or 0)
-        if tier not in TIER_HIGHLIGHT_COLORS:
+        tier_marked = tier in TIER_HIGHLIGHT_COLORS
+        mod_count = getattr(stats, "mod_count", None)
+        mod_marked = (bool(getattr(stats, "mod_count_is_exact", False))
+                      and mod_count in MOD_COUNT_MARKERS)
+        if not tier_marked and not mod_marked:
             return
-        if self.tier_highlight is None or not self.tier_highlight.alive:
-            self.tier_highlight = TierHighlightOverlay(self)
-        self.tier_highlight.add(cell, tier, pitch)
+        if tier_marked:
+            if self.tier_highlight is None or not self.tier_highlight.alive:
+                self.tier_highlight = TierHighlightOverlay(self)
+            self.tier_highlight.add(cell, tier, pitch)
+        if mod_marked:
+            if self.mod_count_overlay is None or not self.mod_count_overlay.alive:
+                self.mod_count_overlay = ModCountOverlay(self)
+            self.mod_count_overlay.add(cell, int(mod_count), pitch)
 
     def _clear_tier_highlights(self) -> None:
         highlight = self.tier_highlight
         self.tier_highlight = None
         if highlight is not None:
             highlight.destroy()
+        mod_overlay = self.mod_count_overlay
+        self.mod_count_overlay = None
+        if mod_overlay is not None:
+            mod_overlay.destroy()
 
     def _drain_results(self) -> None:
         if not self._profit_rates_available and self.currency_rates.primary_per_unit:
