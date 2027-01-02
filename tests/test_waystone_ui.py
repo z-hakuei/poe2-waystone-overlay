@@ -1738,11 +1738,11 @@ class RedesignedUiTests(unittest.TestCase):
         app._show_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=12, sample_size=10, median_chaos=80.0,
             min_chaos=70.0, min_label="70 C", listings=[], trade_url="https://example.invalid/",
-            median_display="5.1 D", min_display="4.5 D",
-            suggested_chaos=75.0, suggested_display="4.8 D"))
-        self.assertEqual(app.result_var.get(), "建议 4.8 D")
+            median_display="8 D", min_display="7 D",
+            suggested_chaos=80.0, suggested_display="8 D"))
+        self.assertEqual(app.result_var.get(), "建议 8 D")
         self.assertEqual(app.result_label.cget("fg"), wui.PRICE_D)
-        self.assertIn("最低 4.5 D", app.result_detail_var.get())
+        self.assertIn("最低 7 D", app.result_detail_var.get())
         app._show_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=12, sample_size=10, median_chaos=0.5,
             min_chaos=0.4, min_label="0.4 C", listings=[], trade_url="https://example.invalid/",
@@ -1784,10 +1784,10 @@ class RedesignedUiTests(unittest.TestCase):
         # The compact badge also colour-codes D / E (same text, different unit).
         marker.set_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=5, sample_size=5, median_chaos=80.0,
-            min_chaos=None, min_label=None, listings=[], median_display="5.1 D",
-            suggested_chaos=75.0, suggested_display="4.8 D"))
+            min_chaos=None, min_label=None, listings=[], median_display="8 D",
+            suggested_chaos=70.0, suggested_display="7 D"))
         self.assertEqual((marker._text, marker._unit, marker._fg),
-                         ("4.8", "D", wui.PRICE_D))
+                         ("7", "D", wui.PRICE_D))
         marker.set_result(wa.PriceLookupResult(
             stats=stats, mode="min", total=5, sample_size=5, median_chaos=0.5,
             min_chaos=None, min_label=None, listings=[], median_display="0.8 E",

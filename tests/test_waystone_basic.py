@@ -204,11 +204,28 @@ class PriceDisplayTests(unittest.TestCase):
         self.assertEqual(rates.format_chaos_price(49.0), ("49", "C"))
         self.assertEqual(rates.format_chaos_price(49.9), ("49.9", "C"))
 
-    def test_5d_and_above_uses_divine(self) -> None:
+    def test_chaos_is_used_unless_listings_are_all_divine(self) -> None:
         rates = self._rates()
-        self.assertEqual(rates.format_chaos_price(50.0), ("5", "D"))
-        self.assertEqual(rates.format_chaos_price(60.0), ("6", "D"))
-        self.assertEqual(rates.format_chaos_price(78.84), ("7.88", "D"))
+        self.assertEqual(rates.format_chaos_price(50.0), ("50", "C"))
+        # High converted value alone is not enough: Chaos listings stay in C.
+        self.assertEqual(rates.format_chaos_price(50.0, ["chaos"]), ("50", "C"))
+        self.assertEqual(rates.format_chaos_price(60.0, ["chaos", "chaos"]), ("60", "C"))
+        # A single non-Divine listing means C, even if the number is a whole D.
+        self.assertEqual(rates.format_chaos_price(50.0, ["divine", "chaos"]), ("50", "C"))
+        self.assertEqual(rates.format_chaos_price(60.0, ["divine", "exalted"]), ("60", "C"))
+        # All-Divine listings still fall back to C when the computed value is
+        # fractional D (e.g. 5.5 D from quartile interpolation), or below 1 D.
+        self.assertEqual(rates.format_chaos_price(55.0, ["divine"]), ("55", "C"))
+        self.assertEqual(rates.format_chaos_price(78.84, ["divine"]), ("78.8", "C"))
+        self.assertEqual(rates.format_chaos_price(4.0, ["divine"]), ("4", "C"))
+
+    def test_divine_requires_all_listings_divine_and_whole_divine_value(self) -> None:
+        rates = self._rates()
+        # All listings are D and values are whole D, even below the old 5D
+        # threshold, so these stay Divine.
+        self.assertEqual(rates.format_chaos_price(10.0, ["divine"]), ("1", "D"))
+        self.assertEqual(rates.format_chaos_price(20.0, ["divine", "divine"]), ("2", "D"))
+        self.assertEqual(rates.format_chaos_price(70.0, ["divine"] * 10), ("7", "D"))
 
     def test_price_text_uses_uppercase_e(self) -> None:
         self.assertEqual(wa.price_text(20, "exalted"), "20 E")
@@ -240,6 +257,50 @@ class PriceDisplayTests(unittest.TestCase):
         self.assertEqual(res.min_display, "0.8 E")
         self.assertEqual(res.suggested_display, "0.8 E")
         self.assertEqual(res.suggested_chaos, 0.4)
+
+    def test_lookup_display_currency_follows_fetched_listing_currencies(self) -> None:
+        rates = self._rates()
+        stats = wa.parse_waystone_text(
+            (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8"))
+
+        def lookup(prices: list[tuple[float, str]]) -> wa.PriceLookupResult:
+            rows = [{"listing": {"price": {"amount": amount, "currency": currency}}}
+                    for amount, currency in prices]
+
+            class StubHttp:
+                def search(self, payload, progress=None):
+                    return {"total": len(rows), "id": "q", "result": list(range(len(rows)))}
+
+                def fetch(self, ids, query_id, progress=None):
+                    return rows
+
+            return wa.lookup_waystone(stats, rates=rates, http=StubHttp())
+
+        # All three sellers ask in Divine and the computed values are whole D:
+        # even 1D/2D (below the old 5D threshold) stay Divine.
+        whole_divine = lookup([(1, "divine"), (1, "divine"), (2, "divine")])
+        self.assertEqual((whole_divine.min_display, whole_divine.median_display,
+                          whole_divine.suggested_display), ("1 D", "1 D", "1 D"))
+        self.assertAlmostEqual(whole_divine.suggested_chaos or 0, 10.0)
+
+        # All sellers use D, but the quartile interpolation is 1.5D: that
+        # suggested price is not a whole D, so the suggestion is shown in C.
+        frac = lookup([(1, "divine"), (2, "divine"), (3, "divine")])
+        self.assertEqual(frac.min_display, "1 D")
+        self.assertEqual(frac.median_display, "2 D")
+        self.assertEqual(frac.suggested_display, "15 C")
+
+        # Mixed C/D listings: never Divine, even though 5D/6D equal round
+        # multiples in Chaos.  The headline and detail labels all use C.
+        mixed = lookup([(5, "divine"), (60, "chaos"), (60, "chaos")])
+        self.assertEqual((mixed.min_display, mixed.median_display,
+                          mixed.suggested_display), ("50 C", "60 C", "55 C"))
+
+        # All-Chaos listings also stay in Chaos even when the converted value
+        # would be an exact whole Divine amount.
+        all_chaos = lookup([(60, "chaos"), (60, "chaos")])
+        self.assertEqual((all_chaos.min_display, all_chaos.median_display,
+                          all_chaos.suggested_display), ("60 C", "60 C", "60 C"))
 
 
 class ModFilterTests(unittest.TestCase):

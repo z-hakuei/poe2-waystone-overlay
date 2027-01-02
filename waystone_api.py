@@ -16,7 +16,7 @@ import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
 from statistics import median
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 LEAGUE = "Conquerors of Wraeclast"
 TRADE_API = "https://www.pathofexile.com/api/trade2"
@@ -707,29 +707,39 @@ class CurrencyRates:
             return None
         return amount * rate / chaos
 
-    def format_chaos_price(self, chaos_amount: float) -> tuple[str, str]:
-        """Return (compact number, unit) following the requested thresholds.
+    def format_chaos_price(
+            self, chaos_amount: float,
+            listing_currencies: Iterable[str] | None = None) -> tuple[str, str]:
+        """Return (compact number, unit) using how the fetched listings are priced.
 
-        < 1 C  -> Exalted ("E")
-        >= 5 D -> Divine ("D")
-        otherwise Chaos ("C")
+        Divine is used only when every fetched listing is originally priced in
+        Divine AND this particular value is a whole number of Divine.  A
+        fractional Divine value (for example from the quartile interpolation)
+        is shown in Chaos instead, because it is not a clean Divine listing
+        price.  Any mixed-currency sample also stays in Chaos even when its
+        converted amount happens to be a multiple of one Divine.
 
-        Thresholds use the live poe.ninja cross-rates.  If a needed rate is
-        unavailable, safely fall back to the original many-Chaos formatting.
+        The existing sub-1-Chaos Exalted display is kept for non-all-Divine
+        samples.  All rates come from the live poe.ninja snapshot; missing
+        rates safely fall back to Chaos.
         """
         self.ensure()
         rates = self.primary_per_unit
         chaos = rates.get("chaos")
-        if chaos:
-            if chaos_amount < 1.0:
-                exalted = rates.get("exalted")
-                if exalted:
-                    return compact_number(chaos_amount * chaos / exalted), "E"
-            divine = rates.get("divine")
-            if divine:
-                chaos_per_divine = divine / chaos
-                if chaos_amount >= 5.0 * chaos_per_divine:
-                    return compact_number(chaos_amount / chaos_per_divine), "D"
+        currencies = [str(c).strip().casefold() for c in (listing_currencies or ())]
+        all_divine = bool(currencies) and all(c == "divine" for c in currencies)
+        divine = rates.get("divine")
+        if all_divine and chaos and divine:
+            divines = chaos_amount / (divine / chaos)
+            whole = round(divines)
+            if whole >= 1 and math.isclose(divines, whole, rel_tol=1e-9, abs_tol=1e-6):
+                return compact_number(float(whole)), "D"
+            # Non-whole Divine asking price -> show the Chaos equivalent.
+            return compact_number(chaos_amount), "C"
+        if chaos and chaos_amount < 1.0:
+            exalted = rates.get("exalted")
+            if exalted:
+                return compact_number(chaos_amount * chaos / exalted), "E"
         return compact_number(chaos_amount), "C"
 
 
@@ -860,14 +870,15 @@ def lookup_waystone(
     median_display = None
     min_display = None
     suggested_display = None
+    listing_currencies = [str(x.get("currency") or "") for x in listings]
     if med is not None:
-        number, unit = rates.format_chaos_price(med)
+        number, unit = rates.format_chaos_price(med, listing_currencies)
         median_display = f"{number} {unit}"
     if mn is not None:
-        number, unit = rates.format_chaos_price(mn)
+        number, unit = rates.format_chaos_price(mn, listing_currencies)
         min_display = f"{number} {unit}"
     if suggested is not None:
-        number, unit = rates.format_chaos_price(suggested)
+        number, unit = rates.format_chaos_price(suggested, listing_currencies)
         suggested_display = f"{number} {unit}"
     return PriceLookupResult(stats=stats, mode="min", total=total, sample_size=len(listings),
                              median_chaos=med, min_chaos=mn, min_label=min_label,
