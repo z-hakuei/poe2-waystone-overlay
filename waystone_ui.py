@@ -508,6 +508,7 @@ class CheckRow(tk.Canvas):
         self._check_fg = check_fg
         self._hover = False
         self._focused = False
+        self._focus_from_mouse = False
         self._font = tkfont.Font(root=parent, family=FONT_UI, size=font_size)
         self._box = int(round(18 * scale))
         self._gap = int(round(9 * scale))
@@ -525,8 +526,8 @@ class CheckRow(tk.Canvas):
         self.bind("<Button-1>", self._on_click)
         self.bind("<Enter>", lambda _e: self._set_hover(True))
         self.bind("<Leave>", lambda _e: self._set_hover(False))
-        self.bind("<FocusIn>", lambda _e: self._set_focus(True))
-        self.bind("<FocusOut>", lambda _e: self._set_focus(False))
+        self.bind("<FocusIn>", self._on_focus_in)
+        self.bind("<FocusOut>", self._on_focus_out)
         self.bind("<KeyPress-space>", self._on_key)
         self.bind("<KeyPress-Return>", self._on_key)
         self._draw()
@@ -542,14 +543,37 @@ class CheckRow(tk.Canvas):
         self._focused = value
         self._draw()
 
+    def _on_focus_in(self, _event: tk.Event | None = None) -> None:
+        # Mouse clicks should toggle without leaving a persistent blue focus
+        # ring. Keyboard/Tab focus still gets the visible ring.
+        if self._focus_from_mouse:
+            self._focus_from_mouse = False
+            self._focused = False
+        else:
+            self._focused = True
+        self._draw()
+
+    def _on_focus_out(self, _event: tk.Event | None = None) -> None:
+        self._focus_from_mouse = False
+        self._focused = False
+        self._draw()
+
     def _on_click(self, _e: tk.Event) -> None:
+        self._focus_from_mouse = True
         self.focus_set()
+        self._focused = False
+        self._draw()
         self._variable.set(not bool(self._variable.get()))
         if self._command is not None:
             self._command()
 
     def _on_key(self, _e: tk.Event) -> str:
-        self._on_click(_e)
+        self._focus_from_mouse = False
+        self._focused = True
+        self._draw()
+        self._variable.set(not bool(self._variable.get()))
+        if self._command is not None:
+            self._command()
         return "break"
 
     def _draw(self) -> None:

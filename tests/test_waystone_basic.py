@@ -1370,7 +1370,8 @@ class WholeBackpackCalibrationPersistenceTests(unittest.TestCase):
             path.unlink(missing_ok=True)
             self.assertTrue(wcal.save_calibration(
                 path, pitch="100", scan_points=points, orb_positions=orbs,
-                display=(0, 0, 1920, 1080), ui_scale=1.0))
+                display=(0, 0, 1920, 1080), ui_scale=1.0,
+                full_backpack={"pitch": "100", "scan_points": points}))
             loaded = wcal.load_calibration(path)
             self.assertEqual(loaded["pitch"], "100")
             self.assertEqual(loaded["scan_points"], {
@@ -1379,6 +1380,9 @@ class WholeBackpackCalibrationPersistenceTests(unittest.TestCase):
                 "alchemy": [1400, 100], "exalt": [1450, 100], "vaal": [1500, 100]})
             self.assertEqual(loaded["display"], [0, 0, 1920, 1080])
             self.assertEqual(loaded["ui_scale"], 1.0)
+            self.assertEqual(loaded["full_backpack"], {
+                "pitch": "100", "scan_points": {
+                    "start": [100, 100], "first_end": [100, 600], "last_end": [1300, 600]}})
             # A 5x12 rectangle is exactly 60 snapped cells.
             from waystone_input import enumerate_cells
             cells, cols, rows = enumerate_cells(

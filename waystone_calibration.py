@@ -1,4 +1,4 @@
-"""Persist the last complete whole-backpack calibration.
+"""Persist the current selection calibration and the saved full-backpack preset.
 
 The saved data contains only screen coordinates and grid pitch, never clipboard
 text or account data.  Coordinates are absolute physical pixels, so display
@@ -23,7 +23,7 @@ ORB_KEYS = tuple(wc.ORB_KEYS)
 
 
 def calibration_path() -> Path:
-    """Saved whole-backpack calibration; env override isolates tests."""
+    """Saved selection/full-bag calibration; env override isolates tests."""
     override = os.environ.get("WAYSTONE_OVERLAY_CALIBRATION")
     if override:
         return Path(override)
@@ -42,6 +42,41 @@ def _point_list(value: Any) -> list[int] | None:
     if not (-100_000 <= x <= 100_000 and -100_000 <= y <= 100_000):
         return None
     return [x, y]
+
+
+def _pitch_text(value: Any) -> str | None:
+    if isinstance(value, str):
+        try:
+            numeric = float(value)
+        except ValueError:
+            return None
+        return value.strip() if 5.0 < numeric < 500.0 else None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if 5.0 < float(value) < 500.0:
+            return str(int(value)) if float(value).is_integer() else str(value)
+    return None
+
+
+def _points_dict(value: Any) -> dict[str, list[int]] | None:
+    if not isinstance(value, dict):
+        return None
+    result: dict[str, list[int]] = {}
+    for key in SCAN_POINTS:
+        point = _point_list(value.get(key))
+        if point is None:
+            return None
+        result[key] = point
+    return result
+
+
+def _full_backpack(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    pitch = _pitch_text(value.get("pitch"))
+    points = _points_dict(value.get("scan_points"))
+    if pitch is None or points is None:
+        return None
+    return {"pitch": pitch, "scan_points": points}
 
 
 def load_calibration(path: str | Path | None = None) -> dict[str, Any]:
@@ -76,6 +111,9 @@ def load_calibration(path: str | Path | None = None) -> dict[str, Any]:
             clean_points[key] = point
         if clean_points:
             out["scan_points"] = clean_points
+    full = _full_backpack(raw.get("full_backpack"))
+    if full is not None:
+        out["full_backpack"] = full
     orbs = raw.get("orb_positions")
     if isinstance(orbs, dict):
         clean_orbs: dict[str, list[int]] = {}
@@ -102,8 +140,9 @@ def load_calibration(path: str | Path | None = None) -> dict[str, Any]:
 def save_calibration(path: str | Path | None, *,
                      pitch: str, scan_points: dict[str, tuple[int, int]],
                      orb_positions: dict[str, tuple[int, int]] | None,
-                     display: tuple[int, int, int, int], ui_scale: float) -> bool:
-    """Atomically save a complete, valid whole-backpack snapshot."""
+                     display: tuple[int, int, int, int], ui_scale: float,
+                     full_backpack: dict[str, Any] | None = None) -> bool:
+    """Atomically save the current selection and optional full-backpack preset."""
     target = Path(path) if path is not None else calibration_path()
     try:
         numeric_pitch = float(pitch)
@@ -139,6 +178,11 @@ def save_calibration(path: str | Path | None, *,
     }
     if orbs is not None:
         record["orb_positions"] = orbs
+    if full_backpack is not None:
+        full = _full_backpack(full_backpack)
+        if full is None:
+            return False
+        record["full_backpack"] = full
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + ".tmp")
     try:

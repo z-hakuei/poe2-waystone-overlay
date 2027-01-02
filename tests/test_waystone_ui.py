@@ -158,10 +158,13 @@ class RedesignedUiTests(unittest.TestCase):
                 self.stop_requested = True
 
         try:
-            self.assertEqual(app.craft_btn._text, "自动制图")
+            self.assertEqual(app.craft_btn._text, "自动制图并标价")
             self.assertEqual(app.craft_btn._size, "default")
-            self.assertLessEqual(app.craft_btn.winfo_x() + app.craft_btn.winfo_width(),
-                                 app.trade_btn.winfo_x())
+            self.assertEqual(app.craft_btn._hint, "F4")
+            # The high-frequency workflow is promoted into the hero row,
+            # separate from settings and the utility command row.
+            self.assertIs(app.craft_btn.master, app.result_state_lbl.master)
+            self.assertIsNot(app.craft_btn.master, app.trade_btn.master)
             for orb in wc.ORB_KEYS:
                 app.craft_orbs[orb] = None
                 app.craft_position_vars[orb].set("未记录")
@@ -211,7 +214,7 @@ class RedesignedUiTests(unittest.TestCase):
             app._set_scan_point("first_end", (100, 100 + 2 * pitch))
             app._set_scan_point("last_end", (100 + 2 * pitch, 100 + 2 * pitch))
             root.update()
-            self.assertIn("将扫 2 列 × 2 行 = 4 格", app.craft_region_var.get())
+            self.assertIn("自选范围 · 2 列 × 2 行 = 4 格", app.craft_region_var.get())
             DummyRunner.instances = []
             with mock.patch.object(wo.wc, "CraftRunner", DummyRunner), \
                     mock.patch.object(wo.winput, "is_game_foreground", return_value=True):
@@ -401,6 +404,7 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertEqual(path, self.calibration_file)
 
         def clear_memory() -> None:
+            app.full_backpack = None
             app.scan_pitch_var.set(original_pitch)
             for variable in (app.scan_start_var, app.scan_end_var, app.scan_last_end_var):
                 variable.set("—")
@@ -420,19 +424,33 @@ class RedesignedUiTests(unittest.TestCase):
             path.unlink(missing_ok=True)
             path.with_name(path.name + ".tmp").unlink(missing_ok=True)
             clear_memory()
+            self.assertEqual(app.scan_selection_var.get(), "未标定")
+            self.assertNotIn("整个背包", app.scan_selection_var.get())
+            self.assertEqual(app.full_backpack_btn._text, "选择完整背包")
+            self.click(app.full_backpack_btn)
+            self.assertIn("还没有保存的完整背包", app.scan_status_var.get())
+            self.assertEqual(app.scan_selection_var.get(), "未标定")
+
             app.scan_pitch_var.set("100")
             app._set_scan_point("start", (100, 100))
             app._set_scan_point("first_end", (100, 600))
             app._set_scan_point("last_end", (1300, 600))
             root.update()
             self.assertEqual(app.scan_shape_var.get(), "将扫 12 列 × 5 行 = 60 格")
-            self.assertIn("整个背包", app.scan_hotkey_hint_var.get())
+            self.assertEqual(app.scan_selection_var.get(), "整个背包 · 5 行 × 12 列 = 60 格")
+            self.assertEqual(app.craft_region_var.get(),
+                             "当前选取范围：整个背包 · 5 行 × 12 列 = 60 格")
+            self.assertNotIn("整个背包", app.scan_hotkey_hint_var.get())
             self.assertIn("已保存", app.scan_status_var.get())
             self.assertIn("下次启动自动恢复", app.status_var.get())
             first = wcal.load_calibration(path)
             self.assertEqual(first["pitch"], "100")
             self.assertEqual(first["scan_points"], {
                 "start": [100, 100], "first_end": [100, 600], "last_end": [1300, 600]})
+            self.assertEqual(first["full_backpack"], {
+                "pitch": "100",
+                "scan_points": {"start": [100, 100], "first_end": [100, 600],
+                                "last_end": [1300, 600]}})
 
             orb_coords = {"alchemy": (1400, 100), "exalt": (1450, 100), "vaal": (1500, 100)}
             with mock.patch.object(wo.winput, "is_game_foreground", return_value=True):
@@ -444,8 +462,15 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(saved["orb_positions"], {
                 orb: list(pos) for orb, pos in orb_coords.items()})
 
-            # Simulate restarting the app: memory is cleared, then the startup
-            # restore path reads the one saved whole-backpack snapshot.
+            # A record written before this preset existed still has enough
+            # information: restoring its 5×12 selection promotes it to the
+            # remembered full-bag preset for future one-click selection.
+            legacy = json.loads(path.read_text(encoding="utf-8"))
+            legacy.pop("full_backpack", None)
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+
+            # Simulate restarting the app: memory is cleared, then startup reads
+            # both the remembered full-backpack preset and the current full selection.
             clear_memory()
             self.assertTrue(app._restore_calibration())
             root.update()
@@ -457,16 +482,63 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(app.scan_end_var.get(), "(100, 600)")
             self.assertEqual(app.scan_last_end_var.get(), "(1300, 600)")
             self.assertEqual(app.scan_shape_var.get(), "将扫 12 列 × 5 行 = 60 格")
+            self.assertEqual(app.scan_selection_var.get(), "整个背包 · 5 行 × 12 列 = 60 格")
             self.assertEqual(app.scan_badge._text, "已标定 3/3")
             for orb, pos in orb_coords.items():
                 self.assertEqual(app.craft_orbs[orb], pos)
                 self.assertEqual(app.craft_position_vars[orb].get(), f"({pos[0]}, {pos[1]})")
-            self.assertIn("已恢复上次标定", app.scan_status_var.get())
+            self.assertIn("已恢复上次选择", app.scan_status_var.get())
             self.assertIn("整个背包", app.scan_status_var.get())
             self.assertIn("三种通货位置", app.scan_status_var.get())
             self.assertIn("无需重新标定", app.scan_status_var.get())
             self.assertIn("可直接开始", app.craft_status_var.get())
-            self.assertIn("当前标定位置：整个背包", app.craft_region_var.get())
+            self.assertIn("当前选取范围：整个背包", app.craft_region_var.get())
+            self.assertIsNotNone(app.full_backpack)
+            self.assertIn("full_backpack", wcal.load_calibration(path))
+
+            # Recalibrating a smaller rectangle must describe it as a custom
+            # range and must NOT overwrite the remembered full 5×12 preset.
+            app._set_scan_point("first_end", (100, 300))
+            app._set_scan_point("last_end", (400, 300))
+            root.update()
+            self.assertEqual(app.scan_shape_var.get(), "将扫 3 列 × 2 行 = 6 格")
+            self.assertEqual(app.scan_selection_var.get(), "自选范围 · 3 列 × 2 行 = 6 格")
+            self.assertNotIn("整个背包", app.scan_selection_var.get())
+            self.assertNotIn("整个背包", app.craft_region_var.get())
+            self.assertNotIn("整个背包", app.scan_hotkey_hint_var.get())
+            partial = wcal.load_calibration(path)
+            self.assertEqual(partial["scan_points"]["last_end"], [400, 300])
+            self.assertEqual(partial["full_backpack"], first["full_backpack"])
+
+            # A restart in the partial state restores the partial selection and
+            # still keeps the full preset available for one-click selection.
+            clear_memory()
+            self.assertTrue(app._restore_calibration())
+            root.update()
+            self.assertEqual(app.scan_point_start, (100, 100))
+            self.assertEqual(app.scan_point_first_end, (100, 300))
+            self.assertEqual(app.scan_point_last_end, (400, 300))
+            self.assertEqual(app.scan_selection_var.get(), "自选范围 · 3 列 × 2 行 = 6 格")
+            self.assertNotIn("整个背包", app.scan_status_var.get())
+            self.assertIsNotNone(app.full_backpack)
+            self.assertEqual(app.full_backpack["scan_points"]["last_end"], (1300, 600))
+            self.click(app.full_backpack_btn)
+            root.update()
+            self.assertEqual(app.scan_point_start, (100, 100))
+            self.assertEqual(app.scan_point_first_end, (100, 600))
+            self.assertEqual(app.scan_point_last_end, (1300, 600))
+            self.assertEqual(app.scan_pitch_var.get(), "100")
+            self.assertEqual(app.scan_selection_var.get(), "整个背包 · 5 行 × 12 列 = 60 格")
+            self.assertIn("已选择保存的完整背包", app.scan_status_var.get())
+            selected = wcal.load_calibration(path)
+            self.assertEqual(selected["scan_points"]["last_end"], [1300, 600])
+
+            # And it survives another restart without any recalibration.
+            clear_memory()
+            self.assertTrue(app._restore_calibration())
+            root.update()
+            self.assertEqual(app.scan_point_last_end, (1300, 600))
+            self.assertEqual(app.scan_selection_var.get(), "整个背包 · 5 行 × 12 列 = 60 格")
 
             # Coordinates are physical pixels tied to the display / UI scale;
             # do not blindly reuse them after that setup changes.
@@ -478,7 +550,7 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertIsNone(app.scan_point_start)
             self.assertEqual(app.scan_shape_var.get(), "等待三点标定")
             self.assertIn("显示器分辨率", app.scan_status_var.get())
-            self.assertIn("请重新标定整个背包", app.scan_status_var.get())
+            self.assertIn("请重新标定", app.scan_status_var.get())
         finally:
             path.unlink(missing_ok=True)
             path.with_name(path.name + ".tmp").unlink(missing_ok=True)
@@ -519,6 +591,7 @@ class RedesignedUiTests(unittest.TestCase):
         section_controls = [
             *app.prefilter_buttons.values(), app.prefilter_regex_btn,
             app.scan_guide_btn, app.preview_btn, app.pitch_cal_btn,
+            app.full_backpack_btn,
         ]
         self.assertEqual({b._size for b in main_commands}, {"default"})
         self.assertEqual({b._size for b in section_controls}, {"compact"})
@@ -617,7 +690,7 @@ class RedesignedUiTests(unittest.TestCase):
                 self.assertEqual(pill.winfo_manager(), "pack", which)
                 self.assertLessEqual(
                     label.winfo_x() + label.winfo_width(), pill.winfo_x(), which)
-            self.assertLessEqual(root.winfo_reqheight(), 800)
+            self.assertLessEqual(root.winfo_reqheight(), 860)
 
             # Dialogs are checked too, not only the main screen.
             dialogs: list[tuple[str, object, str]] = []
@@ -1074,6 +1147,35 @@ class RedesignedUiTests(unittest.TestCase):
             root.update()
             app.history.path.unlink(missing_ok=True)
 
+    def test_risk_checkbox_mouse_click_does_not_leave_persistent_focus_ring(self) -> None:
+        root, app = self.root, self.app
+        cb = app.scan_confirm_cb
+        original = bool(app.scan_confirm_var.get())
+        try:
+            app.lookup_btn.focus_set()
+            root.update()
+            self.click(cb)
+            root.update()
+            self.assertEqual(bool(app.scan_confirm_var.get()), not original)
+            self.assertFalse(cb._focused)  # no blue ring left after mouse click
+            app.result_state_lbl.event_generate("<ButtonPress-1>", x=2, y=2)
+            root.update()
+            self.assertFalse(cb._focused)
+            # Tab/keyboard focus still shows the accessibility ring; leaving
+            # via another control removes it.
+            app.lookup_btn.focus_set()
+            root.update()
+            cb.focus_set()
+            root.update()
+            self.assertTrue(cb._focused)
+            app.lookup_btn.focus_set()
+            root.update()
+            self.assertFalse(cb._focused)
+        finally:
+            app.scan_confirm_var.set(original)
+            root.focus_set()
+            root.update()
+
     def test_redesigned_ui_flow(self) -> None:
         root, app = self.root, self.app
         self.assertEqual(root.title(), "换界石悬浮查价 v0.6.0")
@@ -1085,7 +1187,7 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertEqual(app.footer.winfo_manager(), "pack")
         self.assertEqual(app.header_subtitle.winfo_manager(), "pack")
         self.assertLessEqual(root.winfo_width(), 490)
-        self.assertLessEqual(root.winfo_reqheight(), 800)
+        self.assertLessEqual(root.winfo_reqheight(), 860)
 
         # Empty hero state guides the next action and uses calm text, not alarm colors.
         self.assertEqual(app.result_var.get(), "等待查价")
@@ -1119,7 +1221,7 @@ class RedesignedUiTests(unittest.TestCase):
 
         # The scan workflow is fully visible from the start; there is no toggle.
         self.assertEqual(app.scan_details.winfo_manager(), "pack")
-        self.assertLessEqual(root.winfo_reqheight(), 800)
+        self.assertLessEqual(root.winfo_reqheight(), 860)
         self.assertGreaterEqual(app.login_banner_desc.winfo_width(),
                                 app.login_banner_desc.winfo_reqwidth())
 

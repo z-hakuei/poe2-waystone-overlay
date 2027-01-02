@@ -44,6 +44,10 @@ import waystone_ui as wui
 
 APP_VERSION = "v0.6.0"
 APP_TITLE = f"换界石悬浮查价 {APP_VERSION}"
+# The user's full inventory is 5 rows by 12 columns.  These dimensions let
+# the scope label distinguish the complete backpack from a partial selection.
+FULL_BACKPACK_ROWS = 5
+FULL_BACKPACK_COLS = 12
 CACHE_TTL = 300.0
 POLL_MS = 160
 
@@ -625,6 +629,8 @@ class WaystoneOverlayApp:
         self.scan_end_var = tk.StringVar(value="—")
         self.scan_last_end_var = tk.StringVar(value="—")
         self.scan_shape_var = tk.StringVar(value="等待三点标定")
+        self.scan_selection_var = tk.StringVar(value="未标定")
+        self.full_backpack: dict[str, Any] | None = None
         self.scan_status_var = tk.StringVar(value="批量扫描未开始。")
         self.scan_progress_var = tk.StringVar(value="")
         self.scan_confirm_var = tk.BooleanVar(value=False)
@@ -644,10 +650,10 @@ class WaystoneOverlayApp:
         self.craft_progress_var = tk.StringVar(value="")
         self.craft_confirm_var = tk.BooleanVar(value=False)
         self.craft_region_var = tk.StringVar(
-            value=f"当前标定位置：整个背包 · {self.scan_shape_var.get()}")
-        self.scan_shape_var.trace_add(
+            value=f"当前选取范围：{self.scan_selection_var.get()}")
+        self.scan_selection_var.trace_add(
             "write", lambda *_args: self.craft_region_var.set(
-                f"当前标定位置：整个背包 · {self.scan_shape_var.get()}"))
+                f"当前选取范围：{self.scan_selection_var.get()}"))
         self._pinned = False
         self.hotkey_config_path = hotkey_config_path()
         self.calibration_path = wcal.calibration_path()
@@ -773,9 +779,17 @@ class WaystoneOverlayApp:
                                 border=wui.HERO_BORDER, pad_x=18, pad_y=9)
         hero.pack(fill="x", padx=px(outer), pady=(px(8), 0))
         hb = hero.body
-        self.result_state_lbl = tk.Label(hb, text="准备就绪", bg=wui.HERO, fg=wui.MUTED,
+        hero_top = tk.Frame(hb, bg=wui.HERO)
+        hero_top.pack(fill="x")
+        self.result_state_lbl = tk.Label(hero_top, text="准备就绪", bg=wui.HERO, fg=wui.MUTED,
                                          font=(wui.FONT_UI, 9), anchor="w")
-        self.result_state_lbl.pack(anchor="w")
+        self.result_state_lbl.pack(side="left", anchor="w")
+        # High-frequency workflow: the one dominant action lives in the hero,
+        # not among the utility commands/settings.
+        self.craft_btn = wui.RoundedButton(
+            hero_top, "自动制图并标价", self._open_craft_dialog, scale=s,
+            kind="primary", hint=self.hotkey_bindings["craft"])
+        self.craft_btn.pack(side="right", anchor="e")
         self.result_var = tk.StringVar(value="等待查价")
         self.result_detail_var = tk.StringVar(value="指向换界石，在游戏里按 Ctrl+C")
         # Fixed height keeps the hero stable while state typography changes.
@@ -808,9 +822,6 @@ class WaystoneOverlayApp:
         self.hotkey_btn = wui.RoundedButton(actions, "设置", self._open_hotkey_settings,
                                              scale=s, kind="primary")
         self.hotkey_btn.pack(side="left", padx=(px(4), 0))
-        self.craft_btn = wui.RoundedButton(actions, "自动制图", self._open_craft_dialog,
-                                           scale=s, kind="primary")
-        self.craft_btn.pack(side="left", padx=(px(4), 0))
         self.trade_btn = wui.RoundedButton(actions, "打开 Trade2", self.open_trade_url,
                                             scale=s, kind="primary")
         self.trade_btn.pack(side="right")
@@ -887,7 +898,7 @@ class WaystoneOverlayApp:
         scan_head.pack(fill="x")
         scan_title = tk.Frame(scan_head, bg=wui.SURFACE)
         scan_title.pack(side="left", anchor="w")
-        tk.Label(scan_title, text="背包批量扫描（整个背包）", bg=wui.SURFACE, fg=wui.TEXT_SOFT,
+        tk.Label(scan_title, text="背包批量扫描", bg=wui.SURFACE, fg=wui.TEXT_SOFT,
                  font=(wui.FONT_UI, 11, "bold")).pack(anchor="w")
         self.scan_hotkey_hint_var = tk.StringVar(value=self._scan_hotkey_hint())
         tk.Label(scan_title, textvariable=self.scan_hotkey_hint_var, bg=wui.SURFACE,
@@ -900,12 +911,28 @@ class WaystoneOverlayApp:
             kind="primary", size="compact")
         self.scan_guide_btn.pack(side="right", anchor="e", padx=(0, px(6)))
 
+        inner_w = content_w - 32
+        scope_row = tk.Frame(scan_body, bg=wui.SURFACE)
+        scope_row.pack(fill="x", pady=(px(6), 0))
+        self.full_backpack_btn = wui.RoundedButton(
+            scope_row, "选择完整背包", self._select_full_backpack, scale=s,
+            kind="primary", size="compact")
+        self.full_backpack_btn.pack(side="right")
+        tk.Label(scope_row, text="当前选取范围", bg=wui.SURFACE, fg=wui.MUTED,
+                 font=(wui.FONT_UI, 9)).pack(side="left")
+        self.scan_selection_label = tk.Label(
+            scope_row, textvariable=self.scan_selection_var, bg=wui.SURFACE,
+            fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 9, "bold"), anchor="w",
+            justify="left", wraplength=px(180))
+        self.scan_selection_label.bind("<Configure>", self._fit_scan_selection_wrap)
+        self.scan_selection_label.pack(side="left", fill="x", expand=True,
+                                       padx=(px(8), px(6)))
+
         self.scan_details = tk.Frame(scan_body, bg=wui.SURFACE)
         details = self.scan_details
         details.pack(fill="x", pady=(px(8), 0))
         wui.hairline(details, wui.BORDER, s).pack(fill="x", pady=(0, px(6)))
 
-        inner_w = content_w - 32
         points_row = tk.Frame(details, bg=wui.SURFACE)
         points_row.pack(fill="x")
         point_gap = 4
@@ -1674,7 +1701,7 @@ class WaystoneOverlayApp:
 
     # ---- backpack batch scanning -------------------------------------------
     def _save_calibration(self) -> bool:
-        """Persist a complete whole-backpack calibration when it is valid."""
+        """Persist the current selection; remember a 5×12 full-bag preset."""
         if (self.scan_point_start is None or self.scan_point_first_end is None
                 or self.scan_point_last_end is None):
             return False
@@ -1697,22 +1724,34 @@ class WaystoneOverlayApp:
             orb_positions = {
                 orb: (int(pos[0]), int(pos[1]))
                 for orb, pos in zip(wc.ORB_KEYS, raw_orbs) if pos is not None}
+        points = {
+            "start": self.scan_point_start,
+            "first_end": self.scan_point_first_end,
+            "last_end": self.scan_point_last_end,
+        }
+        last_rows = len(cells) - (cols - 1) * rows
+        is_full = (cols == FULL_BACKPACK_COLS and rows == FULL_BACKPACK_ROWS
+                   and last_rows == FULL_BACKPACK_ROWS
+                   and len(cells) == FULL_BACKPACK_ROWS * FULL_BACKPACK_COLS)
+        if is_full:
+            # Only an actual full 5×12 calibration updates the reusable preset.
+            self.full_backpack = {
+                "pitch": pitch_text,
+                "scan_points": {key: (int(pos[0]), int(pos[1]))
+                                for key, pos in points.items()},
+            }
         ok = wcal.save_calibration(
             self.calibration_path, pitch=pitch_text,
-            scan_points={
-                "start": self.scan_point_start,
-                "first_end": self.scan_point_first_end,
-                "last_end": self.scan_point_last_end,
-            },
+            scan_points=points,
             orb_positions=orb_positions, display=screen_metrics(),
-            ui_scale=self._ui_scale)
+            ui_scale=self._ui_scale, full_backpack=self.full_backpack)
         if ok:
-            _log(f"calibration saved: whole-backpack cols={cols} rows={rows} "
+            _log(f"calibration saved: cols={cols} rows={rows} "
                  f"cells={len(cells)} pitch={pitch_text} orbs={orb_positions is not None}")
         return ok
 
     def _restore_calibration(self) -> bool:
-        """Load last valid whole-backpack calibration for this display setup."""
+        """Load the last selection and remembered full-bag preset if display matches."""
         data = wcal.load_calibration(self.calibration_path)
         if not data:
             return False
@@ -1724,13 +1763,21 @@ class WaystoneOverlayApp:
                       or abs(float(saved_scale) - float(self._ui_scale)) <= 0.02)
         if not same_display or not same_scale:
             message = ("上次标定已忽略：显示器分辨率或 Windows 显示缩放与保存时不同，"
-                       "请重新标定整个背包。")
+                       "请重新标定。")
             self.scan_status_var.set(message)
             self.status_var.set(message)
             _log("calibration ignored: display/ui_scale changed "
                  f"saved_display={saved_display} now={list(screen_metrics())} "
                  f"saved_scale={saved_scale} now={self._ui_scale:.3f}")
             return False
+        saved_full = data.get("full_backpack")
+        if isinstance(saved_full, dict):
+            self.full_backpack = {
+                "pitch": str(saved_full["pitch"]),
+                "scan_points": {
+                    key: tuple(saved_full["scan_points"][key])
+                    for key in ("start", "first_end", "last_end")},
+            }
         restored: list[str] = []
         if "pitch" in data:
             self.scan_pitch_var.set(str(data["pitch"]))
@@ -1746,7 +1793,7 @@ class WaystoneOverlayApp:
                 f"({self.scan_point_first_end[0]}, {self.scan_point_first_end[1]})")
             self.scan_last_end_var.set(
                 f"({self.scan_point_last_end[0]}, {self.scan_point_last_end[1]})")
-            restored.append("整个背包三点")
+            restored.append("选取范围三点")
         orbs = data.get("orb_positions") or {}
         if orbs:
             for orb in wc.ORB_KEYS:
@@ -1759,10 +1806,19 @@ class WaystoneOverlayApp:
         if points:
             self._update_scan_shape()
             self._set_scan_badge("已标定 3/3", "success")
-        if points and orbs:
-            message = "已恢复上次标定：整个背包与三种通货位置，无需重新标定。"
+            # Upgrade records written before the full-backpack preset existed:
+            # a current 5×12 selection becomes the remembered full bag.
+            if self.full_backpack is None and self.scan_selection_var.get().startswith("整个背包"):
+                self._save_calibration()
+        selection_is_full = bool(
+            points and self.scan_selection_var.get().startswith("整个背包"))
+        if points and orbs and selection_is_full:
+            message = "已恢复上次选择：整个背包与三种通货位置，无需重新标定。"
+        elif points and orbs:
+            message = "已恢复上次选取范围与三种通货位置，无需重新标定。"
         elif points:
-            message = "已恢复上次标定：整个背包，无需重新标定。"
+            message = ("已恢复上次选择：整个背包，无需重新标定。" if selection_is_full
+                       else "已恢复上次选取范围，无需重新标定。")
         elif orbs:
             message = "已恢复上次标定：三种通货位置，无需重新标定。"
         else:
@@ -1770,9 +1826,9 @@ class WaystoneOverlayApp:
         self.scan_status_var.set(message)
         self.status_var.set(message)
         if orbs and points:
-            self.craft_status_var.set("已恢复上次标定的整个背包和三种通货位置，可直接开始。")
+            self.craft_status_var.set("已恢复上次选择与三种通货位置，可直接开始。")
         elif points:
-            self.craft_status_var.set("已恢复整个背包标定；还需记录三种通货位置。")
+            self.craft_status_var.set("已恢复上次选取范围；还需记录三种通货位置。")
         _log(f"calibration restored: {','.join(restored)} "
              f"saved_at={data.get('saved_at', '')}")
         return True
@@ -1865,17 +1921,19 @@ class WaystoneOverlayApp:
         _log(f"pitch calibrated: p1={first} p2={second} pitch={pitch}")
         if self._save_calibration() and points_ready:
             self.scan_status_var.set(self.scan_status_var.get() + " 已保存。")
-            self.status_var.set("整个背包标定已保存，下次启动自动恢复。")
+            self.status_var.set("当前选取范围已保存，下次启动自动恢复。")
         return True
 
     def _update_scan_shape(self) -> None:
         if (self.scan_point_start is None or self.scan_point_first_end is None
                 or self.scan_point_last_end is None):
             self.scan_shape_var.set("等待三点标定")
+            self.scan_selection_var.set("未标定")
             return
         p = self._get_scan_pitch()
         if p is None:
             self.scan_shape_var.set("格子间距无效（5–500 px）")
+            self.scan_selection_var.set("未选择（间距无效）")
             return
         try:
             cells, cols, rows = winput.enumerate_cells(
@@ -1888,8 +1946,19 @@ class WaystoneOverlayApp:
             else:
                 self.scan_shape_var.set(
                     f"将扫 {cols}列{total}格（前{cols - 1}列{rows}行，末列{last_rows}行）")
+            if (cols == FULL_BACKPACK_COLS and rows == FULL_BACKPACK_ROWS
+                    and last_rows == FULL_BACKPACK_ROWS
+                    and total == FULL_BACKPACK_ROWS * FULL_BACKPACK_COLS):
+                self.scan_selection_var.set(
+                    f"整个背包 · {FULL_BACKPACK_ROWS} 行 × {FULL_BACKPACK_COLS} 列 = {total} 格")
+            elif last_rows == rows:
+                self.scan_selection_var.set(f"自选范围 · {cols} 列 × {rows} 行 = {total} 格")
+            else:
+                self.scan_selection_var.set(
+                    f"自选范围 · {cols} 列 {total} 格（前{cols - 1}列{rows}行，末列{last_rows}行）")
         except Exception as exc:
             self.scan_shape_var.set(f"范围错误：{exc}")
+            self.scan_selection_var.set("未选择（范围无效）")
 
     def _fit_scan_shape_wrap(self, event: Any = None) -> None:
         """Keep the right-aligned scan summary inside the remaining row width."""
@@ -1903,6 +1972,71 @@ class WaystoneOverlayApp:
                 self.scan_shape_label.configure(wraplength=target)
         except (AttributeError, tk.TclError, TypeError, ValueError):
             pass
+
+    def _fit_scan_selection_wrap(self, event: Any = None) -> None:
+        """Fit the dynamic selection description beside the preset button."""
+        try:
+            width = int(event.width) if event is not None else self.scan_selection_label.winfo_width()
+            if width < 20:
+                return
+            target = max(60, width - 2)
+            current = int(str(self.scan_selection_label.cget("wraplength")))
+            if abs(current - target) > 1:
+                self.scan_selection_label.configure(wraplength=target)
+        except (AttributeError, tk.TclError, TypeError, ValueError):
+            pass
+
+    def _select_full_backpack(self) -> None:
+        """Restore the saved 5×12 full-backpack preset for this display setup."""
+        if self.scan_active or self.craft_active:
+            message = "扫描或自动制图进行中，请先停止后再切换选取范围。"
+            self.scan_status_var.set(message)
+            self.status_var.set(message)
+            return
+        preset = self.full_backpack
+        if not isinstance(preset, dict):
+            message = ("还没有保存的完整背包：请先把整个背包（5 行 × 12 列 = 60 格）"
+                       "用 F5/F6/F7/F9 标定一次。")
+            self.scan_status_var.set(message)
+            self.status_var.set(message)
+            return
+        try:
+            points = preset["scan_points"]
+            start = (int(points["start"][0]), int(points["start"][1]))
+            first_end = (int(points["first_end"][0]), int(points["first_end"][1]))
+            last_end = (int(points["last_end"][0]), int(points["last_end"][1]))
+            pitch_text = str(preset["pitch"])
+            pitch = float(pitch_text)
+            cells, cols, rows = winput.enumerate_cells(start, first_end, last_end, pitch)
+            last_rows = len(cells) - (cols - 1) * rows
+            if not (cols == FULL_BACKPACK_COLS and rows == FULL_BACKPACK_ROWS
+                    and last_rows == FULL_BACKPACK_ROWS
+                    and len(cells) == FULL_BACKPACK_ROWS * FULL_BACKPACK_COLS):
+                raise ValueError("保存的范围不是 5 行 × 12 列完整背包")
+        except Exception as exc:
+            message = f"保存的完整背包标定无效（{exc}），请重新标定一次。"
+            self.scan_status_var.set(message)
+            self.status_var.set(message)
+            return
+        if self._pitch_measure_armed or self._pitch_measure_first is not None:
+            self._cancel_pitch_calibration(notify=False)
+        self.scan_pitch_var.set(pitch_text)
+        self.scan_point_start = start
+        self.scan_point_first_end = first_end
+        self.scan_point_last_end = last_end
+        self.scan_start_var.set(f"({start[0]}, {start[1]})")
+        self.scan_end_var.set(f"({first_end[0]}, {first_end[1]})")
+        self.scan_last_end_var.set(f"({last_end[0]}, {last_end[1]})")
+        self._hide_scan_preview()
+        self._update_scan_shape()
+        self._set_scan_badge("已标定 3/3", "success")
+        self._sync_scan_controls()
+        self._save_calibration()
+        message = (f"已选择保存的完整背包（{rows} 行 × {cols} 列 = {len(cells)} 格）。")
+        self.scan_status_var.set(message)
+        self.status_var.set(message)
+        _log(f"full backpack preset selected: cols={cols} rows={rows} cells={len(cells)} "
+             f"pitch={pitch_text}")
 
     def _hide_scan_preview(self) -> None:
         if self.scan_preview is not None:
@@ -1988,7 +2122,7 @@ class WaystoneOverlayApp:
         self.scan_status_var.set(f"{self._point_label(which)}已记录：({x},{y})")
         if self._save_calibration():
             self.scan_status_var.set(self.scan_status_var.get() + " 已保存。")
-            self.status_var.set("整个背包标定已保存，下次启动自动恢复。")
+            self.status_var.set("当前选取范围已保存，下次启动自动恢复。")
         play_soft_chime()
         _log(f"scan point {which}=({x},{y})")
 
@@ -2872,7 +3006,7 @@ class WaystoneOverlayApp:
 
     def _scan_hotkey_hint(self) -> str:
         b = self.hotkey_bindings
-        return (f"{b['start']} / {b['first_end']} / {b['last_end']} 标定整个背包边框角"
+        return (f"{b['start']} / {b['first_end']} / {b['last_end']} 标定边框角"
                 f" · {b['scan']} 开始")
 
     def _refresh_hotkey_ui(self) -> None:
