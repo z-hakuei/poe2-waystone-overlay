@@ -50,16 +50,16 @@ ALCHEMY_RESULT_AFFIXES = 4
 # transition is visible (bounded by _ACTION_CONFIRM_TIMEOUT_S).  A slower PC
 # simply takes another read; it is never sent a second currency click by this
 # confirmation loop.
-_MOVE_SETTLE_S = 0.035
-_HOVER_READ_S = 0.16
-_AFTER_ORB_CLICK_S = 0.10
-_AFTER_ITEM_CLICK_S = 0.06
-_AFTER_COPY_S = 0.025
-_ACTION_CONFIRM_RETRY_S = 0.06
+_MOVE_SETTLE_S = 0.018
+_HOVER_READ_S = 0.12
+_AFTER_ORB_CLICK_S = 0.055
+_AFTER_ITEM_CLICK_S = 0.02
+_AFTER_COPY_S = 0.012
+_ACTION_CONFIRM_RETRY_S = 0.025
 _ACTION_CONFIRM_TIMEOUT_S = 1.30
 _COPY_TIMEOUT_S = 1.30
 _COPY_RETRY_TIMEOUT_S = 0.90
-_POLL_STEP_S = 0.02
+_POLL_STEP_S = 0.01
 
 
 class CraftRuleError(ValueError):

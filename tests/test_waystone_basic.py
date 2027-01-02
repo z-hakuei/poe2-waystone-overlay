@@ -785,6 +785,27 @@ Can be used in a Map Device, allowing you to enter a Map. Waystones can only be 
         self.assertEqual(wa.parse_waystone_text(normal_zh).rarity, "normal")
         self.assertEqual(wa.parse_waystone_text(magic_zh).rarity, "magic")
 
+    def test_normal_map_with_traditional_zhong_rarity_is_not_skipped(self) -> None:
+        # Actual Ctrl+Alt+C text from the Traditional Chinese client: Normal
+        # is locally labelled 稀有度: 中, and the description starts with 可用於.
+        text = """物品種類: 換界石
+稀有度: 中
+換界石（階級 15）
+--------
+怪物等級: 79
+可用的復活數: 5
+--------
+物品等級: 81
+--------
+可用於地圖裝置以進入地圖。每個換界石只能被使用一次。
+"""
+        st = wa.parse_waystone_text(text)
+        self.assertEqual(st.rarity, "normal")
+        self.assertEqual(st.mod_count, 0)
+        self.assertTrue(st.mod_count_is_exact)
+        self.assertIsNone(st.name)
+        self.assertEqual(wc.plan_for(st).steps, ("alchemy", "exalt", "exalt", "vaal"))
+
 
 def craft_text(rarity: str = "Rare", mod_count: int = 4,
                corrupted: bool = False) -> str:
@@ -799,6 +820,25 @@ def craft_text(rarity: str = "Rare", mod_count: int = 4,
 
 
 class AutoCraftRuleTests(unittest.TestCase):
+    def test_advanced_copy_chord_is_compact_and_still_holds_c(self) -> None:
+        import waystone_input as wi
+
+        calls: list[tuple[int, bool]] = []
+        sleeps: list[float] = []
+
+        def fake_send(vk: int, *, up: bool) -> None:
+            calls.append((vk, up))
+
+        with mock.patch.object(wi, "_send_key", side_effect=fake_send), \
+                mock.patch.object(wi.time, "sleep", side_effect=sleeps.append):
+            wi.send_copy_advanced()
+        self.assertEqual(calls, [
+            (wi.VK_CONTROL, False), (wi.VK_MENU, False), (wi.VK_C, False),
+            (wi.VK_C, True), (wi.VK_MENU, True), (wi.VK_CONTROL, True)])
+        self.assertEqual(sleeps, [0.005, 0.005, 0.016, 0.004, 0.004, 0.004])
+        self.assertGreaterEqual(sleeps[2], 0.016)  # C stays held at least one 60 Hz frame
+        self.assertLessEqual(sum(sleeps), 0.04)
+
     def test_plans_match_the_recipe(self) -> None:
         for rarity in ("normal", "magic"):
             p = wc.plan_for(wa.WaystoneStats(tier=15, mod_count=0, pack_size=None,
@@ -1022,8 +1062,9 @@ class AutoCraftRuleTests(unittest.TestCase):
         self.assertEqual(io.maps[cells[4]], {"rarity": "Rare", "mods": 6, "corrupted": True})
         self.assertEqual(io.cursor, (5, 5))
         # Fast path: 15 currency uses on 6 cells previously spent ~21 seconds
-        # in fixed waits; adaptive confirmation keeps the fake-clock run below 7s.
-        self.assertLess(clock.now - started_at, 7.0)
+        # in fixed waits; the second acceleration pass brings the fake-clock
+        # total to ~3.2s (kept below 4s as a regression guard).
+        self.assertLess(clock.now - started_at, 4.0)
 
     def test_runner_aborts_after_exalt_does_not_increase_count(self) -> None:
         class Clock:

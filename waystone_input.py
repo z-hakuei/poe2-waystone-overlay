@@ -101,20 +101,25 @@ def _send_key(vk: int, *, up: bool) -> None:
 
 
 def send_copy_advanced() -> None:
-    """Send Ctrl+Alt+C (PoE2 default 'Copy Advanced Item Description')."""
+    """Send Ctrl+Alt+C (PoE2 default 'Copy Advanced Item Description').
+
+    Keep the chord held for at least one game frame, but do not pad every
+    key-up/down with a full 12 ms.  This still sends real key events; an
+    absent/ignored copy is handled by the caller's clipboard timeout/retry.
+    """
     pressed: list[int] = []
     try:
-        for vk in (VK_CONTROL, VK_MENU, VK_C):
+        for index, vk in enumerate((VK_CONTROL, VK_MENU, VK_C)):
             _send_key(vk, up=False)
             pressed.append(vk)
-            time.sleep(0.012)
+            time.sleep(0.016 if index == 2 else 0.005)
     finally:
         for vk in reversed(pressed):
             try:
                 _send_key(vk, up=True)
             except Exception:
                 pass
-            time.sleep(0.012)
+            time.sleep(0.004)
 
 
 def _send_mouse(flags: int) -> None:

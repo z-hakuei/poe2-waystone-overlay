@@ -235,7 +235,9 @@ def _is_affix_header(line: str) -> bool:
 
 
 _RARITY_ALIASES: dict[str, str] = {
-    "normal": "normal", "普通": "normal", "普通物品": "normal",
+    # The Traditional Chinese client in the wild also renders Normal as
+    # 稀有度: 中 (the usual label is 普通).
+    "normal": "normal", "普通": "normal", "普通物品": "normal", "中": "normal",
     "magic": "magic", "魔法": "magic", "魔法物品": "magic",
     "rare": "rare", "稀有": "rare", "稀有物品": "rare",
     "unique": "unique", "传奇": "unique", "傳奇": "unique", "传奇物品": "unique",
@@ -293,9 +295,12 @@ def _count_modifiers(text: str, lines: list[str]) -> tuple[int | None, bool]:
         s = line.strip()
         if not s or re.fullmatch(r"-{3,}", s):
             continue
-        if re.match(r"^(?:Can be used in a Map Device|Waystones can only be used once)", s, re.IGNORECASE):
+        folded = s.casefold()
+        if ("can be used in a map device" in folded
+                or ("可用" in s and ("地圖裝置" in s or "地图装置" in s))
+                or "只能被使用一次" in s):
             break
-        if _is_corrupted_line(s) or "waystone" in s.lower() and "used once" in s.lower():
+        if _is_corrupted_line(s) or ("waystone" in folded and "used once" in folded):
             break
         if s.startswith("{") and ("implicit" in s.lower() or "enchant" in s.lower()):
             continue
@@ -345,7 +350,11 @@ def parse_waystone_text(text: str) -> WaystoneStats:
     for i, line in enumerate(lines):
         if re.search(r"Waystone\s*\(\s*Tier|(?:换界石|換界石).*?(?:阶级|階級)", line, re.IGNORECASE):
             if i >= 2:
-                name = lines[i - 1].strip()
+                candidate = lines[i - 1].strip()
+                if candidate and not re.match(
+                        r"^(?:Rarity|稀有度|物品種類|物品类型|Item Class)\s*[:：]",
+                        candidate, re.IGNORECASE) and not re.fullmatch(r"-{3,}", candidate):
+                    name = candidate
             break
 
     rarity = _find_rarity(lines)
