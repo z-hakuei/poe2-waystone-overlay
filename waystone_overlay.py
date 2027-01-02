@@ -312,6 +312,18 @@ def screen_metrics() -> tuple[int, int, int, int]:
         return 0, 0, 1920, 1080
 
 
+def work_area_rect() -> tuple[int, int, int, int]:
+    """Usable desktop area excluding the taskbar: (left, top, right, bottom)."""
+    try:
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(
+                0x0030, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+            return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    except Exception:
+        pass
+    return screen_metrics()
+
+
 class _CraftInputAdapter:
     """Connect the pure craft runner to the app's existing Win32/剪贴板 helpers."""
 
@@ -820,6 +832,9 @@ class WaystoneOverlayApp:
         self.craft_runner: wc.CraftRunner | None = None
         self._craft_pitch: float | None = None
         self._expanded_section: str | None = None
+        self._profit_details_visible = False
+        self._main_scrollable = False
+        self._scroll_hint_var = tk.StringVar(value="")
         self.craft_orbs: dict[str, tuple[int, int] | None] = {
             orb: None for orb in wc.ORB_KEYS}
         self.craft_position_vars: dict[str, tk.StringVar] = {
@@ -962,7 +977,9 @@ class WaystoneOverlayApp:
         wui.resolve_fonts(r)
         s = max(1.0, float(r.winfo_fpixels("1i")) / 96.0)
         self._ui_scale = s
-        self._window_width_logical = 486
+        # A little wider than the first layout: secondary copy stays readable
+        # without wrapping into the extra rows that made the window feel dense.
+        self._window_width_logical = 520
         outer = 20
         content_w = self._window_width_logical - 2 * outer
         self._content_width_logical = content_w
@@ -977,9 +994,23 @@ class WaystoneOverlayApp:
         r.resizable(False, False)
         r.geometry("+40+40")
         r.option_add("*Font", (wui.FONT_UI, 10))
+        # The content column scrolls inside a work-area-capped viewport.  The
+        # shared risk acknowledgement and status footer stay pinned below it.
+        self.main_scroll_canvas = tk.Canvas(
+            r, bg=wui.BG, highlightthickness=0, bd=0,
+            yscrollincrement=max(12, int(round(18 * s))))
+        self.main_scroll_canvas.pack(fill="both", expand=True)
+        self.main_content = tk.Frame(self.main_scroll_canvas, bg=wui.BG)
+        self._main_content_window = self.main_scroll_canvas.create_window(
+            0, 0, window=self.main_content, anchor="nw",
+            width=self._min_window_width_px)
+        r.bind("<MouseWheel>", self._on_main_mousewheel, add="+")
+        r.bind("<Prior>", lambda _e: self._scroll_main_page(-1), add="+")
+        r.bind("<Next>", lambda _e: self._scroll_main_page(1), add="+")
+        body = self.main_content
 
         # ---- Header: waystone mark, title, live-listener switch -------------
-        header = tk.Frame(r, bg=wui.BG)
+        header = tk.Frame(body, bg=wui.BG)
         header.pack(fill="x", padx=px(outer), pady=(px(8), 0))
         self.header_icon = wui.AppIcon(
             header, path=app_icon_ui_path(), scale=s, size=34)
@@ -1005,7 +1036,7 @@ class WaystoneOverlayApp:
 
         # ---- Account callout: always visible, one-click login is the anchor --
         self.login_banner = wui.RoundedPanel(
-            r, width=content_w, scale=s, radius=12, fill=wui.LOGIN_BG,
+            body, width=content_w, scale=s, radius=12, fill=wui.LOGIN_BG,
             border=wui.LOGIN_BORDER, pad_x=12, pad_y=4)
         self.login_banner.pack(fill="x", padx=px(outer), pady=(px(4), 0))
         lb = self.login_banner.body
@@ -1026,7 +1057,7 @@ class WaystoneOverlayApp:
         self._sync_login_banner()
 
         # ---- Result hero: the one dominant visual anchor ---------------------
-        hero = wui.RoundedPanel(r, width=content_w, scale=s, radius=16, fill=wui.HERO,
+        hero = wui.RoundedPanel(body, width=content_w, scale=s, radius=16, fill=wui.HERO,
                                 border=wui.HERO_BORDER, pad_x=18, pad_y=9)
         hero.pack(fill="x", padx=px(outer), pady=(px(8), 0))
         hb = hero.body
@@ -1059,7 +1090,7 @@ class WaystoneOverlayApp:
         hero.refresh_height()
 
         # ---- Command row: one filled primary, quiet alternatives ------------
-        actions = tk.Frame(r, bg=wui.BG)
+        actions = tk.Frame(body, bg=wui.BG)
         actions.pack(fill="x", padx=px(outer), pady=(px(6), 0))
         self.lookup_btn = wui.RoundedButton(actions, "重查", self.manual_lookup, scale=s,
                                              kind="primary", hint=self.hotkey_bindings["query"])
@@ -1079,7 +1110,7 @@ class WaystoneOverlayApp:
 
         # ---- First-use help bar: always available, never steals the CTA ---
         self.help_bar = wui.RoundedPanel(
-            r, width=content_w, scale=s, radius=12, fill=wui.SURFACE_ALT,
+            body, width=content_w, scale=s, radius=12, fill=wui.SURFACE_ALT,
             border="#2C4057", pad_x=12, pad_y=5)
         self.help_bar.pack(fill="x", padx=px(outer), pady=(px(5), 0))
         help_body = self.help_bar.body
@@ -1111,7 +1142,7 @@ class WaystoneOverlayApp:
         # compact at every supported display scale.
         craft_inner = content_w - 32
         self.craft_panel = wui.RoundedPanel(
-            r, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
+            body, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
             border=wui.BORDER, pad_x=16, pad_y=8)
         self.craft_panel.pack(fill="x", padx=px(outer), pady=(px(4), 0))
         cbody = self.craft_panel.body
@@ -1131,37 +1162,34 @@ class WaystoneOverlayApp:
         self.craft_content.pack(fill="x")
         cc = self.craft_content
         tk.Label(
-            cc, text="逐张自动制图；每张完成立即预筛并查价标价。制图会真实消耗通货。",
+            cc, text="逐张自动制图并标价；每张完成立即预筛查价。制图会真实消耗通货。",
             bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w",
             justify="left", wraplength=px(craft_inner - 2)).pack(
                 anchor="w", pady=(px(6), 0))
 
+        # Density: keep only the three-line recipe glance in the main flow.
+        # The full safety checks / pricing explanation stays in the help dialog.
         rules_panel = wui.RoundedPanel(
             cc, width=craft_inner, scale=s, radius=10, fill=wui.SURFACE_ALT,
-            border="#283A50", pad_x=12, pad_y=6)
+            border="#283A50", pad_x=12, pad_y=4)
         rules_panel.pack(fill="x", pady=(px(6), 0))
         rb = rules_panel.body
-        tk.Label(rb, text="制作规则", bg=wui.SURFACE_ALT, fg=wui.TEXT_SOFT,
-                 font=(wui.FONT_UI, 9, "bold")).pack(anchor="w")
+        rules_top = tk.Frame(rb, bg=wui.SURFACE_ALT)
+        rules_top.pack(fill="x")
+        tk.Label(rules_top, text="规则速览", bg=wui.SURFACE_ALT, fg=wui.TEXT_SOFT,
+                 font=(wui.FONT_UI, 9, "bold")).pack(side="left")
+        self.craft_rules_help_btn = wui.RoundedButton(
+            rules_top, "校验与标价", self._open_help_dialog, scale=s,
+            kind="secondary", size="compact")
+        self.craft_rules_help_btn.pack(side="right")
         for text in (
             "普通 / 魔法：点金石 → 崇高石 ×2 → 瓦尔宝珠",
-            "稀有（n < 6）：崇高石 ×(6−n) → 瓦尔宝珠",
-            "稀有（n = 6）：直接瓦尔宝珠",
+            "稀有：崇高石补到 6 词 → 瓦尔宝珠（满 6 词直接瓦尔）；已腐化跳过",
         ):
             tk.Label(rb, text=text, bg=wui.SURFACE_ALT, fg=wui.TEXT_SOFT,
-                     font=(wui.FONT_UI, 9), anchor="w").pack(anchor="w", pady=(px(1), 0))
-        tk.Label(
-            rb,
-            text="已腐化跳过；稀有度读取 Rarity / 稀有度（0/1 词的稀有图仍按稀有处理），不靠词缀数判断。",
-            bg=wui.SURFACE_ALT, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
-            justify="left", wraplength=px(craft_inner - 34)).pack(
-                anchor="w", pady=(px(4), 0))
-        tk.Label(
-            rb,
-            text="标价：每张完成后立刻送本地预筛并排队查价（只查命中候选）；只查价仍用「开始扫描」。",
-            bg=wui.SURFACE_ALT, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
-            justify="left", wraplength=px(craft_inner - 34)).pack(
-                anchor="w", pady=(px(2), 0))
+                     font=(wui.FONT_UI, 9), anchor="w", justify="left",
+                     wraplength=px(craft_inner - 26)).pack(
+                         anchor="w", pady=(px(1), 0))
         rules_panel.refresh_height()
 
         slot_head = tk.Frame(cc, bg=wui.SURFACE)
@@ -1223,16 +1251,11 @@ class WaystoneOverlayApp:
             fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 9), anchor="w",
             justify="left", wraplength=px(craft_inner - 2))
         self.craft_status_label.pack(fill="x", pady=(px(5), 0))
-        tk.Label(
-            cc, text="坐标与通货位置自动保存，下次启动恢复。开始会清旧价格牌，每张制好立即标价。",
-            bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
-            justify="left", wraplength=px(craft_inner - 2)).pack(
-                anchor="w", pady=(px(3), 0))
         self.craft_panel.refresh_height()
 
         # ---- Profit statistics: current pack + historical 60-map average ---
         self.profit_panel = wui.RoundedPanel(
-            r, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
+            body, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
             border=wui.BORDER, pad_x=16, pad_y=8)
         self.profit_panel.pack(fill="x", padx=px(outer), pady=(px(4), 0))
         profit_body = self.profit_panel.body
@@ -1244,6 +1267,12 @@ class WaystoneOverlayApp:
             profit_head, "展开", lambda: self._toggle_section("profit"), scale=s,
             kind="secondary", size="compact")
         self.profit_toggle_btn.pack(side="right")
+        self.profit_details_btn = wui.RoundedButton(
+            profit_head, "显示明细",
+            lambda: self._set_profit_details_visible(not self._profit_details_visible),
+            scale=s, kind="secondary", size="compact")
+        self._profit_details_padx = px(4)
+        self.profit_details_btn.pack(side="right", padx=(0, self._profit_details_padx))
         self.profit_badge = wui.PillLabel(
             profit_head, "暂无", scale=s, kind="neutral", height=22, pad_x=8,
             font_size=8, bold=True)
@@ -1270,10 +1299,14 @@ class WaystoneOverlayApp:
             cb, textvariable=self.profit_current_var, bg=wui.SURFACE_ALT,
             fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 21, "bold"), anchor="w")
         self.profit_current_value.pack(anchor="w", pady=(px(1), px(1)))
-        for var in (self.profit_current_meta_var, self.profit_current_breakdown_var,
-                    self.profit_current_cost_var, self.profit_current_rule_var):
-            tk.Label(cb, textvariable=var, bg=wui.SURFACE_ALT, fg=wui.MUTED,
-                     font=(wui.FONT_UI, 9), anchor="w", justify="left",
+        tk.Label(cb, textvariable=self.profit_current_meta_var, bg=wui.SURFACE_ALT,
+                 fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w", justify="left",
+                 wraplength=px(profit_inner - 24)).pack(anchor="w", pady=(px(1), 0))
+        self.profit_current_details = tk.Frame(cb, bg=wui.SURFACE_ALT)
+        for var in (self.profit_current_breakdown_var, self.profit_current_cost_var,
+                    self.profit_current_rule_var):
+            tk.Label(self.profit_current_details, textvariable=var, bg=wui.SURFACE_ALT,
+                     fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w", justify="left",
                      wraplength=px(profit_inner - 24)).pack(
                          anchor="w", pady=(px(1), 0))
         current_card.refresh_height()
@@ -1296,10 +1329,13 @@ class WaystoneOverlayApp:
             hb, textvariable=self.profit_history_var, bg=wui.SURFACE_ALT,
             fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 21, "bold"), anchor="w")
         self.profit_history_value.pack(anchor="w", pady=(px(1), px(1)))
-        for var in (self.profit_history_meta_var, self.profit_history_breakdown_var,
-                    self.profit_history_rule_var):
-            tk.Label(hb, textvariable=var, bg=wui.SURFACE_ALT, fg=wui.MUTED,
-                     font=(wui.FONT_UI, 9), anchor="w", justify="left",
+        tk.Label(hb, textvariable=self.profit_history_meta_var, bg=wui.SURFACE_ALT,
+                 fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w", justify="left",
+                 wraplength=px(profit_inner - 24)).pack(anchor="w", pady=(px(1), 0))
+        self.profit_history_details = tk.Frame(hb, bg=wui.SURFACE_ALT)
+        for var in (self.profit_history_breakdown_var, self.profit_history_rule_var):
+            tk.Label(self.profit_history_details, textvariable=var, bg=wui.SURFACE_ALT,
+                     fg=wui.MUTED, font=(wui.FONT_UI, 9), anchor="w", justify="left",
                      wraplength=px(profit_inner - 24)).pack(
                          anchor="w", pady=(px(1), 0))
         history_card.refresh_height()
@@ -1324,22 +1360,23 @@ class WaystoneOverlayApp:
         self.profit_acq_unit_var = tk.StringVar(value=str(_acq["unit"]))
         self.profit_rule_status_var = tk.StringVar(value="")
         self.profit_rate_var = tk.StringVar(value="成本汇率：等待更新…")
-        tk.Label(self.profit_content, textvariable=self.profit_rate_var,
+        self.profit_details_foot = tk.Frame(self.profit_content, bg=wui.SURFACE)
+        tk.Label(self.profit_details_foot, textvariable=self.profit_rate_var,
                  bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8),
-                 anchor="w", justify="left", wraplength=px(profit_inner - 2)).pack(
+                 anchor="w", justify="left", wraplength=px(profit_inner - 10)).pack(
                      anchor="w", pady=(px(5), 0))
         tk.Label(
-            self.profit_content,
+            self.profit_details_foot,
             text="口径：未过预筛按规则补价，其余未定价按0；"
                  "净收益=销售额−通货成本−收图成本（每包60张按成功张数折算）。"
                  "历史含已结束及提前停止轮次的成品。",
             bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
-            justify="left", wraplength=px(profit_inner - 2)).pack(
+            justify="left", wraplength=px(profit_inner - 10)).pack(
                 anchor="w", pady=(px(2), px(1)))
         self.profit_panel.refresh_height()
 
         # ---- Parsed attributes: one quiet surface, compact typographic grid --
-        stats = wui.RoundedPanel(r, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
+        stats = wui.RoundedPanel(body, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
                                  border=wui.BORDER, pad_x=16, pad_y=8)
         stats.pack(fill="x", padx=px(outer), pady=(px(4), 0))
         self.stats_panel = stats
@@ -1408,7 +1445,7 @@ class WaystoneOverlayApp:
         stats.refresh_height()
 
         # ---- Bulk scan: always visible ---------------------------------------
-        scan_panel = wui.RoundedPanel(r, width=content_w, scale=s, radius=14,
+        scan_panel = wui.RoundedPanel(body, width=content_w, scale=s, radius=14,
                                      fill=wui.SURFACE, border=wui.BORDER,
                                      pad_x=16, pad_y=8)
         scan_panel.pack(fill="x", padx=px(outer), pady=(px(6), 0))
@@ -1585,6 +1622,11 @@ class WaystoneOverlayApp:
         self.status_dot = tk.Canvas(footer, width=dot_size, height=dot_size, bg=wui.BG,
                                     highlightthickness=0, bd=0)
         self.status_dot.pack(side="left", anchor="n", padx=(px(2), px(6)), pady=(px(5), 0))
+        self.scroll_hint_label = tk.Label(
+            footer, textvariable=self._scroll_hint_var, bg=wui.BG, fg=wui.GOLD,
+            anchor="e", font=(wui.FONT_UI, 8))
+        self.scroll_hint_label.pack(side="right", anchor="n", padx=(px(5), 0),
+                                    pady=(px(3), 0))
         self.status_label = tk.Label(
             footer, textvariable=self.status_var, bg=wui.BG, fg=wui.MUTED, anchor="w",
             justify="left", font=(wui.FONT_UI, 9),
@@ -1636,6 +1678,18 @@ class WaystoneOverlayApp:
                 button.set_text("收起" if self._expanded_section == name else "展开")
             except (AttributeError, tk.TclError):
                 pass
+        try:
+            # The detail toggle only belongs to the expanded profit header;
+            # a collapsed row stays title + headline badge + one expand control.
+            if self._expanded_section == "profit":
+                if not self.profit_details_btn.winfo_manager():
+                    self.profit_details_btn.pack(
+                        side="right", padx=(0, self._profit_details_padx),
+                        before=self.profit_badge)
+            elif self.profit_details_btn.winfo_manager():
+                self.profit_details_btn.pack_forget()
+        except (AttributeError, tk.TclError):
+            pass
 
     def _set_expanded_section(self, section: str | None, *, refit: bool = True) -> None:
         """Open one collapsible main-window section, collapsing the others."""
@@ -1651,12 +1705,42 @@ class WaystoneOverlayApp:
         for panel in self._section_panels.values():
             panel.refresh_height()
         self._sync_section_toggles()
+        try:
+            self.main_scroll_canvas.yview_moveto(0)
+        except (AttributeError, tk.TclError):
+            pass
         if refit:
             self.root.update_idletasks()
             self._fit_window_to_content(allow_shrink=True)
 
     def _toggle_section(self, section: str) -> None:
         self._set_expanded_section(None if self._expanded_section == section else section)
+
+    def _set_profit_details_visible(self, visible: bool, *, refit: bool = True) -> None:
+        """Progressive disclosure: headline profit stays, verbose breakdown on demand."""
+        self._profit_details_visible = bool(visible)
+        for frame in (self.profit_current_details, self.profit_history_details,
+                      self.profit_details_foot):
+            if visible:
+                if not frame.winfo_manager():
+                    frame.pack(fill="x", anchor="w")
+            else:
+                frame.pack_forget()
+        try:
+            self.profit_details_btn.set_text("收起明细" if visible else "显示明细")
+        except (AttributeError, tk.TclError):
+            pass
+        self.profit_current_card.refresh_height()
+        self.profit_history_card.refresh_height()
+        self.profit_panel.refresh_height()
+        if not visible:
+            try:
+                self.main_scroll_canvas.yview_moveto(0)
+            except (AttributeError, tk.TclError):
+                pass
+        if refit:
+            self.root.update_idletasks()
+            self._fit_window_to_content(allow_shrink=True)
 
     def _show_section(self, section: str) -> None:
         if self._expanded_section != section:
@@ -2088,22 +2172,92 @@ class WaystoneOverlayApp:
         self._fit_scheduled = True
         self.root.after_idle(self._fit_window_to_content)
 
+    def _main_window_max_height(self) -> int:
+        """Largest client height that leaves the title bar, taskbar and margin visible."""
+        s = max(1.0, float(getattr(self, "_ui_scale", 1.0)))
+        _left, top, _right, bottom = work_area_rect()
+        work_h = max(240, int(bottom - top))
+        # 64 logical px covers the tallest common Windows title-bar at 200%
+        # scaling, with a small additional bottom/edge breathing gap.
+        return max(320, work_h - int(round(64 * s)) - int(round(12 * s)))
+
+    def _on_main_mousewheel(self, event: tk.Event) -> str | None:
+        if not getattr(self, "_main_scrollable", False):
+            return None
+        delta = int(getattr(event, "delta", 0) or 0)
+        if not delta:
+            return None
+        steps = -1 if delta > 0 else 1
+        if abs(delta) >= 120:
+            steps *= max(1, abs(delta) // 120)
+        self.main_scroll_canvas.yview_scroll(steps * 3, "units")
+        return "break"
+
+    def _scroll_main_page(self, direction: int) -> str:
+        if getattr(self, "_main_scrollable", False):
+            self.main_scroll_canvas.yview_scroll(direction, "pages")
+        return "break"
+
     def _fit_window_to_content(self, allow_shrink: bool = False) -> None:
         self._fit_scheduled = False
         try:
-            self.root.update_idletasks()
-            w = max(self._min_window_width_px, self.root.winfo_reqwidth())
-            h = self.root.winfo_reqheight()
-            # Grow only: message length changes during a scan must not make the
-            # window jump between heights (and never clip a wrapped line).
-            cur_w = max(self.root.winfo_width(), 1)
-            cur_h = max(self.root.winfo_height(), 1)
-            if allow_shrink:
-                new_w, new_h = w, h
+            r = self.root
+            canvas = self.main_scroll_canvas
+            body = self.main_content
+            r.update_idletasks()
+            w = max(self._min_window_width_px, r.winfo_reqwidth())
+            desired_h = max(1, int(body.winfo_reqheight()))
+            # Measure the complete content, then cap only the viewport.  When
+            # it fits this is pixel-identical to the old fixed-height window.
+            canvas.itemconfigure(self._main_content_window, width=w, height=desired_h)
+            canvas.configure(width=w, height=desired_h,
+                             scrollregion=(0, 0, w, desired_h))
+            self._scroll_hint_var.set("")
+            r.update_idletasks()
+            desired_total = max(1, int(r.winfo_reqheight()))
+            max_h = self._main_window_max_height()
+            overflowing = desired_total > max_h
+            if overflowing:
+                # Footer hint can widen one status line; include that growth
+                # before subtracting from the scrollable viewport height.
+                self._scroll_hint_var.set("滚轮查看 ↓")
+                r.update_idletasks()
+                with_hint = max(desired_total, int(r.winfo_reqheight()))
+                viewport_h = max(120, desired_h - (with_hint - max_h))
+                canvas.configure(height=viewport_h)
+                r.update_idletasks()
+                total_h = int(r.winfo_reqheight())
             else:
-                new_w, new_h = max(cur_w, w), max(cur_h, h)
+                total_h = desired_total
+            self._main_scrollable = bool(overflowing)
+            if not overflowing:
+                canvas.yview_moveto(0)
+                canvas.configure(scrollregion=(0, 0, w, max(desired_h, canvas.winfo_height())))
+            # Grow only for transient messages when not explicitly refitting;
+            # the hard cap always wins so the footer can never leave the work area.
+            cur_w = max(r.winfo_width(), 1)
+            cur_h = max(r.winfo_height(), 1)
+            if allow_shrink:
+                new_w, new_h = w, total_h
+            else:
+                new_w, new_h = max(cur_w, w), max(cur_h, total_h)
+            new_h = min(new_h, max_h)
             if (new_w, new_h) != (cur_w, cur_h):
-                self.root.geometry(f"{new_w}x{new_h}")
+                r.geometry(f"{new_w}x{new_h}")
+            # If the user moved the window down, nudge it up only when the
+            # capped content would otherwise spill under the taskbar.
+            if r.winfo_ismapped():
+                left, top, right, bottom = work_area_rect()
+                margin = int(round(8 * self._ui_scale))
+                rooty = r.winfo_rooty()
+                if rooty + new_h > bottom - margin:
+                    try:
+                        _size, geom_x, geom_y = r.geometry().split("+")
+                        delta = (bottom - margin) - (rooty + new_h)
+                        new_y = max(top + margin, int(geom_y) + delta)
+                        r.geometry(f"{new_w}x{new_h}+{int(geom_x)}+{new_y}")
+                    except (ValueError, tk.TclError):
+                        pass
         except tk.TclError:
             pass
 

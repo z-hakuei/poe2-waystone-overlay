@@ -249,10 +249,10 @@ class RedesignedUiTests(unittest.TestCase):
                     collect_labels(child)
             collect_labels(app.craft_content)
             self.assertIn("普通 / 魔法：点金石 → 崇高石 ×2 → 瓦尔宝珠", texts)
-            self.assertIn("稀有（n < 6）：崇高石 ×(6−n) → 瓦尔宝珠", texts)
-            self.assertIn("稀有（n = 6）：直接瓦尔宝珠", texts)
-            self.assertIn("已腐化跳过；稀有度读取 Rarity / 稀有度（0/1 词的稀有图仍按稀有处理），不靠词缀数判断。",
-                          texts)
+            self.assertIn("稀有：崇高石补到 6 词 → 瓦尔宝珠（满 6 词直接瓦尔）；已腐化跳过", texts)
+            self.assertIn("规则速览", texts)
+            self.assertEqual(app.craft_rules_help_btn._text, "校验与标价")
+            self.assertEqual(app.craft_rules_help_btn._size, "compact")
 
             coords = {"alchemy": (111, 222), "exalt": (333, 444), "vaal": (555, 666)}
             with mock.patch.object(wo.winput, "is_game_foreground", return_value=False):
@@ -728,6 +728,7 @@ class RedesignedUiTests(unittest.TestCase):
             app.scan_guide_btn, app.preview_btn, app.pitch_cal_btn,
             app.full_backpack_btn, app.stats_toggle_btn, app.scan_toggle_btn,
             app.profit_toggle_btn, app.profit_rules_btn, app.craft_toggle_btn, app.help_btn,
+            app.craft_rules_help_btn, app.profit_details_btn,
         ]
         self.assertEqual({b._size for b in main_commands}, {"default"})
         self.assertEqual({b._size for b in section_controls}, {"compact"})
@@ -739,8 +740,11 @@ class RedesignedUiTests(unittest.TestCase):
         # toggles are deliberately quieter secondary controls.
         self.assertEqual({b._kind for b in main_commands}, {"primary"})
         self.assertEqual({b._kind for b in app._section_toggles.values()}, {"secondary"})
+        secondary_controls = {*app._section_toggles.values(),
+                              app.craft_rules_help_btn, app.profit_details_btn}
+        self.assertEqual({b._kind for b in secondary_controls}, {"secondary"})
         self.assertTrue(all(b._kind == "primary" for b in section_controls
-                            if b not in set(app._section_toggles.values())))
+                            if b not in secondary_controls))
 
         try:
             app._open_prefilter_regex_dialog()
@@ -833,13 +837,21 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(clipped_labels(root), [])
             self.assertLessEqual(app.craft_confirm_cb._width,
                                  app.craft_confirm_cb.master.winfo_width())
-            self.assertLessEqual(root.winfo_reqheight(), 1100)
+            self.assertLessEqual(root.winfo_reqheight(), 950)
             app._show_section("profit")
             root.update()
             self.assertEqual(clipped_labels(root), [])
-            self.assertLessEqual(root.winfo_reqheight(), 1150)
+            self.assertLessEqual(root.winfo_reqheight(), 900)
             self.assertTrue(app.profit_content.winfo_ismapped())
             self.assertFalse(app.craft_content.winfo_ismapped())
+            self.assertFalse(app._profit_details_visible)
+            self.assertFalse(app.profit_current_details.winfo_ismapped())
+            app._set_profit_details_visible(True)
+            root.update()
+            self.assertEqual(clipped_labels(root), [])
+            self.assertLessEqual(root.winfo_reqheight(), 1150)
+            app._set_profit_details_visible(False)
+            root.update()
             app._show_section("stats")
             root.update()
             self.assertEqual(clipped_labels(root), [])
@@ -909,6 +921,95 @@ class RedesignedUiTests(unittest.TestCase):
             app.scan_status_var.set("批量扫描未开始。")
             app.status_var.set("就绪")
             app._set_expanded_section(saved_expanded, refit=True)
+            root.update()
+
+    def test_compact_main_states_fit_and_detail_overflow_scrolls_safely(self) -> None:
+        root, app = self.root, self.app
+        saved_section = app._expanded_section
+        saved_details = app._profit_details_visible
+        try:
+            app._set_profit_details_visible(False, refit=False)
+            # All ordinary states fit comfortably without scrolling on the
+            # real desktop and are materially shorter than the old tall layout.
+            sizes: dict[str | None, int] = {}
+            for section in ("craft", "profit", "stats", "scan", None):
+                app._set_expanded_section(section)
+                root.update()
+                sizes[section] = root.winfo_reqheight()
+                self.assertFalse(app._main_scrollable, section)
+                self.assertEqual(app._scroll_hint_var.get(), "")
+                self.assertLessEqual(sizes[section], app._main_window_max_height(), section)
+                self.assertEqual(bool(app.profit_details_btn.winfo_manager()),
+                                 section == "profit", section)
+            self.assertLessEqual(sizes["craft"], 920)
+            self.assertLessEqual(sizes["profit"], 880)
+            self.assertLessEqual(sizes["stats"], 800)
+            self.assertLessEqual(sizes["scan"], 880)
+            self.assertLessEqual(sizes[None], 620)
+            self.assertLessEqual(root.winfo_width(), 540)
+
+            # Profit opens as a scannable headline summary; the original full
+            # breakdown is one explicit button away, never deleted.
+            app._set_expanded_section("profit")
+            root.update()
+            self.assertFalse(app._profit_details_visible)
+            self.assertEqual(app.profit_details_btn._text, "显示明细")
+            for frame in (app.profit_current_details, app.profit_history_details,
+                          app.profit_details_foot):
+                self.assertFalse(frame.winfo_ismapped())
+                self.assertTrue(frame.winfo_children())
+            self.assertTrue(app.profit_current_meta_var.get())
+            self.assertTrue(app.profit_history_meta_var.get())
+
+            # On a short 1080p work area, the detailed profit view is capped.
+            # Oversubscribed content scrolls while risk confirmation + footer
+            # stay pinned; collapsing returns to the exact compact window.
+            with mock.patch.object(wo, "work_area_rect",
+                                   return_value=(0, 0, 1920, 1040)):
+                app._set_profit_details_visible(True)
+                root.update()
+                self.assertTrue(app.profit_details_btn.winfo_ismapped())
+                self.assertTrue(app._profit_details_visible)
+                self.assertEqual(app.profit_details_btn._text, "收起明细")
+                for frame in (app.profit_current_details, app.profit_history_details,
+                              app.profit_details_foot):
+                    self.assertTrue(frame.winfo_ismapped())
+                self.assertTrue(app._main_scrollable)
+                self.assertEqual(app._scroll_hint_var.get(), "滚轮查看 ↓")
+                self.assertEqual(app._main_window_max_height(), 964)
+                self.assertEqual(root.winfo_height(), 964)
+                self.assertLessEqual(root.winfo_rooty() + root.winfo_height(), 1032)
+                self.assertGreater(app.main_content.winfo_height(),
+                                   app.main_scroll_canvas.winfo_height())
+                self.assertAlmostEqual(app.main_scroll_canvas.yview()[0], 0.0, places=3)
+                self.assertEqual(app._on_main_mousewheel(mock.Mock(delta=-120)), "break")
+                root.update()
+                self.assertGreater(app.main_scroll_canvas.yview()[0], 0.0)
+                for _ in range(20):
+                    app._scroll_main_page(1)
+                root.update()
+                self.assertAlmostEqual(app.main_scroll_canvas.yview()[1], 1.0, places=2)
+                self.assertTrue(app.profit_details_foot.winfo_ismapped())
+                self.assertTrue(app.risk_panel.winfo_ismapped())
+                self.assertTrue(app.footer.winfo_ismapped())
+                self.assertIs(app.risk_panel.master, root)
+                self.assertIs(app.footer.master, root)
+                self.assertGreaterEqual(app.risk_panel.winfo_y(),
+                                        app.main_scroll_canvas.winfo_y()
+                                        + app.main_scroll_canvas.winfo_height())
+                self.assertEqual(app.scroll_hint_label.cget("fg"), wui.GOLD)
+
+                app._set_profit_details_visible(False)
+                root.update()
+                self.assertFalse(app._profit_details_visible)
+                self.assertFalse(app._main_scrollable)
+                self.assertEqual(app._scroll_hint_var.get(), "")
+                self.assertAlmostEqual(app.main_scroll_canvas.yview()[0], 0.0, places=3)
+                self.assertLessEqual(root.winfo_reqheight(), 964)
+                self.assertLessEqual(root.winfo_rooty() + root.winfo_height(), 1032)
+        finally:
+            app._set_profit_details_visible(saved_details, refit=False)
+            app._set_expanded_section(saved_section, refit=True)
             root.update()
 
     def test_hotkeys_are_configurable_and_saved(self) -> None:
@@ -995,7 +1096,7 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertIsNone(app.worker.poesessid)
         self.assertEqual(app.login_banner_state._text, "未登录")
         self.assertEqual(app.login_btn._text, "一键登录")
-        self.assertLessEqual(root.winfo_width(), 490)
+        self.assertLessEqual(root.winfo_width(), 540)
         app.status_var.set("就绪")  # leave the shared app in its initial state
 
     def test_one_click_web_login_flow(self) -> None:
@@ -1570,8 +1671,14 @@ class RedesignedUiTests(unittest.TestCase):
 
             self.assertEqual(check_rows(root), [cb])
             order = root.pack_slaves()
-            self.assertGreater(order.index(app.risk_panel), order.index(app.scan_panel))
-            self.assertLess(order.index(app.risk_panel), order.index(app.footer))
+            # All transient content lives in the scroll viewport above the
+            # pinned risk card and footer.  The risk card is never scrolled away.
+            self.assertEqual(order, [app.main_scroll_canvas, app.risk_panel, app.footer])
+            inner_order = app.main_content.pack_slaves()
+            self.assertGreater(inner_order.index(app.scan_panel),
+                               inner_order.index(app.stats_panel))
+            self.assertIs(app.main_scroll_canvas.master, root)
+            self.assertIs(app.main_content.master, app.main_scroll_canvas)
             # The card stays visible below every foldout, including when all
             # sections are closed.
             for section in ("craft", "scan", "stats", "profit", None):
@@ -1635,8 +1742,8 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertFalse(app.scan_details.winfo_ismapped())
         self.assertEqual(app.footer.winfo_manager(), "pack")
         self.assertEqual(app.header_subtitle.winfo_manager(), "pack")
-        self.assertLessEqual(root.winfo_width(), 490)
-        self.assertLessEqual(root.winfo_reqheight(), 1100)
+        self.assertLessEqual(root.winfo_width(), 540)
+        self.assertLessEqual(root.winfo_reqheight(), 950)
 
         # Empty hero state guides the next action and uses calm text, not alarm colors.
         self.assertEqual(app.result_var.get(), "等待查价")
@@ -1848,7 +1955,7 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertEqual(app.result_label.cget("fg"), wui.RED)
         self.assertEqual(app.result_state_lbl.cget("text"), "查询失败")
         # Wrapped errors must never widen the fixed-width window.
-        self.assertLessEqual(root.winfo_width(), 492)
+        self.assertLessEqual(root.winfo_width(), 540)
 
         # The grid badge is transparent, text-only and shows number + small unit.
         marker = wo.CompactMarker(app, (120, 120), stats, 106.0)
