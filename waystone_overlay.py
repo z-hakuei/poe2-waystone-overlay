@@ -7,8 +7,9 @@ Workflow:
      自动按 上→下、左→右(列优先) 移动鼠标并发送 Ctrl+Alt+C 复制每格，
      查价后把小额价格牌标在每个格子中心偏下。
 
-只有批量扫描会发送合成鼠标/键盘输入（高风险，需自行勾选确认）。
-它不读游戏内存、不截图。默认按 F8 可手动重查单图剪贴板，F10 停止/清除标记。
+批量扫描与自动制图会发送合成鼠标/键盘输入（高风险，需分别勾选确认）。
+自动制图还会右键通货、左键地图并真实消耗通货。它不读游戏内存、不截图。
+默认按 F8 可手动重查单图剪贴板，F10 停止扫描/清除标记。
 """
 from __future__ import annotations
 
@@ -34,12 +35,13 @@ from typing import Any
 import hotkeys
 import trade_auth
 import waystone_api as wa
+import waystone_craft as wc
 import waystone_history as wh
 import waystone_input as winput
 import waystone_prefilter as wp
 import waystone_ui as wui
 
-APP_VERSION = "v0.5.0"
+APP_VERSION = "v0.6.0"
 APP_TITLE = f"换界石悬浮查价 {APP_VERSION}"
 CACHE_TTL = 300.0
 POLL_MS = 160
@@ -256,6 +258,42 @@ def screen_metrics() -> tuple[int, int, int, int]:
                 int(u.GetSystemMetrics(78)), int(u.GetSystemMetrics(79)))
     except Exception:
         return 0, 0, 1920, 1080
+
+
+class _CraftInputAdapter:
+    """Connect the pure craft runner to the app's existing Win32/剪贴板 helpers."""
+
+    @staticmethod
+    def cursor_pos() -> tuple[int, int]:
+        return get_cursor_pos()
+
+    @staticmethod
+    def move_cursor(x: int, y: int) -> bool:
+        return winput.move_cursor(x, y)
+
+    @staticmethod
+    def game_is_foreground() -> bool:
+        return winput.is_game_foreground()
+
+    @staticmethod
+    def right_click() -> None:
+        winput.right_click()
+
+    @staticmethod
+    def left_click() -> None:
+        winput.left_click()
+
+    @staticmethod
+    def send_copy() -> None:
+        winput.send_copy_advanced()
+
+    @staticmethod
+    def clipboard_sequence() -> int:
+        return clipboard_sequence()
+
+    @staticmethod
+    def read_clipboard_text() -> str | None:
+        return read_clipboard_text()
 
 
 def set_clickthrough(window: tk.Toplevel) -> None:
@@ -589,6 +627,25 @@ class WaystoneOverlayApp:
         self.scan_status_var = tk.StringVar(value="批量扫描未开始。")
         self.scan_progress_var = tk.StringVar(value="")
         self.scan_confirm_var = tk.BooleanVar(value=False)
+        # Auto-crafting: same map grid, plus three fixed currency-slot positions.
+        self.craft_active = False
+        self.craft_runner: wc.CraftRunner | None = None
+        self._craft_window: tk.Toplevel | None = None
+        self._craft_window_withdrawn = False
+        self._craft_close_pending = False
+        self.craft_orbs: dict[str, tuple[int, int] | None] = {
+            orb: None for orb in wc.ORB_KEYS}
+        self.craft_position_vars: dict[str, tk.StringVar] = {
+            orb: tk.StringVar(value="未记录") for orb in wc.ORB_KEYS}
+        self.craft_status_var = tk.StringVar(
+            value="自动制图尚未开始：先记录三种通货位置。")
+        self.craft_progress_var = tk.StringVar(value="")
+        self.craft_confirm_var = tk.BooleanVar(value=False)
+        self.craft_region_var = tk.StringVar(
+            value=f"地图区域沿用主窗口扫描格 · {self.scan_shape_var.get()}")
+        self.scan_shape_var.trace_add(
+            "write", lambda *_args: self.craft_region_var.set(
+                f"地图区域沿用主窗口扫描格 · {self.scan_shape_var.get()}"))
         self._pinned = False
         self.hotkey_config_path = hotkey_config_path()
         self.hotkey_bindings = hotkeys.load_bindings(self.hotkey_config_path)
@@ -624,6 +681,7 @@ class WaystoneOverlayApp:
         self.root.after(120, self._drain_results)
         self.root.after(120, self._poll_hotkeys)
         self.root.after(100, self._poll_scan_events)
+        self.root.after(100, self._poll_craft_events)
         self.root.after(POLL_MS, self._poll_clipboard)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
@@ -746,6 +804,9 @@ class WaystoneOverlayApp:
         self.hotkey_btn = wui.RoundedButton(actions, "设置", self._open_hotkey_settings,
                                              scale=s, kind="primary")
         self.hotkey_btn.pack(side="left", padx=(px(4), 0))
+        self.craft_btn = wui.RoundedButton(actions, "自动制图", self._open_craft_dialog,
+                                           scale=s, kind="primary")
+        self.craft_btn.pack(side="left", padx=(px(4), 0))
         self.trade_btn = wui.RoundedButton(actions, "打开 Trade2", self.open_trade_url,
                                             scale=s, kind="primary")
         self.trade_btn.pack(side="right")
@@ -1216,8 +1277,8 @@ class WaystoneOverlayApp:
             if os.environ.get("WAYSTONE_OVERLAY_DEBUG_POLL"):
                 _log(f"poll seq={clipboard_sequence()} last={self.last_clip_seq} "
                      f"auto={self.auto_var.get()} scan={self.scan_active}")
-            if self.scan_active:
-                # 批量扫描自己会复制每格；不要让自动监听把同一份剪贴板再查一次。
+            if self.scan_active or self.craft_active:
+                # 批量扫描 / 自动制图自己会复制；不要让自动监听重复查价。
                 self.last_clip_seq = clipboard_sequence()
             elif self.auto_var.get():
                 seq = clipboard_sequence()
@@ -1237,6 +1298,10 @@ class WaystoneOverlayApp:
             self.root.after(POLL_MS, self._poll_clipboard)
 
     def manual_lookup(self) -> None:
+        if self.craft_active:
+            self.status_var.set(
+                f"自动制图进行中。先按 {self.hotkey_bindings['craft']} 停止，再单图重查。")
+            return
         if self.scan_active:
             self.status_var.set(
                 f"批量扫描进行中。先按 {self.hotkey_bindings['clear']} / 停止扫描，再按 {self.hotkey_bindings['query']} 单图重查。")
@@ -1852,6 +1917,10 @@ class WaystoneOverlayApp:
     def start_scan_now(self) -> None:
         if self.scan_active:
             return
+        if self.craft_active:
+            self.scan_status_var.set(
+                f"自动制图进行中，请先按 {self.hotkey_bindings['craft']} 停止，再开始扫描。")
+            return
         if not self.scan_confirm_var.get():
             self.scan_status_var.set("请先勾选风险确认（自动移动鼠标并发送 Ctrl+Alt+C）。")
             return
@@ -2216,6 +2285,9 @@ class WaystoneOverlayApp:
             self.status_var.set(f"置顶切换失败：{exc}")
 
     def clear_markers(self) -> None:
+        if self.craft_active:
+            self.stop_craft()
+            return
         was_scanning = self.scan_active
         if self._pitch_measure_armed or self._pitch_measure_first is not None:
             self._cancel_pitch_calibration(notify=False)
@@ -2246,6 +2318,365 @@ class WaystoneOverlayApp:
         self._sync_scan_controls()
         self._sync_progress()
 
+    # ---- auto-crafting -----------------------------------------------------
+    def _on_craft_confirm_changed(self) -> None:
+        self._sync_craft_controls()
+
+    def _sync_craft_controls(self, *_args: Any) -> None:
+        if not hasattr(self, "craft_start_btn"):
+            return
+        try:
+            if self.craft_active:
+                self.craft_start_btn.set_text("制图中…", hint="")
+            else:
+                self.craft_start_btn.set_text("开始制图", hint=self.hotkey_bindings["craft"])
+            self.craft_start_btn.set_kind("primary")
+            self.craft_stop_btn.set_kind("primary")
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _open_craft_dialog(self) -> None:
+        try:
+            if self._craft_window is not None and self._craft_window.winfo_exists():
+                self._craft_window.deiconify()
+                self._craft_window.lift()
+                return
+        except tk.TclError:
+            self._craft_window = None
+        s = self._ui_scale
+        px = lambda v: int(round(v * s))  # noqa: E731
+        dialog_w = 500
+        inner_w = dialog_w - 36
+        win = tk.Toplevel(self.root)
+        self._craft_window = win
+        self._craft_window_withdrawn = False
+        win.title("自动制作地图 — 换界石悬浮查价")
+        win.configure(bg=wui.BG)
+        win.resizable(False, False)
+        win.transient(self.root)
+        try:
+            win.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+
+        def close_dialog() -> None:
+            if self.craft_active:
+                self._craft_close_pending = True
+                self.stop_craft()
+                self.craft_status_var.set("正在停止自动制图…完成后自动关闭窗口。")
+                return
+            self._ui_serial += 1
+            self._craft_close_pending = False
+            self._craft_window = None
+            self._craft_window_withdrawn = False
+            self.craft_slot_pills = {}
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", close_dialog)
+        body = tk.Frame(win, bg=wui.BG)
+        body.pack(fill="both", expand=True, padx=px(18), pady=px(14))
+        tk.Label(body, text="自动制作地图", bg=wui.BG, fg=wui.TEXT,
+                 font=(wui.FONT_UI, 14, "bold")).pack(anchor="w")
+        tk.Label(body, text="高风险 · 自动移动鼠标，右键通货、左键地图，会真实消耗通货。",
+                 bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9)).pack(
+                     anchor="w", pady=(px(2), 0))
+
+        rules_panel = wui.RoundedPanel(
+            body, width=inner_w, scale=s, radius=12, fill=wui.SURFACE,
+            border=wui.BORDER, pad_x=14, pad_y=8)
+        rules_panel.pack(fill="x", pady=(px(10), 0))
+        rb = rules_panel.body
+        tk.Label(rb, text="制作规则", bg=wui.SURFACE, fg=wui.TEXT_SOFT,
+                 font=(wui.FONT_UI, 10, "bold")).pack(anchor="w")
+        for text in (
+            "普通 / 魔法：点金石 → 崇高石 ×2 → 瓦尔宝珠",
+            "稀有（n < 6）：崇高石 ×(6−n) → 瓦尔宝珠",
+            "稀有（n = 6）：直接瓦尔宝珠",
+        ):
+            tk.Label(rb, text=text, bg=wui.SURFACE, fg=wui.TEXT_SOFT,
+                     font=(wui.FONT_UI, 9), anchor="w").pack(anchor="w", pady=(px(2), 0))
+        tk.Label(
+            rb,
+            text="已腐化跳过；稀有度读取 Rarity / 稀有度（0/1 词的稀有图仍按稀有处理），不靠词缀数判断。",
+            bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
+            justify="left", wraplength=px(inner_w - 28)).pack(
+                anchor="w", pady=(px(4), 0))
+        rules_panel.refresh_height()
+
+        slot_head = tk.Frame(body, bg=wui.BG)
+        slot_head.pack(fill="x", pady=(px(10), px(4)))
+        tk.Label(slot_head, text="通货格子", bg=wui.BG, fg=wui.TEXT_SOFT,
+                 font=(wui.FONT_UI, 10, "bold")).pack(side="left")
+        tk.Label(slot_head, text="把鼠标放到通货上，按对应热键记录",
+                 bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9)).pack(side="right")
+        slot_row = tk.Frame(body, bg=wui.BG)
+        slot_row.pack(fill="x")
+        slot_gap = 6
+        slot_w = (inner_w - 2 * slot_gap) / 3.0
+        self.craft_slot_pills: dict[str, wui.PillLabel] = {}
+        for index, orb in enumerate(wc.ORB_KEYS):
+            card = wui.RoundedPanel(
+                slot_row, width=slot_w, scale=s, radius=10, fill=wui.SURFACE,
+                border="#283A50", pad_x=10, pad_y=7)
+            if index:
+                card.pack(side="left", padx=(px(slot_gap), 0))
+            else:
+                card.pack(side="left")
+            cb = card.body
+            tk.Label(cb, text=wc.ORB_LABELS[orb], bg=wui.SURFACE, fg=wui.TEXT_SOFT,
+                     font=(wui.FONT_UI, 10, "bold")).pack(anchor="w")
+            value_row = tk.Frame(cb, bg=wui.SURFACE)
+            value_row.pack(fill="x", pady=(px(2), 0))
+            pill = wui.PillLabel(
+                value_row, self.hotkey_bindings["orb_" + orb], scale=s, kind="key",
+                height=20, pad_x=6, font_size=8, bold=True)
+            pill.pack(side="right")
+            self.craft_slot_pills[orb] = pill
+            tk.Label(value_row, textvariable=self.craft_position_vars[orb],
+                     bg=wui.SURFACE, fg=wui.FAINT, anchor="w",
+                     font=(wui.FONT_MONO, 9, "bold")).pack(
+                         side="left", fill="x", expand=True)
+            card.refresh_height()
+
+        tk.Label(body, textvariable=self.craft_region_var, bg=wui.BG, fg=wui.MUTED,
+                 font=(wui.FONT_UI, 9), anchor="w", justify="left",
+                 wraplength=px(inner_w - 2)).pack(anchor="w", pady=(px(8), 0))
+
+        risk = wui.RoundedPanel(
+            body, width=inner_w, scale=s, radius=10, fill=wui.WARNING_BG,
+            border=wui.WARNING_BORDER, pad_x=12, pad_y=6)
+        risk.pack(fill="x", pady=(px(8), 0))
+        rr = risk.body
+        self.craft_confirm_cb = wui.CheckRow(
+            rr, self.craft_confirm_var,
+            "高风险操作 · 自动移动鼠标、右键通货、左键地图并消耗通货。\n"
+            "可能导致封号或物品变化；每次开始前需勾选，表示你已知晓并同意承担风险。",
+            command=self._on_craft_confirm_changed, scale=s, font_size=9,
+            fg=wui.WARNING_TEXT, accent=wui.WARNING, check_fg="#25190F")
+        self.craft_confirm_cb.pack(anchor="w")
+        risk.refresh_height()
+
+        action_row = tk.Frame(body, bg=wui.BG)
+        action_row.pack(fill="x", pady=(px(8), 0))
+        self.craft_start_btn = wui.RoundedButton(
+            action_row, "开始制图", self._start_craft_from_button, scale=s,
+            kind="primary", hint=self.hotkey_bindings["craft"])
+        self.craft_start_btn.pack(side="left")
+        self.craft_stop_btn = wui.RoundedButton(
+            action_row, "停止", self.stop_craft, scale=s, kind="primary")
+        self.craft_stop_btn.pack(side="left", padx=(px(6), 0))
+        wui.RoundedButton(action_row, "关闭", close_dialog, scale=s,
+                          kind="secondary", size="compact").pack(side="right")
+        tk.Label(body, textvariable=self.craft_status_var, bg=wui.BG, fg=wui.TEXT_SOFT,
+                 font=(wui.FONT_UI, 9), anchor="w", justify="left",
+                 wraplength=px(inner_w - 2)).pack(anchor="w", pady=(px(6), 0))
+        tk.Label(body, text="通货位置只在本次运行中有效；重新打开程序需重新记录。开始制图会先清除旧的扫描价格牌。",
+                 bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
+                 justify="left", wraplength=px(inner_w - 2)).pack(
+                     anchor="w", pady=(px(4), 0))
+        self._sync_craft_controls()
+
+    def _capture_orb_hotkey(self, orb: str) -> None:
+        label = wc.ORB_LABELS[orb]
+        binding = self.hotkey_bindings["orb_" + orb]
+        message = ""
+        if self.craft_active:
+            message = f"自动制图进行中，不能修改{label}位置；请先停止。"
+        elif self.scan_active:
+            message = f"批量扫描进行中，请先停止扫描，再记录{label}位置。"
+        elif not winput.is_game_foreground():
+            message = f"请切回游戏，把鼠标放到{label}格上，再按 {binding} 记录位置。"
+        else:
+            x, y = get_cursor_pos()
+            conflict = next((other for other in wc.ORB_KEYS
+                             if other != orb and self.craft_orbs.get(other) == (x, y)), None)
+            if conflict is not None:
+                message = f"与{wc.ORB_LABELS[conflict]}位置重合，未修改{label}位置；请分别指到各自格子。"
+            else:
+                self.craft_orbs[orb] = (x, y)
+                self.craft_position_vars[orb].set(f"({x}, {y})")
+                count = sum(self.craft_orbs[o] is not None for o in wc.ORB_KEYS)
+                message = f"{label}位置已记录：({x}, {y})"
+                if count == len(wc.ORB_KEYS):
+                    message += "；三种通货位置已齐，勾选风险确认即可开始。"
+                play_soft_chime()
+                _log(f"craft orb {orb}=({x},{y})")
+        self.craft_status_var.set(message)
+        self.status_var.set(message)
+
+    def _start_craft_from_button(self) -> None:
+        if self.craft_active:
+            return
+        self._ui_serial += 1
+        token = self._ui_serial
+        deadline = time.monotonic() + 10.0
+        self.craft_status_var.set("请切回游戏窗口；游戏进入前台后自动开始。")
+
+        def wait_for_game() -> None:
+            if token != self._ui_serial:
+                return
+            if winput.is_game_foreground():
+                self.start_craft_now()
+                return
+            if time.monotonic() >= deadline:
+                self.craft_status_var.set("未切回游戏窗口，已取消开始。")
+                return
+            self.root.after(100, wait_for_game)
+
+        self.root.after(100, wait_for_game)
+
+    def _toggle_craft_hotkey(self) -> None:
+        if self.craft_active:
+            self.stop_craft()
+        else:
+            self.start_craft_now()
+
+    def start_craft_now(self) -> None:
+        if self.craft_active:
+            return
+        problem = ""
+        if self.scan_active:
+            problem = "批量扫描进行中，请先停止扫描，再开始自动制图。"
+        elif not self.craft_confirm_var.get():
+            problem = "请先勾选自动制图风险确认（自动点击并消耗通货）。"
+        elif (self.scan_point_start is None or self.scan_point_first_end is None
+              or self.scan_point_last_end is None):
+            problem = "请先在主窗口标定三点扫描格（地图沿用该区域）。"
+        pitch = self._get_scan_pitch() if not problem else None
+        if not problem and pitch is None:
+            problem = "格子间距无效（5–500 px）。"
+        missing_orbs = [wc.ORB_LABELS[o] for o in wc.ORB_KEYS
+                        if self.craft_orbs.get(o) is None]
+        if not problem and missing_orbs:
+            problem = ("请先记录三种通货位置：" + "、".join(missing_orbs) +
+                       "。把鼠标放到通货格上按对应热键。")
+        if not problem:
+            positions = [self.craft_orbs[o] for o in wc.ORB_KEYS]
+            if len(set(positions)) != len(wc.ORB_KEYS):
+                problem = "三种通货位置不能重合；请分别重新记录。"
+        cells: list[tuple[int, int]] = []
+        if not problem:
+            try:
+                cells, _cols, _rows = winput.enumerate_cells(
+                    self.scan_point_start, self.scan_point_first_end,
+                    self.scan_point_last_end, pitch)
+            except Exception as exc:
+                problem = f"地图扫描范围错误：{exc}"
+        if not problem and not winput.is_game_foreground():
+            problem = (f"游戏窗口不在前台。请在游戏内按 {self.hotkey_bindings['craft']}，"
+                       "或点「开始制图」后切回游戏。")
+        if problem:
+            self.craft_status_var.set(problem)
+            self.status_var.set(problem)
+            return
+        orb_positions = {o: self.craft_orbs[o] for o in wc.ORB_KEYS}
+        try:
+            runner = wc.CraftRunner(_CraftInputAdapter(), cells, orb_positions)
+        except Exception as exc:
+            message = f"无法启动自动制图：{exc}"
+            self.craft_status_var.set(message)
+            self.status_var.set(message)
+            return
+        if self._pitch_measure_armed or self._pitch_measure_first is not None:
+            self._cancel_pitch_calibration(notify=False)
+        self._hide_scan_preview()
+        # Changing maps invalidates all old lookup prices; clear stale markers.
+        self.clear_markers()
+        self.craft_runner = runner
+        self.craft_active = True
+        self._ui_serial += 1
+        self.craft_progress_var.set(f"0/{len(cells)}")
+        self.craft_status_var.set("正在验证三种通货槽位；不要动鼠标…")
+        self.status_var.set("自动制图中… 按 "
+                            f"{self.hotkey_bindings['craft']} 停止。")
+        self.last_clip_seq = clipboard_sequence()
+        self._sync_craft_controls()
+        if self._craft_window is not None and self._craft_window.winfo_exists():
+            try:
+                self._craft_window.withdraw()
+                self._craft_window_withdrawn = True
+            except tk.TclError:
+                pass
+        _log(f"craft start cells={len(cells)} pitch={pitch} "
+             f"orbs={orb_positions}")
+        runner.start()
+
+    def stop_craft(self) -> None:
+        if not self.craft_active or self.craft_runner is None:
+            return
+        self.craft_runner.stop()
+        self.craft_status_var.set("正在停止自动制图…当前鼠标动作完成后停止。")
+        self.status_var.set("正在停止自动制图…")
+        _log("craft stop requested")
+
+    def _close_craft_window_now(self) -> None:
+        win = self._craft_window
+        self._craft_window = None
+        self._craft_window_withdrawn = False
+        self.craft_slot_pills = {}
+        try:
+            if win is not None:
+                win.destroy()
+        except tk.TclError:
+            pass
+
+    def _finish_craft(self, event: wc.CraftFinished) -> None:
+        self.craft_active = False
+        self.craft_runner = None
+        self.last_clip_seq = clipboard_sequence()
+        self.craft_confirm_var.set(False)
+        self._sync_craft_controls()
+        self.craft_status_var.set(event.message)
+        self.status_var.set(event.message[:180])
+        _log(f"craft done outcome={event.outcome} identified={event.identified} "
+             f"crafted={event.crafted} actions={event.actions}")
+        win = self._craft_window
+        if self._craft_close_pending:
+            self._craft_close_pending = False
+            self._close_craft_window_now()
+        elif win is not None and self._craft_window_withdrawn:
+            try:
+                win.deiconify()
+                win.lift()
+                self._craft_window_withdrawn = False
+            except tk.TclError:
+                self._craft_window = None
+
+    def _poll_craft_events(self) -> None:
+        runner = self.craft_runner
+        if runner is not None:
+            try:
+                while True:
+                    event = runner.events.get_nowait()
+                    if isinstance(event, wc.CraftFinished):
+                        self._finish_craft(event)
+                    elif isinstance(event, wc.CraftEvent):
+                        if not self.craft_active:
+                            continue
+                        self.craft_status_var.set(event.message)
+                        if event.kind == "cell":
+                            self.craft_progress_var.set(f"{event.index + 1}/{event.total}")
+                            _log(f"craft cell={event.index + 1}/{event.total}")
+                        elif event.kind == "skip":
+                            _log(f"craft skip cell={event.index + 1}: {event.message}")
+                        elif event.kind == "plan":
+                            _log(f"craft plan cell={event.index + 1}: {event.message}")
+                        elif event.kind == "action":
+                            self.status_var.set(
+                                f"自动制图中 {event.index + 1}/{event.total}：{event.message}")
+                            _log(f"craft action cell={event.index + 1} orb={event.orb} "
+                                 f"{event.message}")
+                        elif event.kind == "crafted":
+                            _log(f"craft map done cell={event.index + 1}")
+            except queue.Empty:
+                pass
+            except Exception as exc:
+                self.craft_status_var.set(f"处理自动制图事件出错：{exc}")
+        self.root.after(100, self._poll_craft_events)
+
     # ---- hotkeys -----------------------------------------------------------
     _HOTKEY_SLOTS = (
         ("query", "hk_query", 0x51A7),
@@ -2255,6 +2686,10 @@ class WaystoneOverlayApp:
         ("last_end", "hk_last_end", 0x51AC),
         ("pitch", "hk_pitch", 0x51AD),
         ("scan", "hk_scan", 0x51AB),
+        ("orb_alchemy", "hk_orb_alchemy", 0x51AE),
+        ("orb_exalt", "hk_orb_exalt", 0x51AF),
+        ("orb_vaal", "hk_orb_vaal", 0x51B0),
+        ("craft", "hk_craft", 0x51B1),
     )
 
     def _scan_hotkey_hint(self) -> str:
@@ -2273,6 +2708,9 @@ class WaystoneOverlayApp:
                 "扫描中…" if self.scan_active else "开始扫描",
                 hint="" if self.scan_active else b["scan"])
             self._sync_pitch_cal_button()
+            for orb, pill in getattr(self, "craft_slot_pills", {}).items():
+                pill.set(self.hotkey_bindings["orb_" + orb])
+            self._sync_craft_controls()
         except (AttributeError, tk.TclError):
             pass
 
@@ -2312,7 +2750,7 @@ class WaystoneOverlayApp:
         return parts
 
     def _apply_hotkey_bindings(self, values: dict[str, str]) -> str | None:
-        """Validate, re-register all six global keys and persist to hotkeys.json."""
+        """Validate, re-register all configured global keys and persist to hotkeys.json."""
         try:
             normalized = hotkeys.canonicalize_bindings(values)
         except ValueError as exc:
@@ -2653,6 +3091,10 @@ class WaystoneOverlayApp:
             (self.hk_last_end, self._capture_last_end_hotkey),
             (self.hk_pitch, self._capture_pitch_hotkey),
             (self.hk_scan, self._toggle_scan_hotkey),
+            (self.hk_orb_alchemy, lambda: self._capture_orb_hotkey(wc.ORB_ALCHEMY)),
+            (self.hk_orb_exalt, lambda: self._capture_orb_hotkey(wc.ORB_EXALT)),
+            (self.hk_orb_vaal, lambda: self._capture_orb_hotkey(wc.ORB_VAAL)),
+            (self.hk_craft, self._toggle_craft_hotkey),
         )
         for hk, callback in pairs:
             while True:
@@ -2669,6 +3111,8 @@ class WaystoneOverlayApp:
     def close(self) -> None:
         try:
             self.scan_stop.set()
+            if self.craft_runner is not None:
+                self.craft_runner.stop()
             self._stop_hotkeys()
             if self._web_login_proc is not None and self._web_login_proc.poll() is None:
                 self._web_login_proc.terminate()

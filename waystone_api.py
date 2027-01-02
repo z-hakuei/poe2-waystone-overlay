@@ -107,6 +107,8 @@ class WaystoneStats:
     mod_count_is_exact: bool = False
     name: str | None = None
     raw_text: str = ""
+    rarity: str | None = None
+    corrupted: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -120,6 +122,8 @@ class WaystoneStats:
             "revives": self.revives,
             "mod_count_is_exact": self.mod_count_is_exact,
             "name": self.name,
+            "rarity": self.rarity,
+            "corrupted": self.corrupted,
         }
 
 
@@ -230,6 +234,38 @@ def _is_affix_header(line: str) -> bool:
     return "prefix" in low or "suffix" in low
 
 
+_RARITY_ALIASES: dict[str, str] = {
+    "normal": "normal", "普通": "normal", "普通物品": "normal",
+    "magic": "magic", "魔法": "magic", "魔法物品": "magic",
+    "rare": "rare", "稀有": "rare", "稀有物品": "rare",
+    "unique": "unique", "传奇": "unique", "傳奇": "unique", "传奇物品": "unique",
+}
+
+
+def _find_rarity(lines: list[str]) -> str | None:
+    """Read the explicit item rarity line; never infer it from mod count."""
+    for line in lines:
+        m = re.match(r"^\s*(?:Rarity|稀有度)\s*[:：]\s*(.+?)\s*$", line,
+                     re.IGNORECASE)
+        if not m:
+            continue
+        raw = m.group(1).strip().casefold()
+        if raw in _RARITY_ALIASES:
+            return _RARITY_ALIASES[raw]
+        # Simplified / traditional variants and stray punctuation.
+        cleaned = raw.strip(" .。")
+        if cleaned in _RARITY_ALIASES:
+            return _RARITY_ALIASES[cleaned]
+        return raw
+    return None
+
+
+def _is_corrupted_line(line: str) -> bool:
+    s = line.strip()
+    return (s.casefold() == "corrupted"
+            or s in ("已污染", "已汙染", "已腐化", "腐化", "腐化物品"))
+
+
 def _count_modifiers(text: str, lines: list[str]) -> tuple[int | None, bool]:
     """Return (modifier count, exact-from-advanced-copy).
 
@@ -259,7 +295,7 @@ def _count_modifiers(text: str, lines: list[str]) -> tuple[int | None, bool]:
             continue
         if re.match(r"^(?:Can be used in a Map Device|Waystones can only be used once)", s, re.IGNORECASE):
             break
-        if s in ("Corrupted", "腐化", "腐化物品") or "waystone" in s.lower() and "used once" in s.lower():
+        if _is_corrupted_line(s) or "waystone" in s.lower() and "used once" in s.lower():
             break
         if s.startswith("{") and ("implicit" in s.lower() or "enchant" in s.lower()):
             continue
@@ -267,7 +303,12 @@ def _count_modifiers(text: str, lines: list[str]) -> tuple[int | None, bool]:
         if s.startswith("Can be used in a Map Device"):
             break
         count += 1
-    return (count if count > 0 else 0), False
+    if count == 0:
+        # No explicit stat lines after Item Level means no explicit affixes.
+        # This also covers a rare map with zero modifiers, which must not be
+        # mistaken for a Normal/Magic map.
+        return 0, True
+    return count, False
 
 
 def parse_waystone_text(text: str) -> WaystoneStats:
@@ -307,6 +348,9 @@ def parse_waystone_text(text: str) -> WaystoneStats:
                 name = lines[i - 1].strip()
             break
 
+    rarity = _find_rarity(lines)
+    corrupted = any(_is_corrupted_line(line) for line in lines)
+
     return WaystoneStats(
         tier=tier,
         mod_count=mod_count,
@@ -319,6 +363,8 @@ def parse_waystone_text(text: str) -> WaystoneStats:
         mod_count_is_exact=exact,
         name=name,
         raw_text=text,
+        rarity=rarity,
+        corrupted=corrupted,
     )
 
 

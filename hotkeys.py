@@ -35,6 +35,10 @@ HOTKEY_ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("last_end", "标定最后列终点（右下）", "F7"),
     ("pitch", "标定格子间距", "F9"),
     ("scan", "开始 / 停止批量扫描", "F11"),
+    ("orb_alchemy", "记录点金石位置", "F1"),
+    ("orb_exalt", "记录崇高石位置", "F2"),
+    ("orb_vaal", "记录瓦尔宝珠位置", "F3"),
+    ("craft", "开始 / 停止自动制图", "F4"),
 )
 HOTKEY_LABELS: dict[str, str] = {key: label for key, label, _default in HOTKEY_ACTIONS}
 DEFAULT_BINDINGS: dict[str, str] = {key: default for key, _label, default in HOTKEY_ACTIONS}

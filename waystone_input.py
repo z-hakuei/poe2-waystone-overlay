@@ -18,7 +18,12 @@ if os.name != "nt":
 
 ULONG_PTR = ctypes.c_size_t
 INPUT_KEYBOARD = 1
+INPUT_MOUSE = 0
 KEYEVENTF_KEYUP = 0x0002
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
 VK_CONTROL = 0x11
 VK_MENU = 0x12       # Alt
 VK_C = 0x43
@@ -110,6 +115,30 @@ def send_copy_advanced() -> None:
             except Exception:
                 pass
             time.sleep(0.012)
+
+
+def _send_mouse(flags: int) -> None:
+    event = _INPUT(
+        type=INPUT_MOUSE,
+        u=_INPUTUNION(mi=_MOUSEINPUT(0, 0, 0, flags, 0, 0)),
+    )
+    sent = _user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(_INPUT))
+    if sent != 1:
+        raise OSError(ctypes.get_last_error(), "SendInput mouse failed")
+
+
+def right_click() -> None:
+    """A short physical-style right click at the current cursor position."""
+    _send_mouse(MOUSEEVENTF_RIGHTDOWN)
+    time.sleep(0.025)
+    _send_mouse(MOUSEEVENTF_RIGHTUP)
+
+
+def left_click() -> None:
+    """A short physical-style left click at the current cursor position."""
+    _send_mouse(MOUSEEVENTF_LEFTDOWN)
+    time.sleep(0.025)
+    _send_mouse(MOUSEEVENTF_LEFTUP)
 
 
 def any_key_pressed(vk: int) -> bool:

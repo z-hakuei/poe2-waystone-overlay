@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hotkeys  # noqa: E402
 import trade_auth  # noqa: E402
 import waystone_api as wa  # noqa: E402
+import waystone_craft as wc  # noqa: E402
 import waystone_history as wh  # noqa: E402
 import waystone_prefilter as wp  # noqa: E402
 
@@ -488,12 +489,17 @@ class HotkeyConfigTests(unittest.TestCase):
             self.assertEqual(loaded["query"], "Ctrl+Alt+Q")
             self.assertEqual(loaded["scan"], "Shift+F11")
             self.assertEqual(loaded["start"], "F5")
-            # Existing pre-v0.5.0 configs have no pitch binding: fill F9.
+            # Configs saved before v0.5.0 / v0.6.0 lack newer roles: fill defaults.
+            new_roles = {"pitch", "orb_alchemy", "orb_exalt", "orb_vaal", "craft"}
             old = {"version": 1, "hotkeys": {
-                k: v for k, v in hotkeys.DEFAULT_BINDINGS.items() if k != "pitch"}}
+                k: v for k, v in hotkeys.DEFAULT_BINDINGS.items() if k not in new_roles}}
             path.write_text(json.dumps(old), encoding="utf-8")
             migrated = hotkeys.load_bindings(path)
             self.assertEqual(migrated["pitch"], "F9")
+            self.assertEqual(migrated["orb_alchemy"], "F1")
+            self.assertEqual(migrated["orb_exalt"], "F2")
+            self.assertEqual(migrated["orb_vaal"], "F3")
+            self.assertEqual(migrated["craft"], "F4")
             self.assertEqual(migrated["query"], "F8")
             path.write_text("not json", encoding="utf-8")
             self.assertEqual(hotkeys.load_bindings(path), hotkeys.DEFAULT_BINDINGS)
@@ -686,6 +692,8 @@ class WaystoneParserTests(unittest.TestCase):
         self.assertEqual(st.monster_rarity, 23.0)
         self.assertEqual(st.revives, 0.0)
         self.assertEqual(st.name, "Abandoned Bearings")
+        self.assertEqual(st.rarity, "rare")
+        self.assertTrue(st.corrupted)
 
     def test_chinese_labels(self) -> None:
         text = """Item Class: 换界石
@@ -718,6 +726,8 @@ Corrupted"""
         self.assertEqual(st.drop_chance, 125.0)
         self.assertEqual(st.monster_rarity, 23.0)
         self.assertEqual(st.revives, 0.0)
+        self.assertEqual(st.rarity, "rare")
+        self.assertTrue(st.corrupted)
 
     def test_chinese_traditional_full_sample(self) -> None:
         text = (Path(__file__).parent / "sample_waystone_zh_tw.txt").read_text(encoding="utf-8")
@@ -732,6 +742,8 @@ Corrupted"""
         self.assertEqual(st.monster_rarity, 23.0)            # 怪物稀有度
         self.assertEqual(st.revives, 0.0)                    # 可用的復活數
         self.assertEqual(st.name, "腐朽能量球")
+        self.assertEqual(st.rarity, "rare")
+        self.assertTrue(st.corrupted)
 
     def test_plain_copy_fallback_counts_lines(self) -> None:
         text = """Item Class: Waystones
@@ -754,6 +766,347 @@ Can be used in a Map Device, allowing you to enter a Map. Waystones can only be 
         st = wa.parse_waystone_text(text)
         self.assertEqual(st.mod_count, 2)
         self.assertFalse(st.mod_count_is_exact)
+
+    def test_rarity_is_explicit_not_inferred_from_modifier_count(self) -> None:
+        rare_zero = (
+            "Item Class: Waystones\nRarity: Rare\nTest\nWaystone (Tier 15)\n"
+            "--------\nItem Level: 80\n--------\nCorrupted")
+        st = wa.parse_waystone_text(rare_zero)
+        self.assertEqual(st.rarity, "rare")
+        self.assertEqual(st.mod_count, 0)
+        self.assertTrue(st.mod_count_is_exact)
+        self.assertTrue(st.corrupted)
+        normal_zh = ("物品種類: 換界石\n稀有度: 普通\n普通圖\n換界石（階級 1）\n"
+                     "物品等級: 80")
+        magic_zh = ("物品種類: 換界石\n稀有度: 魔法\n魔法圖\n換界石（階級 1）\n"
+                    "物品等級: 80\n----\n{ 前綴 \"測試\" (階層：1) }\n測試\n"
+                    "{ 後綴 \"測試\" (階層：1) }\n測試")
+        self.assertEqual(wa.parse_waystone_text(normal_zh).rarity, "normal")
+        self.assertEqual(wa.parse_waystone_text(magic_zh).rarity, "magic")
+
+
+def craft_text(rarity: str = "Rare", mod_count: int = 4,
+               corrupted: bool = False) -> str:
+    """Minimal valid advanced-copy waystone text for craft simulation."""
+    lines = ["Item Class: Waystones", f"Rarity: {rarity}", "Test Map",
+             "Waystone (Tier 15)", "--------", "Item Level: 80", "--------"]
+    for i in range(mod_count):
+        lines += [f'{{ Prefix Modifier "M{i}" (Tier: 1) }}', f"+10% test stat {i}"]
+    if corrupted:
+        lines += ["--------", "Corrupted"]
+    return "\n".join(lines)
+
+
+class AutoCraftRuleTests(unittest.TestCase):
+    def test_plans_match_the_recipe(self) -> None:
+        for rarity in ("normal", "magic"):
+            p = wc.plan_for(wa.WaystoneStats(tier=15, mod_count=0, pack_size=None,
+                                             monster_effectiveness=None, item_rarity=None,
+                                             drop_chance=None, rarity=rarity))
+            self.assertEqual(p.steps, ("alchemy", "exalt", "exalt", "vaal"))
+        for n in (0, 1, 2, 5, 6):
+            p = wc.plan_for(wa.WaystoneStats(
+                tier=15, mod_count=n, pack_size=None, monster_effectiveness=None,
+                item_rarity=None, drop_chance=None, mod_count_is_exact=True, rarity="rare"))
+            self.assertEqual(p.steps.count("exalt"), 6 - n)
+            self.assertEqual(p.steps[-1], "vaal")
+            self.assertEqual(p.steps.count("alchemy"), 0)
+        with self.assertRaises(wc.CraftRuleError):
+            wc.plan_for(wa.WaystoneStats(
+                tier=15, mod_count=3, pack_size=None, monster_effectiveness=None,
+                item_rarity=None, drop_chance=None, mod_count_is_exact=False, rarity="rare"))
+        with self.assertRaises(wc.CraftRuleError):
+            wc.plan_for(wa.WaystoneStats(
+                tier=15, mod_count=1, pack_size=None, monster_effectiveness=None,
+                item_rarity=None, drop_chance=None, rarity="rare", corrupted=True))
+        with self.assertRaises(wc.CraftRuleError):
+            wc.plan_for(wa.WaystoneStats(
+                tier=15, mod_count=7, pack_size=None, monster_effectiveness=None,
+                item_rarity=None, drop_chance=None, mod_count_is_exact=True, rarity="rare"))
+        with self.assertRaises(wc.CraftRuleError):
+            wc.plan_for(wa.WaystoneStats(tier=15, mod_count=2, pack_size=None,
+                                         monster_effectiveness=None, item_rarity=None,
+                                         drop_chance=None))
+
+    def test_transition_validation_rejects_uncertain_or_wrong_rolls(self) -> None:
+        def st(rarity, count, *, exact=True, corrupted=False):
+            return wa.WaystoneStats(
+                tier=15, mod_count=count, pack_size=None, monster_effectiveness=None,
+                item_rarity=None, drop_chance=None, mod_count_is_exact=exact,
+                rarity=rarity, corrupted=corrupted)
+
+        self.assertIsNone(wc.validate_after_action("alchemy", st("normal", 0), st("rare", 4)))
+        self.assertIn("稀有", wc.validate_after_action("alchemy", st("normal", 0), st("magic", 2)))
+        self.assertIn("4 词", wc.validate_after_action("alchemy", st("magic", 2), st("rare", 5)))
+        self.assertIsNone(wc.validate_after_action("exalt", st("rare", 5), st("rare", 6)))
+        self.assertIn("5→6", wc.validate_after_action("exalt", st("rare", 5), st("rare", 5)))
+        self.assertIsNone(wc.validate_after_action("vaal", st("rare", 6), st("rare", 6, corrupted=True)))
+        self.assertIn("腐化", wc.validate_after_action("vaal", st("rare", 6), st("rare", 6)))
+        self.assertEqual(wc.detect_currency("Item Class: Stackable Currency\nOrb of Alchemy\n--------"),
+                         "alchemy")
+        self.assertEqual(wc.detect_currency("Rarity: Currency\n崇高石\nStack Size: 12"), "exalt")
+        self.assertEqual(wc.detect_currency("瓦爾寶珠"), "vaal")
+        self.assertIsNone(wc.detect_currency("Perfect Exalted Orb"))
+
+    def test_runner_crafts_rarities_and_skips_corrupted_or_nonmaps(self) -> None:
+        class Clock:
+            now = 0.0
+
+            def sleep(self, seconds: float) -> None:
+                self.now += seconds
+
+            def time(self) -> float:
+                return self.now
+
+        cells = [(100, 100), (100, 200), (100, 300), (100, 400), (100, 500), (100, 600)]
+        orb_positions = {"alchemy": (10, 10), "exalt": (20, 20), "vaal": (30, 30)}
+        orb_names = {"alchemy": "Orb of Alchemy", "exalt": "Exalted Orb",
+                     "vaal": "Vaal Orb"}
+
+        class FakeIO:
+            cursor = (5, 5)
+            seq = 0
+            clipboard = ""
+            held = None
+            right_clicks = 0
+            left_clicks = 0
+
+            def __init__(self) -> None:
+                self.maps = {
+                    cells[0]: {"rarity": "Normal", "mods": 0, "corrupted": False},
+                    cells[1]: {"rarity": "Magic", "mods": 2, "corrupted": False},
+                    cells[2]: {"rarity": "Rare", "mods": 1, "corrupted": False},
+                    cells[3]: {"rarity": "Rare", "mods": 6, "corrupted": False},
+                    cells[4]: {"rarity": "Rare", "mods": 6, "corrupted": True},
+                }
+                self.applied: list[tuple[tuple[int, int], str]] = []
+
+            def cursor_pos(self):
+                return self.cursor
+
+            def move_cursor(self, x, y):
+                self.cursor = (int(x), int(y))
+                return True
+
+            def game_is_foreground(self):
+                return True
+
+            def right_click(self):
+                self.right_clicks += 1
+                self.held = next((orb for orb, pos in orb_positions.items() if pos == self.cursor), None)
+
+            def left_click(self):
+                self.left_clicks += 1
+                if self.cursor not in self.maps or self.held is None:
+                    return
+                orb, item = self.held, self.maps[self.cursor]
+                self.applied.append((self.cursor, orb))
+                if orb == "alchemy":
+                    if item["rarity"] in ("Normal", "Magic"):
+                        item.update(rarity="Rare", mods=4)
+                elif orb == "exalt":
+                    if item["rarity"] == "Rare" and not item["corrupted"]:
+                        item["mods"] += 1
+                elif orb == "vaal":
+                    item["corrupted"] = True
+                self.held = None
+
+            def send_copy(self):
+                self.seq += 1
+                orb = next((name for name, pos in orb_positions.items() if pos == self.cursor), None)
+                if orb is not None:
+                    self.clipboard = ("Item Class: Stackable Currency\nRarity: Currency\n"
+                                      + orb_names[orb] + "\nStack Size: 10")
+                elif self.cursor in self.maps:
+                    it = self.maps[self.cursor]
+                    self.clipboard = craft_text(it["rarity"], it["mods"], it["corrupted"])
+                else:
+                    self.clipboard = "Item Class: Nothing"
+
+            def clipboard_sequence(self):
+                return self.seq
+
+            def read_clipboard_text(self):
+                return self.clipboard
+
+        clock = Clock()
+        io = FakeIO()
+        runner = wc.CraftRunner(io, cells, orb_positions,
+                                sleep_fn=clock.sleep, clock_fn=clock.time)
+        runner.start()
+        runner.join(3.0)
+        self.assertTrue(runner.wait_finished(1.0))
+        events = []
+        finished = None
+        while not runner.events.empty():
+            event = runner.events.get_nowait()
+            events.append(event)
+            if isinstance(event, wc.CraftFinished):
+                finished = event
+        self.assertIsNotNone(finished)
+        self.assertEqual(finished.outcome, "finished", finished.message)
+        self.assertEqual((runner.identified, runner.crafted), (5, 4))
+        self.assertEqual(runner.action_counts, {"alchemy": 2, "exalt": 9, "vaal": 4})
+        self.assertEqual(finished.skipped, 2)
+        self.assertEqual(len(io.applied), 15)
+        self.assertEqual(sum(1 for e in events
+                             if isinstance(e, wc.CraftEvent) and e.kind == "skip"), 2)
+        # Rare with one affix takes five Exalteds, not Alchemy; a Rare six-mod
+        # goes straight to Vaal; pre-corrupted and non-waystone cells are skipped.
+        self.assertEqual(io.maps[cells[2]], {"rarity": "Rare", "mods": 6, "corrupted": True})
+        self.assertEqual(io.maps[cells[0]], {"rarity": "Rare", "mods": 6, "corrupted": True})
+        self.assertEqual(io.maps[cells[1]], {"rarity": "Rare", "mods": 6, "corrupted": True})
+        self.assertEqual(io.maps[cells[3]], {"rarity": "Rare", "mods": 6, "corrupted": True})
+        self.assertEqual(io.maps[cells[4]], {"rarity": "Rare", "mods": 6, "corrupted": True})
+        self.assertEqual(io.cursor, (5, 5))
+
+    def test_runner_aborts_after_exalt_does_not_increase_count(self) -> None:
+        class Clock:
+            now = 0.0
+
+            def sleep(self, seconds: float) -> None:
+                self.now += seconds
+
+            def time(self) -> float:
+                return self.now
+
+        cell = (100, 100)
+        orb_positions = {"alchemy": (10, 10), "exalt": (20, 20), "vaal": (30, 30)}
+
+        class StuckExaltIO:
+            cursor = (5, 5)
+            seq = 0
+            clipboard = ""
+            held = None
+            applied: list[str] = []
+
+            def cursor_pos(self): return self.cursor
+
+            def move_cursor(self, x, y):
+                self.cursor = (int(x), int(y))
+                return True
+
+            def game_is_foreground(self): return True
+
+            def right_click(self):
+                self.held = next((orb for orb, pos in orb_positions.items() if pos == self.cursor), None)
+
+            def left_click(self):
+                if self.cursor == cell and self.held == "exalt":
+                    self.applied.append("exalt")
+                self.held = None
+
+            def send_copy(self):
+                self.seq += 1
+                orb = next((name for name, pos in orb_positions.items() if pos == self.cursor), None)
+                if orb == "alchemy":
+                    self.clipboard = "Rarity: Currency\nOrb of Alchemy\n"
+                elif orb == "exalt":
+                    self.clipboard = "Rarity: Currency\nExalted Orb\n"
+                elif orb == "vaal":
+                    self.clipboard = "Rarity: Currency\nVaal Orb\n"
+                else:
+                    # The first Exalt click is simulated as not changing the count.
+                    self.clipboard = craft_text("Rare", 5, False)
+
+            def clipboard_sequence(self): return self.seq
+
+            def read_clipboard_text(self): return self.clipboard
+
+        clock = Clock()
+        io = StuckExaltIO()
+        runner = wc.CraftRunner(io, [cell], orb_positions,
+                                sleep_fn=clock.sleep, clock_fn=clock.time)
+        runner.start()
+        runner.join(3.0)
+        finished = None
+        while not runner.events.empty():
+            event = runner.events.get_nowait()
+            if isinstance(event, wc.CraftFinished):
+                finished = event
+        self.assertIsNotNone(finished)
+        self.assertEqual(finished.outcome, "error")
+        self.assertIn("5→6", finished.message)
+        self.assertEqual(io.applied, ["exalt"])
+        self.assertEqual(runner.action_counts, {"alchemy": 0, "exalt": 1, "vaal": 0})
+        self.assertEqual(finished.crafted, 0)
+
+    def test_runner_preflight_rejects_wrong_orb_slot_before_any_click(self) -> None:
+        class Clock:
+            now = 0.0
+
+            def sleep(self, seconds: float) -> None:
+                self.now += seconds
+
+            def time(self) -> float:
+                return self.now
+
+        orb_positions = {"alchemy": (10, 10), "exalt": (20, 20), "vaal": (30, 30)}
+        contents = {(10, 10): "Exalted Orb", (20, 20): "Exalted Orb", (30, 30): "Vaal Orb"}
+
+        class WrongOrbIO:
+            cursor = (5, 5)
+            seq = 0
+            clipboard = ""
+            clicks = 0
+
+            def cursor_pos(self): return self.cursor
+
+            def move_cursor(self, x, y):
+                self.cursor = (int(x), int(y))
+                return True
+
+            def game_is_foreground(self): return True
+
+            def right_click(self): self.clicks += 1
+
+            def left_click(self): self.clicks += 1
+
+            def send_copy(self):
+                self.seq += 1
+                self.clipboard = "Rarity: Currency\n" + contents.get(self.cursor, "Nothing") + "\n"
+
+            def clipboard_sequence(self): return self.seq
+
+            def read_clipboard_text(self): return self.clipboard
+
+        clock = Clock()
+        io = WrongOrbIO()
+        runner = wc.CraftRunner(io, [(100, 100)], orb_positions,
+                                sleep_fn=clock.sleep, clock_fn=clock.time)
+        runner.start()
+        runner.join(3.0)
+        finished = None
+        while not runner.events.empty():
+            event = runner.events.get_nowait()
+            if isinstance(event, wc.CraftFinished):
+                finished = event
+        self.assertIsNotNone(finished)
+        self.assertEqual(finished.outcome, "error")
+        self.assertIn("槽位校验失败", finished.message)
+        self.assertEqual(io.clicks, 0)
+        self.assertEqual(runner.action_counts, {"alchemy": 0, "exalt": 0, "vaal": 0})
+
+    def test_runner_honours_stop_before_any_currency_use(self) -> None:
+        cells = [(100, 100)]
+        orbs = {"alchemy": (10, 10), "exalt": (20, 20), "vaal": (30, 30)}
+        io = mock.Mock()
+        io.cursor_pos.return_value = (5, 5)
+        io.clipboard_sequence.return_value = 0
+        runner = wc.CraftRunner(io, cells, orbs, sleep_fn=lambda _s: None,
+                                clock_fn=lambda: 0.0)
+        runner.stop()
+        runner.start()
+        runner.join(2.0)
+        finished = None
+        while not runner.events.empty():
+            event = runner.events.get_nowait()
+            if isinstance(event, wc.CraftFinished):
+                finished = event
+        self.assertIsNotNone(finished)
+        self.assertEqual(finished.outcome, "stopped")
+        io.right_click.assert_not_called()
+        io.left_click.assert_not_called()
 
     def test_missing_properties_are_none_and_omitted_from_query(self) -> None:
         text = "Item Class: Waystones\nRarity: Rare\nX\nWaystone (Tier 15)\nItem Level: 80\n"

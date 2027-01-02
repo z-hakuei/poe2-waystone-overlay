@@ -6,6 +6,7 @@ exercise the drawn controls with Tk events and verify layout/state feedback.
 from __future__ import annotations
 
 import os
+import queue
 import shutil
 import sys
 import tkinter as tk
@@ -17,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hotkeys  # noqa: E402
 import trade_auth  # noqa: E402
 import waystone_api as wa  # noqa: E402
+import waystone_craft as wc  # noqa: E402
 import waystone_history as wh  # noqa: E402
 import waystone_overlay as wo  # noqa: E402
 import waystone_prefilter as wp  # noqa: E402
@@ -124,6 +126,138 @@ class RedesignedUiTests(unittest.TestCase):
         # process the queued Tk events without relying on a private method
         tk._default_root.update()
 
+    def test_auto_craft_dialog_capture_and_guardrails(self) -> None:
+        root, app = self.root, self.app
+        saved_orbs = dict(app.craft_orbs)
+        saved_vars = {orb: var.get() for orb, var in app.craft_position_vars.items()}
+        saved_confirm = bool(app.craft_confirm_var.get())
+        original_pitch = app.scan_pitch_var.get()
+
+        class DummyRunner:
+            instances: list["DummyRunner"] = []
+
+            def __init__(self, io, cells, orb_positions) -> None:
+                self.events = queue.Queue()
+                self.cells = list(cells)
+                self.orb_positions = dict(orb_positions)
+                self.started = False
+                self.stop_requested = False
+                DummyRunner.instances.append(self)
+
+            def start(self) -> None:
+                self.started = True
+
+            def stop(self) -> None:
+                self.stop_requested = True
+
+        try:
+            self.assertEqual(app.craft_btn._text, "自动制图")
+            self.assertEqual(app.craft_btn._size, "default")
+            self.assertLessEqual(app.craft_btn.winfo_x() + app.craft_btn.winfo_width(),
+                                 app.trade_btn.winfo_x())
+            for orb in wc.ORB_KEYS:
+                app.craft_orbs[orb] = None
+                app.craft_position_vars[orb].set("未记录")
+            app.craft_confirm_var.set(False)
+            app._open_craft_dialog()
+            root.update()
+            win = app._craft_window
+            self.assertIsNotNone(win)
+            self.assertTrue(win.winfo_exists())
+            self.assertEqual(app.craft_start_btn._hint, "F4")
+            self.assertEqual(app.craft_slot_pills["alchemy"]._text, "F1")
+            self.assertEqual(app.craft_slot_pills["exalt"]._text, "F2")
+            self.assertEqual(app.craft_slot_pills["vaal"]._text, "F3")
+            texts = []
+            def collect_labels(widget: tk.Misc) -> None:
+                for child in widget.winfo_children():
+                    if isinstance(child, tk.Label):
+                        texts.append(str(child.cget("text")))
+                    collect_labels(child)
+            collect_labels(win)
+            self.assertIn("普通 / 魔法：点金石 → 崇高石 ×2 → 瓦尔宝珠", texts)
+            self.assertIn("稀有（n < 6）：崇高石 ×(6−n) → 瓦尔宝珠", texts)
+            self.assertIn("稀有（n = 6）：直接瓦尔宝珠", texts)
+            self.assertIn("已腐化跳过；稀有度读取 Rarity / 稀有度（0/1 词的稀有图仍按稀有处理），不靠词缀数判断。",
+                          texts)
+
+            coords = {"alchemy": (111, 222), "exalt": (333, 444), "vaal": (555, 666)}
+            with mock.patch.object(wo.winput, "is_game_foreground", return_value=False):
+                app._capture_orb_hotkey("alchemy")
+            self.assertIsNone(app.craft_orbs["alchemy"])
+            self.assertIn("切回游戏", app.craft_status_var.get())
+            with mock.patch.object(wo.winput, "is_game_foreground", return_value=True):
+                for orb, pos in coords.items():
+                    with mock.patch.object(wo, "get_cursor_pos", return_value=pos):
+                        app._capture_orb_hotkey(orb)
+            for orb, pos in coords.items():
+                self.assertEqual(app.craft_orbs[orb], pos)
+                self.assertEqual(app.craft_position_vars[orb].get(), f"({pos[0]}, {pos[1]})")
+            with mock.patch.object(wo.winput, "is_game_foreground", return_value=True), \
+                    mock.patch.object(wo, "get_cursor_pos", return_value=coords["alchemy"]):
+                app._capture_orb_hotkey("exalt")
+            self.assertEqual(app.craft_orbs["exalt"], coords["exalt"])
+            self.assertIn("重合", app.craft_status_var.get())
+
+            pitch = int(round(float(app.scan_pitch_var.get())))
+            app._set_scan_point("start", (100, 100))
+            app._set_scan_point("first_end", (100, 100 + 2 * pitch))
+            app._set_scan_point("last_end", (100 + 2 * pitch, 100 + 2 * pitch))
+            root.update()
+            self.assertIn("将扫 2 列 × 2 行 = 4 格", app.craft_region_var.get())
+            DummyRunner.instances = []
+            with mock.patch.object(wo.wc, "CraftRunner", DummyRunner), \
+                    mock.patch.object(wo.winput, "is_game_foreground", return_value=True):
+                app.start_craft_now()
+                self.assertEqual(len(DummyRunner.instances), 0)
+                self.assertIn("风险确认", app.craft_status_var.get())
+                app.craft_confirm_var.set(True)
+                app.start_craft_now()
+                self.assertEqual(len(DummyRunner.instances), 1)
+                runner = DummyRunner.instances[0]
+                self.assertTrue(runner.started)
+                self.assertEqual(len(runner.cells), 4)
+                self.assertEqual(runner.orb_positions, coords)
+                self.assertTrue(app.craft_active)
+                self.assertEqual(win.state(), "withdrawn")
+                self.assertEqual(app.craft_start_btn._text, "制图中…")
+                app.stop_craft()
+                self.assertTrue(runner.stop_requested)
+                self.assertIn("正在停止", app.craft_status_var.get())
+                app._finish_craft(wc.CraftFinished(
+                    outcome="stopped", message="测试完成", identified=1, crafted=0,
+                    skipped=4, actions={"alchemy": 0, "exalt": 0, "vaal": 0}))
+                root.update()
+                self.assertFalse(app.craft_active)
+                self.assertFalse(app.craft_confirm_var.get())
+                self.assertEqual(app.craft_status_var.get(), "测试完成")
+                self.assertEqual(app.craft_start_btn._text, "开始制图")
+                self.assertTrue(win.winfo_exists())
+                self.assertEqual(win.state(), "normal")
+        finally:
+            if app.craft_runner is not None:
+                app.craft_runner.stop()
+            app.craft_active = False
+            app.craft_runner = None
+            if app._craft_window is not None:
+                app._close_craft_window_now()
+            app.craft_confirm_var.set(saved_confirm)
+            for orb, value in saved_orbs.items():
+                app.craft_orbs[orb] = value
+                app.craft_position_vars[orb].set(saved_vars[orb])
+            app.craft_progress_var.set("")
+            app.craft_status_var.set("自动制图尚未开始：先记录三种通货位置。")
+            app.scan_pitch_var.set(original_pitch)
+            app.scan_point_start = app.scan_point_first_end = app.scan_point_last_end = None
+            for variable in (app.scan_start_var, app.scan_end_var, app.scan_last_end_var):
+                variable.set("—")
+            app._update_scan_shape()
+            app._set_scan_badge("未开始", "neutral")
+            app._sync_scan_controls()
+            app.scan_status_var.set("批量扫描未开始。")
+            app.status_var.set("就绪")
+            root.update()
+
     def test_button_system_is_uniform_across_main_window_and_dialogs(self) -> None:
         root, app = self.root, self.app
 
@@ -153,7 +287,8 @@ class RedesignedUiTests(unittest.TestCase):
         # Two deliberate density tiers, not one-off sizes.
         main_commands = [
             app.login_btn, app.lookup_btn, app.clear_btn, app.topmost_btn,
-            app.hotkey_btn, app.trade_btn, app.scan_start_btn, app.scan_stop_btn,
+            app.hotkey_btn, app.craft_btn, app.trade_btn,
+            app.scan_start_btn, app.scan_stop_btn,
         ]
         section_controls = [
             *app.prefilter_buttons.values(), app.prefilter_regex_btn,
@@ -194,6 +329,13 @@ class RedesignedUiTests(unittest.TestCase):
             guide_buttons = buttons_under(app._guide_window)
             assert_geometry(guide_buttons)
             self.assertEqual({b._size for b in guide_buttons}, {"compact"})
+
+            app._open_craft_dialog()
+            root.update()
+            craft_buttons = buttons_under(app._craft_window)
+            assert_geometry(craft_buttons)
+            self.assertEqual({b._kind for b in craft_buttons}, {"primary", "secondary"})
+            self.assertEqual({b._size for b in craft_buttons}, {"default", "compact"})
         finally:
             for attr in ("_prefilter_regex_window", "_hotkey_window"):
                 dialog = getattr(app, attr, None)
@@ -210,6 +352,8 @@ class RedesignedUiTests(unittest.TestCase):
                     pass
                 app._guide_window = None
                 app._guide_photo = None
+            if app._craft_window is not None:
+                app._close_craft_window_now()
             app.status_var.set("就绪")
             root.update()
 
@@ -261,6 +405,9 @@ class RedesignedUiTests(unittest.TestCase):
             app._open_calibration_guide()
             root.update()
             dialogs.append(("guide", app._guide_window, "_guide_window"))
+            app._open_craft_dialog()
+            root.update()
+            dialogs.append(("craft", app._craft_window, "_craft_window"))
             for name, dialog, _attr in dialogs:
                 self.assertTrue(dialog.winfo_exists(), name)
                 self.assertEqual(clipped_labels(dialog), [], name)
@@ -285,6 +432,8 @@ class RedesignedUiTests(unittest.TestCase):
                         pass
                 setattr(app, attr, None)
             app._guide_photo = None
+            if app._craft_window is not None:
+                app._close_craft_window_now()
             app._apply_hotkey_bindings(dict(hotkeys.DEFAULT_BINDINGS))
             for variable in (app.scan_start_var, app.scan_end_var, app.scan_last_end_var):
                 variable.set("—")
@@ -319,6 +468,10 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertEqual(app.scan_start_btn._hint, "F11")
         self.assertEqual(app.hotkey_bindings["pitch"], "F9")
         self.assertEqual(app.pitch_cal_btn._hint, "F9")
+        self.assertEqual(app.hotkey_bindings["orb_alchemy"], "F1")
+        self.assertEqual(app.hotkey_bindings["orb_exalt"], "F2")
+        self.assertEqual(app.hotkey_bindings["orb_vaal"], "F3")
+        self.assertEqual(app.hotkey_bindings["craft"], "F4")
         self.assertIn("F5 / F6 / F7", app.scan_hotkey_hint_var.get())
 
         app._open_hotkey_settings()
@@ -343,6 +496,8 @@ class RedesignedUiTests(unittest.TestCase):
             app._hotkey_vars["query"].set("ctrl+f8")
             app._hotkey_vars["scan"].set("Ctrl+Shift+S")
             app._hotkey_vars["pitch"].set("Ctrl+Alt+P")
+            app._hotkey_vars["orb_alchemy"].set("Ctrl+Alt+1")
+            app._hotkey_vars["craft"].set("Ctrl+Alt+4")
             app._save_hotkey_dialog()
             root.update()
             self.assertIsNone(app._hotkey_window)
@@ -352,10 +507,14 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertEqual(app.scan_start_btn._hint, "Ctrl+Shift+S")
             self.assertEqual(app.hotkey_bindings["pitch"], "Ctrl+Alt+P")
             self.assertEqual(app.pitch_cal_btn._hint, "Ctrl+Alt+P")
+            self.assertEqual(app.hotkey_bindings["orb_alchemy"], "Ctrl+Alt+1")
+            self.assertEqual(app.hotkey_bindings["craft"], "Ctrl+Alt+4")
             self.assertIn("Ctrl+Shift+S 开始", app.scan_hotkey_hint_var.get())
             saved = hotkeys.load_bindings(app.hotkey_config_path)
             self.assertEqual(saved["query"], "Ctrl+F8")
             self.assertEqual(saved["scan"], "Ctrl+Shift+S")
+            self.assertEqual(saved["orb_alchemy"], "Ctrl+Alt+1")
+            self.assertEqual(saved["craft"], "Ctrl+Alt+4")
         finally:
             err = app._apply_hotkey_bindings(dict(hotkeys.DEFAULT_BINDINGS))
             app._clear_poesessid()
@@ -691,7 +850,7 @@ class RedesignedUiTests(unittest.TestCase):
 
     def test_redesigned_ui_flow(self) -> None:
         root, app = self.root, self.app
-        self.assertEqual(root.title(), "换界石悬浮查价 v0.5.0")
+        self.assertEqual(root.title(), "换界石悬浮查价 v0.6.0")
         self.assertFalse(hasattr(app, "markers"))
         self.assertFalse(hasattr(app, "_scan_expanded"))
         self.assertFalse(hasattr(app, "scan_toggle_btn"))
