@@ -231,7 +231,7 @@ class RedesignedUiTests(unittest.TestCase):
                 self.assertFalse(app.craft_active)
                 self.assertFalse(app.craft_confirm_var.get())
                 self.assertEqual(app.craft_status_var.get(), "测试完成")
-                self.assertEqual(app.craft_start_btn._text, "开始制图")
+                self.assertEqual(app.craft_start_btn._text, "开始制图并标价")
                 self.assertTrue(win.winfo_exists())
                 self.assertEqual(win.state(), "normal")
         finally:
@@ -254,6 +254,142 @@ class RedesignedUiTests(unittest.TestCase):
             app._update_scan_shape()
             app._set_scan_badge("未开始", "neutral")
             app._sync_scan_controls()
+            app.scan_status_var.set("批量扫描未开始。")
+            app.status_var.set("就绪")
+            root.update()
+
+    def test_finished_craft_auto_starts_price_scan_without_second_confirmation(self) -> None:
+        root, app = self.root, self.app
+        saved_orbs = dict(app.craft_orbs)
+        saved_vars = {orb: var.get() for orb, var in app.craft_position_vars.items()}
+        saved_confirm = bool(app.craft_confirm_var.get())
+        saved_scan_confirm = bool(app.scan_confirm_var.get())
+        original_pitch = app.scan_pitch_var.get()
+
+        class DummyThread:
+            created: list["DummyThread"] = []
+
+            def __init__(self, target=None, args=(), name=None, daemon=None) -> None:
+                self.target = target
+                self.args = args
+                self.name = name
+                self.started = False
+                DummyThread.created.append(self)
+
+            def start(self) -> None:
+                self.started = True
+
+            def is_alive(self) -> bool:
+                return self.started
+
+            def join(self, timeout=None) -> None:
+                pass
+
+        try:
+            pitch = int(round(float(app.scan_pitch_var.get())))
+            app._set_scan_point("start", (200, 200))
+            app._set_scan_point("first_end", (200, 200 + pitch))
+            app._set_scan_point("last_end", (200 + pitch, 200 + pitch))
+            app._open_craft_dialog()
+            root.update()
+            win = app._craft_window
+            app.scan_confirm_var.set(False)
+            app.scan_active = False
+            app.scan_thread = None
+            app.scan_stop.clear()
+
+            # The manual price-only scan still requires its own confirmation.
+            self.assertFalse(app.start_scan_now())
+            self.assertFalse(app.scan_active)
+            self.assertIn("请先勾选风险确认", app.scan_status_var.get())
+            app.craft_active = True
+            app.craft_confirm_var.set(True)
+            win.withdraw()
+            app._craft_window_withdrawn = True
+
+            with mock.patch.object(wo.threading, "Thread", DummyThread), \
+                    mock.patch.object(wo.winput, "is_game_foreground", return_value=True):
+                app._finish_craft(wc.CraftFinished(
+                    outcome="finished",
+                    message="自动制图完成：检查1格，识别换界石1张，完成1张。共使用点金石0、崇高石0、瓦尔宝珠0。",
+                    identified=1, crafted=1, skipped=0,
+                    actions={"alchemy": 0, "exalt": 0, "vaal": 0}))
+                self.assertTrue(app.scan_active)
+                self.assertTrue(app._post_craft_price_pending)
+                self.assertEqual(win.state(), "withdrawn")
+                # Auto-continuation is covered by the craft confirmation;
+                # no second checkbox click is required.
+                self.assertFalse(app.scan_confirm_var.get())
+                self.assertIs(app.scan_thread, DummyThread.created[-1])
+                self.assertIn("正在自动标价", app.craft_status_var.get())
+                self.assertEqual(app.scan_start_btn._text, "扫描中…")
+                scan_id = app.scan_run_id
+
+            app.scan_candidate_count = 1
+            app.scan_filtered_count = 0
+            app.scan_events.put(("done", scan_id, "finished", 1, 1, 1, ""))
+            app._poll_scan_events()
+            root.update()
+            self.assertFalse(app.scan_active)
+            self.assertFalse(app._post_craft_price_pending)
+            self.assertEqual(win.state(), "normal")
+            self.assertIn("自动标价", app.craft_status_var.get())
+            self.assertIn("扫描完成", app.craft_status_var.get())
+            self.assertIn("候选 1 张", app.craft_status_var.get())
+            self.assertEqual(app.craft_start_btn._text, "开始制图并标价")
+            self.assertEqual(app.scan_start_btn._text, "开始扫描")
+            self.assertEqual(app.scan_start_btn._hint, "F11")
+
+            # The same one-action flow can be interrupted while its automatic
+            # price scan is running: the dialog must come back instead of
+            # staying withdrawn because clearing bumped the scan run id.
+            app.craft_active = True
+            win.withdraw()
+            app._craft_window_withdrawn = True
+            app.scan_events = queue.Queue()
+            with mock.patch.object(wo.threading, "Thread", DummyThread), \
+                    mock.patch.object(wo.winput, "is_game_foreground", return_value=True):
+                app._finish_craft(wc.CraftFinished(
+                    outcome="finished", message="自动制图完成。", identified=1,
+                    crafted=1, skipped=0,
+                    actions={"alchemy": 0, "exalt": 0, "vaal": 0}))
+                self.assertTrue(app.scan_active)
+                self.assertTrue(app._post_craft_price_pending)
+                app.clear_markers()
+                root.update()
+            self.assertFalse(app.scan_active)
+            self.assertFalse(app._post_craft_price_pending)
+            self.assertEqual(win.state(), "normal")
+            self.assertIn("自动标价", app.craft_status_var.get())
+            self.assertIn("扫描已停止", app.craft_status_var.get())
+        finally:
+            app.scan_stop.set()
+            app.scan_active = False
+            app.scan_thread = None
+            if app.craft_runner is not None:
+                app.craft_runner.stop()
+            app.craft_active = False
+            app.craft_runner = None
+            app._post_craft_price_pending = False
+            app._craft_close_pending = False
+            app._craft_done_message = ""
+            if app._craft_window is not None:
+                app._close_craft_window_now()
+            app.craft_confirm_var.set(saved_confirm)
+            app.scan_confirm_var.set(saved_scan_confirm)
+            for orb, value in saved_orbs.items():
+                app.craft_orbs[orb] = value
+                app.craft_position_vars[orb].set(saved_vars[orb])
+            app.craft_status_var.set("自动制图尚未开始：先记录三种通货位置。")
+            app.scan_pitch_var.set(original_pitch)
+            app.scan_point_start = app.scan_point_first_end = app.scan_point_last_end = None
+            for variable in (app.scan_start_var, app.scan_end_var, app.scan_last_end_var):
+                variable.set("—")
+            app._update_scan_shape()
+            app._set_scan_badge("未开始", "neutral")
+            app._sync_scan_controls()
+            app._sync_progress()
+            app.scan_progress_var.set("")
             app.scan_status_var.set("批量扫描未开始。")
             app.status_var.set("就绪")
             root.update()

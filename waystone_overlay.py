@@ -633,6 +633,8 @@ class WaystoneOverlayApp:
         self._craft_window: tk.Toplevel | None = None
         self._craft_window_withdrawn = False
         self._craft_close_pending = False
+        self._post_craft_price_pending = False
+        self._craft_done_message = ""
         self.craft_orbs: dict[str, tuple[int, int] | None] = {
             orb: None for orb in wc.ORB_KEYS}
         self.craft_position_vars: dict[str, tk.StringVar] = {
@@ -1914,16 +1916,16 @@ class WaystoneOverlayApp:
         else:
             self.start_scan_now()
 
-    def start_scan_now(self) -> None:
+    def start_scan_now(self, *, from_craft: bool = False) -> bool:
         if self.scan_active:
-            return
+            return False
         if self.craft_active:
             self.scan_status_var.set(
                 f"自动制图进行中，请先按 {self.hotkey_bindings['craft']} 停止，再开始扫描。")
-            return
-        if not self.scan_confirm_var.get():
+            return False
+        if not self.scan_confirm_var.get() and not from_craft:
             self.scan_status_var.set("请先勾选风险确认（自动移动鼠标并发送 Ctrl+Alt+C）。")
-            return
+            return False
         if (self.scan_point_start is None or self.scan_point_first_end is None
                 or self.scan_point_last_end is None):
             self.scan_status_var.set(
@@ -1931,22 +1933,22 @@ class WaystoneOverlayApp:
                 f"{self.hotkey_bindings['first_end']} 第一列终点(左下)、"
                 f"{self.hotkey_bindings['last_end']} 最后列终点(右下)，"
                 "都对准格子边框的交点，不是格子中心。")
-            return
+            return False
         pitch = self._get_scan_pitch()
         if pitch is None:
             self.scan_status_var.set("格子间距无效（5–500 px）。")
-            return
+            return False
         try:
             cells, cols, rows = winput.enumerate_cells(
                 self.scan_point_start, self.scan_point_first_end,
                 self.scan_point_last_end, pitch)
         except Exception as exc:
             self.scan_status_var.set(f"范围错误：{exc}")
-            return
+            return False
         if not winput.is_game_foreground():
             self.scan_status_var.set(
                 f"游戏窗口不在前台。请在游戏内按 {self.hotkey_bindings['scan']}，或点「开始扫描」后切回游戏。")
-            return
+            return False
 
         # A new scan replaces the previous batch's labels.
         if self._pitch_measure_armed or self._pitch_measure_first is not None:
@@ -1970,11 +1972,13 @@ class WaystoneOverlayApp:
         self.scan_filtered_count = 0
         self.scan_progress_var.set(f"0/{len(cells)}")
         self.scan_status_var.set(f"扫描中 0/{len(cells)}：自动移动鼠标 + Ctrl+Alt+C，不要动鼠标…")
-        _log(f"scan start id={scan_id} cells={len(cells)} cols={cols} rows={rows} pitch={pitch}")
+        _log(f"scan start id={scan_id} cells={len(cells)} cols={cols} rows={rows} "
+             f"pitch={pitch} from_craft={from_craft}")
         self.scan_thread = threading.Thread(
             target=self._scan_worker, args=(scan_id, cells, pitch),
             name="WaystoneBatchScanner", daemon=True)
         self.scan_thread.start()
+        return True
 
     def stop_scan(self) -> None:
         if self.scan_active:
@@ -2137,6 +2141,8 @@ class WaystoneOverlayApp:
                         self._set_scan_badge("出错", "danger")
                     self._sync_scan_controls()
                     self._sync_progress()
+                    if self._post_craft_price_pending:
+                        self._finish_post_craft_price_scan()
         except queue.Empty:
             pass
         except Exception as exc:
@@ -2317,6 +2323,10 @@ class WaystoneOverlayApp:
                              "warning" if was_scanning else "neutral")
         self._sync_scan_controls()
         self._sync_progress()
+        if self._post_craft_price_pending:
+            # F10 during the automatic follow-up scan bypasses the stale
+            # scan-run event queue; finish the combined flow explicitly.
+            self._finish_post_craft_price_scan()
 
     # ---- auto-crafting -----------------------------------------------------
     def _on_craft_confirm_changed(self) -> None:
@@ -2329,13 +2339,16 @@ class WaystoneOverlayApp:
             if self.craft_active:
                 self.craft_start_btn.set_text("制图中…", hint="")
             else:
-                self.craft_start_btn.set_text("开始制图", hint=self.hotkey_bindings["craft"])
+                self.craft_start_btn.set_text("开始制图并标价", hint=self.hotkey_bindings["craft"])
             self.craft_start_btn.set_kind("primary")
             self.craft_stop_btn.set_kind("primary")
         except (AttributeError, tk.TclError):
             pass
 
     def _open_craft_dialog(self) -> None:
+        if self._post_craft_price_pending and self.scan_active:
+            self.status_var.set("自动标价仍在进行中，请等待完成或按 F4 停止。")
+            return
         try:
             if self._craft_window is not None and self._craft_window.winfo_exists():
                 self._craft_window.deiconify()
@@ -2380,7 +2393,7 @@ class WaystoneOverlayApp:
         body.pack(fill="both", expand=True, padx=px(18), pady=px(14))
         tk.Label(body, text="自动制作地图", bg=wui.BG, fg=wui.TEXT,
                  font=(wui.FONT_UI, 14, "bold")).pack(anchor="w")
-        tk.Label(body, text="高风险 · 自动移动鼠标，右键通货、左键地图，会真实消耗通货。",
+        tk.Label(body, text="高风险 · 依次自动制图后，自动逐格查价并标价；制图会真实消耗通货。",
                  bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9)).pack(
                      anchor="w", pady=(px(2), 0))
 
@@ -2404,6 +2417,12 @@ class WaystoneOverlayApp:
             bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
             justify="left", wraplength=px(inner_w - 28)).pack(
                 anchor="w", pady=(px(4), 0))
+        tk.Label(
+            rb,
+            text="完成后：自动对同一地图区域查价标价（沿用当前本地预筛，只查命中候选）；只查价仍用主窗口「开始扫描」。",
+            bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
+            justify="left", wraplength=px(inner_w - 28)).pack(
+                anchor="w", pady=(px(3), 0))
         rules_panel.refresh_height()
 
         slot_head = tk.Frame(body, bg=wui.BG)
@@ -2452,7 +2471,7 @@ class WaystoneOverlayApp:
         rr = risk.body
         self.craft_confirm_cb = wui.CheckRow(
             rr, self.craft_confirm_var,
-            "高风险操作 · 自动移动鼠标、右键通货、左键地图并消耗通货。\n"
+            "高风险操作 · 自动移动鼠标、点击并消耗通货；制图完成后自动逐格查价。\n"
             "可能导致封号或物品变化；每次开始前需勾选，表示你已知晓并同意承担风险。",
             command=self._on_craft_confirm_changed, scale=s, font_size=9,
             fg=wui.WARNING_TEXT, accent=wui.WARNING, check_fg="#25190F")
@@ -2462,7 +2481,7 @@ class WaystoneOverlayApp:
         action_row = tk.Frame(body, bg=wui.BG)
         action_row.pack(fill="x", pady=(px(8), 0))
         self.craft_start_btn = wui.RoundedButton(
-            action_row, "开始制图", self._start_craft_from_button, scale=s,
+            action_row, "开始制图并标价", self._start_craft_from_button, scale=s,
             kind="primary", hint=self.hotkey_bindings["craft"])
         self.craft_start_btn.pack(side="left")
         self.craft_stop_btn = wui.RoundedButton(
@@ -2473,7 +2492,7 @@ class WaystoneOverlayApp:
         tk.Label(body, textvariable=self.craft_status_var, bg=wui.BG, fg=wui.TEXT_SOFT,
                  font=(wui.FONT_UI, 9), anchor="w", justify="left",
                  wraplength=px(inner_w - 2)).pack(anchor="w", pady=(px(6), 0))
-        tk.Label(body, text="通货位置只在本次运行中有效；重新打开程序需重新记录。开始制图会先清除旧的扫描价格牌。",
+        tk.Label(body, text="通货位置仅本次有效。开始会清旧价格牌；制图完成后自动标价（沿用本地预筛）。",
                  bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
                  justify="left", wraplength=px(inner_w - 2)).pack(
                      anchor="w", pady=(px(4), 0))
@@ -2531,6 +2550,10 @@ class WaystoneOverlayApp:
     def _toggle_craft_hotkey(self) -> None:
         if self.craft_active:
             self.stop_craft()
+        elif self._post_craft_price_pending and self.scan_active:
+            self.craft_status_var.set("正在停止自动标价…")
+            self.status_var.set("正在停止自动标价…")
+            self.stop_scan()
         else:
             self.start_craft_now()
 
@@ -2539,7 +2562,11 @@ class WaystoneOverlayApp:
             return
         problem = ""
         if self.scan_active:
-            problem = "批量扫描进行中，请先停止扫描，再开始自动制图。"
+            if self._post_craft_price_pending:
+                problem = ("制图已完成，正在自动标价；请等待完成，"
+                           f"或按 {self.hotkey_bindings['craft']} 停止。")
+            else:
+                problem = "批量扫描进行中，请先停止扫描，再开始自动制图。"
         elif not self.craft_confirm_var.get():
             problem = "请先勾选自动制图风险确认（自动点击并消耗通货）。"
         elif (self.scan_point_start is None or self.scan_point_first_end is None
@@ -2587,6 +2614,8 @@ class WaystoneOverlayApp:
         self.clear_markers()
         self.craft_runner = runner
         self.craft_active = True
+        self._post_craft_price_pending = False
+        self._craft_done_message = ""
         self._ui_serial += 1
         self.craft_progress_var.set(f"0/{len(cells)}")
         self.craft_status_var.set("正在验证三种通货槽位；不要动鼠标…")
@@ -2633,6 +2662,27 @@ class WaystoneOverlayApp:
         self.status_var.set(event.message[:180])
         _log(f"craft done outcome={event.outcome} identified={event.identified} "
              f"crafted={event.crafted} actions={event.actions}")
+        if event.outcome == "finished" and not self._craft_close_pending:
+            # One user action: after the last map is crafted, automatically run
+            # the normal price-only batch scan on the same calibrated grid.
+            self._craft_done_message = event.message
+            self._post_craft_price_pending = True
+            self.craft_status_var.set(event.message + " 正在自动标价…")
+            self.status_var.set("自动制图完成，正在自动标价…")
+            _log("post-craft price scan requested")
+            if not self.start_scan_now(from_craft=True):
+                self._post_craft_price_pending = False
+                failure = self.scan_status_var.get() or "未满足查价条件"
+                message = f"{event.message} 自动标价未能开始：{failure}"
+                self.craft_status_var.set(message)
+                self.status_var.set(message[:180])
+                _log(f"post-craft price scan failed to start: {failure}")
+                self._restore_craft_window_after_run()
+            return
+        self._post_craft_price_pending = False
+        self._restore_craft_window_after_run()
+
+    def _restore_craft_window_after_run(self) -> None:
         win = self._craft_window
         if self._craft_close_pending:
             self._craft_close_pending = False
@@ -2644,6 +2694,21 @@ class WaystoneOverlayApp:
                 self._craft_window_withdrawn = False
             except tk.TclError:
                 self._craft_window = None
+
+    def _finish_post_craft_price_scan(self) -> None:
+        if not self._post_craft_price_pending:
+            return
+        self._post_craft_price_pending = False
+        scan_message = self.scan_status_var.get()
+        if self._craft_done_message:
+            self.craft_status_var.set(
+                f"{self._craft_done_message}\n自动标价：{scan_message}")
+        else:
+            self.craft_status_var.set(f"自动标价：{scan_message}")
+        self.status_var.set(f"自动标价：{scan_message}"[:180])
+        _log("post-craft price scan done")
+        self._sync_craft_controls()
+        self._restore_craft_window_after_run()
 
     def _poll_craft_events(self) -> None:
         runner = self.craft_runner
