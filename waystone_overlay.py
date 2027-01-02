@@ -140,10 +140,31 @@ def app_icon_ui_path() -> Path:
 
 
 def app_icon_ico_path() -> Path:
-    """Multi-resolution Windows icon for the exe, title bar and taskbar."""
+    """Primary tier-16 icon: exe, main window, title bar and taskbar."""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent / "waystone-app-icon.ico"
     return Path(__file__).resolve().parent / "assets" / "waystone-app-icon.ico"
+
+
+def app_icon_15_png_path() -> Path:
+    """Secondary tier-15 transparent master for lower-hierarchy UI moments."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "waystone-app-icon-15.png"
+    return Path(__file__).resolve().parent / "assets" / "waystone-app-icon-15.png"
+
+
+def app_icon_15_ui_path() -> Path:
+    """Secondary tier-15 art for small in-app headings."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "waystone-app-icon-15-ui.png"
+    return Path(__file__).resolve().parent / "assets" / "waystone-app-icon-15-ui.png"
+
+
+def app_icon_15_ico_path() -> Path:
+    """Secondary tier-15 multi-resolution ICO used by app-owned dialogs."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "waystone-app-icon-15.ico"
+    return Path(__file__).resolve().parent / "assets" / "waystone-app-icon-15.ico"
 
 
 def play_soft_chime() -> bool:
@@ -900,7 +921,7 @@ class WaystoneOverlayApp:
 
     # ---- UI ----------------------------------------------------------------
     def _apply_window_icon(self) -> None:
-        """Use the multi-size cutout ICO for the title bar/taskbar and dialogs."""
+        """Use the primary tier-16 cutout ICO for the main window/taskbar."""
         self._window_icon_photo: tk.PhotoImage | None = None
         self._window_icon_path: str | None = None
         ico = app_icon_ico_path()
@@ -920,6 +941,16 @@ class WaystoneOverlayApp:
             self.root.iconphoto(True, self._window_icon_photo)
         except tk.TclError as exc:
             _log(f"window icon photo failed: {exc}")
+
+    def _apply_dialog_icon(self, win: tk.Toplevel) -> None:
+        """Give secondary utility dialogs the tier-15 mark, distinct from main."""
+        ico = app_icon_15_ico_path()
+        try:
+            if ico.is_file():
+                win.iconbitmap(str(ico))
+                setattr(win, "_waystone_icon_path", str(ico))
+        except tk.TclError as exc:
+            _log(f"dialog icon bitmap failed: {exc}")
 
     def _build_ui(self) -> None:
         """Build the calm, Fluent-inspired control surface.
@@ -1881,6 +1912,7 @@ class WaystoneOverlayApp:
         win_w, inner_w = 470, 430
         win = tk.Toplevel(self.root)
         self._profit_rules_window = win
+        self._apply_dialog_icon(win)
         win.title("收益规则 — 换界石悬浮查价")
         win.configure(bg=wui.BG)
         win.resizable(False, False)
@@ -2439,6 +2471,7 @@ class WaystoneOverlayApp:
         px = lambda v: int(round(v * s))  # noqa: E731
         win = tk.Toplevel(self.root)
         self._prefilter_regex_window = win
+        self._apply_dialog_icon(win)
         win.title("预筛正则 — 换界石悬浮查价")
         win.configure(bg=wui.BG)
         win.resizable(False, False)
@@ -2627,6 +2660,7 @@ class WaystoneOverlayApp:
         win = tk.Toplevel(self.root)
         self._guide_window = win
         self._guide_photo = photo
+        self._apply_dialog_icon(win)
         win.title("标定说明 — 换界石悬浮查价")
         win.configure(bg=wui.BG)
         win.resizable(False, False)
@@ -2698,6 +2732,7 @@ class WaystoneOverlayApp:
         help_h = min(790, max(560, int(screen_h / s) - 70))
         win = tk.Toplevel(self.root)
         self._help_window = win
+        self._apply_dialog_icon(win)
         win.title("使用说明 — 换界石悬浮查价")
         win.configure(bg=wui.BG)
         win.resizable(False, False)
@@ -4265,6 +4300,7 @@ class WaystoneOverlayApp:
         px = lambda v: int(round(v * s))  # noqa: E731
         win = tk.Toplevel(self.root)
         self._hotkey_window = win
+        self._apply_dialog_icon(win)
         win.title("设置 — 换界石悬浮查价")
         win.configure(bg=wui.BG)
         win.resizable(False, False)
@@ -4284,8 +4320,14 @@ class WaystoneOverlayApp:
         win.protocol("WM_DELETE_WINDOW", close_dialog)
         body = tk.Frame(win, bg=wui.BG)
         body.pack(fill="both", expand=True, padx=px(18), pady=px(14))
-        tk.Label(body, text="热键设置", bg=wui.BG, fg=wui.TEXT,
-                 font=(wui.FONT_UI, 14, "bold")).pack(anchor="w")
+        settings_heading = tk.Frame(body, bg=wui.BG)
+        settings_heading.pack(anchor="w")
+        self.settings_icon = wui.AppIcon(
+            settings_heading, path=app_icon_15_ui_path(), scale=s, size=24)
+        self.settings_icon.pack(side="left")
+        tk.Label(settings_heading, text="热键设置", bg=wui.BG, fg=wui.TEXT,
+                 font=(wui.FONT_UI, 14, "bold")).pack(
+                     side="left", padx=(px(8), 0))
         tk.Label(body, text="写法：F8、Ctrl+F8、Alt+Shift+Q。每个功能必须不同；默认键不变。",
                  bg=wui.BG, fg=wui.MUTED, font=(wui.FONT_UI, 9)).pack(
                      anchor="w", pady=(px(2), px(8)))

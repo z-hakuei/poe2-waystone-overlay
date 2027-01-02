@@ -146,8 +146,9 @@ class RedesignedUiTests(unittest.TestCase):
 
     def test_waystone_art_is_app_icon_and_main_header_mark(self) -> None:
         root, app = self.root, self.app
-        # The native ICO path is set as Tk's default so later dialogs inherit it.
+        # Tier 16 is the primary brand: native exe/window ICO and 34px header.
         self.assertEqual(app._window_icon_path, str(wo.app_icon_ico_path()))
+        self.assertNotEqual(wo.app_icon_ico_path(), wo.app_icon_15_ico_path())
         self.assertIsNone(app._window_icon_photo)
         self.assertIsInstance(app.header_icon, wui.AppIcon)
         self.assertEqual((app.header_icon._photo.width(),
@@ -158,6 +159,25 @@ class RedesignedUiTests(unittest.TestCase):
         self.assertEqual(app.header_icon.winfo_manager(), "pack")
         self.assertFalse(any(isinstance(child, wui.WaystoneMark)
                              for child in app.header_icon.master.winfo_children()))
+        # Tier 15 is the lower-hierarchy mark inside the secondary settings dialog.
+        app._open_hotkey_settings()
+        root.update()
+        try:
+            settings = app._hotkey_window
+            self.assertIsNotNone(settings)
+            self.assertEqual(getattr(settings, "_waystone_icon_path", None),
+                             str(wo.app_icon_15_ico_path()))
+            self.assertIsInstance(app.settings_icon, wui.AppIcon)
+            self.assertEqual((app.settings_icon._photo.width(),
+                              app.settings_icon._photo.height()), (24, 24))
+            self.assertEqual(app.settings_icon._source.width(), 408)
+        finally:
+            try:
+                settings.destroy()
+            except (tk.TclError, UnboundLocalError):
+                pass
+            app._hotkey_window = None
+            root.update()
 
     def test_auto_craft_dialog_capture_and_guardrails(self) -> None:
         root, app = self.root, self.app
