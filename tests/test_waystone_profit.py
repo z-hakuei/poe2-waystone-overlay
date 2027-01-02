@@ -1,7 +1,8 @@
-"""Pure checks for auto-craft pack profit and historical 120-map statistics."""
+"""Pure checks for auto-craft pack profit and historical 60-map statistics."""
 from __future__ import annotations
 
 import datetime
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -35,7 +36,7 @@ class ProfitStatisticsTests(unittest.TestCase):
         self.assertIsNone(gross_only.net_chaos)
         self.assertIsNone(wprofit.orb_costs_chaos({"chaos": 1.0, "alch": 0.1}))
 
-    def test_history_average_is_per_120_crafted_maps_and_excludes_partial_runs(self) -> None:
+    def test_history_average_is_per_60_crafted_maps_and_excludes_partial_runs(self) -> None:
         finished = {
             "outcome": "finished", "crafted": 2,
             "actions": {"alchemy": 1, "exalt": 1, "vaal": 1},
@@ -50,10 +51,10 @@ class ProfitStatisticsTests(unittest.TestCase):
         costs = wprofit.orb_costs_chaos(self.RATES)
         hist = wprofit.summarize_history([finished, stopped], costs)
         self.assertEqual((hist.runs, hist.maps, hist.priced), (1, 2, 2))
-        # 10 revenue - 0.6 cost = 9.4 net per pack of 2 maps -> *60 = 564/120 maps.
+        # 10 revenue - 0.6 cost = 9.4 net per pack of 2 maps -> *30 = 282/60 maps.
         self.assertAlmostEqual(hist.net_chaos or 0, 9.4)
-        self.assertAlmostEqual(hist.average_per_120_chaos or 0, 564.0)
-        self.assertAlmostEqual(hist.average_gross_per_120_chaos, 600.0)
+        self.assertAlmostEqual(hist.average_per_60_chaos or 0, 282.0)
+        self.assertAlmostEqual(hist.average_gross_per_60_chaos, 300.0)
         self.assertAlmostEqual(hist.cost_chaos or 0, 0.6)
 
     def test_default_tier_rules_apply_only_to_prefiltered_and_are_configurable(self) -> None:
@@ -61,7 +62,7 @@ class ProfitStatisticsTests(unittest.TestCase):
                                          "exalted": 0.2, "vaal": 0.3})
         rules = wprofit.default_fallback_rules()
         self.assertEqual(wprofit.tier_fallback_chaos(14, 12.0, rules), 0.0)
-        self.assertAlmostEqual(wprofit.tier_fallback_chaos(15, 12.0, rules), 0.2)
+        self.assertAlmostEqual(wprofit.tier_fallback_chaos(15, 12.0, rules), 0.4)
         self.assertAlmostEqual(wprofit.tier_fallback_chaos(16, 12.0, rules), 2.0)
         self.assertIsNone(wprofit.tier_fallback_chaos(13, 12.0, rules))
         run = {"outcome": "finished", "crafted": 4,
@@ -76,8 +77,8 @@ class ProfitStatisticsTests(unittest.TestCase):
         self.assertEqual((summary.trade2_priced, summary.rule_valued, summary.rule_zero,
                           summary.unpriced), (1, 2, 1, 0))
         self.assertEqual(summary.rule_tiers, ((14, 1), (15, 1), (16, 1)))
-        self.assertAlmostEqual(summary.rule_value_chaos, 2.2)
-        self.assertAlmostEqual(summary.revenue_chaos, 12.2)
+        self.assertAlmostEqual(summary.rule_value_chaos, 2.4)
+        self.assertAlmostEqual(summary.revenue_chaos, 12.4)
 
         custom = wprofit.default_fallback_rules()
         custom["14"]["amount"] = 1.0
@@ -88,6 +89,17 @@ class ProfitStatisticsTests(unittest.TestCase):
                           changed.rule_zero), (1, 3, 0))
         self.assertAlmostEqual(changed.rule_value_chaos, 5.6)
         self.assertAlmostEqual(changed.revenue_chaos, 15.6)
+        # Per-pack map purchase cost is allocated by crafted maps / 60.
+        acquisition = {"amount": 5.0, "unit": "D"}
+        with_acq = wprofit.summarize_run(run, costs, 12.0, custom, acquisition)
+        self.assertAlmostEqual(with_acq.orb_cost_chaos or 0, 0.0)
+        self.assertAlmostEqual(with_acq.acquisition_cost_chaos or 0, 4.0)
+        self.assertAlmostEqual(with_acq.cost_chaos or 0, 4.0)
+        self.assertAlmostEqual(with_acq.net_chaos or 0, 11.6)
+        self.assertAlmostEqual(
+            wprofit.acquisition_cost_chaos(60, acquisition, 12.0) or 0, 60.0)
+        self.assertIsNone(wprofit.normalize_acquisition_cost(
+            {"amount": -1, "unit": "C"}))
         bad = wprofit.default_fallback_rules()
         bad["15"]["per_maps"] = 0
         self.assertIsNone(wprofit.normalize_fallback_rules(bad))
@@ -104,6 +116,21 @@ class ProfitStatisticsTests(unittest.TestCase):
             self.assertTrue(loaded.load())
             self.assertEqual(loaded.fallback_rules["15"],
                              {"amount": 3.0, "unit": "D", "per_maps": 60})
+            ledger.acquisition_cost = {"amount": 120.0, "unit": "C"}
+            self.assertTrue(ledger.save())
+            loaded2 = wprofit.ProfitLedger(path)
+            self.assertTrue(loaded2.load())
+            self.assertEqual(loaded2.acquisition_cost,
+                             {"amount": 120.0, "unit": "C"})
+            # A profit.json written by the previous build stored default T15
+            # as 120 maps without a rules_version.  It migrates once to 60.
+            legacy = json.loads(path.read_text(encoding="utf-8"))
+            legacy["fallback_rules"]["15"] = {"amount": 2.0, "unit": "D", "per_maps": 120}
+            legacy.pop("rules_version", None)
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            migrated = wprofit.ProfitLedger(path)
+            self.assertTrue(migrated.load())
+            self.assertEqual(migrated.fallback_rules["15"]["per_maps"], 60)
             runs = [{"started_at": "2027-01-02T13:00:00+08:00", "maps": [
                 {"index": 0, "status": "prefiltered", "price_chaos": None}]}]
             records = [{"observed_at": "2027-01-02T13:00:05+08:00",

@@ -1,9 +1,10 @@
 """Local profit ledger for auto-crafting packs.
 
-Revenue is deliberately conservative: only maps that produced a Trade2
-suggested listing price contribute.  Currency costs use the shared poe.ninja
-cross-rates already used to display prices in Divine / Chaos / Exalted.
-The ledger stays under %LOCALAPPDATA% and never contains clipboard text.
+Revenue uses Trade2 suggestions plus editable conservative fallback rules for
+maps rejected by the local prefilter.  Chaos and Divine equivalents use the
+shared poe.ninja cross-rates already fetched by the app.  Costs cover actual
+orb use plus an optional per-60-map-pack purchase cost.  The ledger stays under
+%LOCALAPPDATA% and never contains clipboard text.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from typing import Any, Iterable, Mapping
 
 
 SCHEMA = 1
+RULES_VERSION = 2
 ORB_RATE_IDS: dict[str, str] = {
     "alchemy": "alch",
     "exalt": "exalted",
@@ -29,13 +31,54 @@ ORB_RATE_IDS: dict[str, str] = {
 # deliberately conservative estimates, not observed Trade2 listings.
 DEFAULT_FALLBACK_RULES: dict[str, dict[str, Any]] = {
     "14": {"amount": 0.0, "unit": "C", "per_maps": 1},      # 不计价
-    "15": {"amount": 2.0, "unit": "D", "per_maps": 120},   # 2D / 120 张
+    "15": {"amount": 2.0, "unit": "D", "per_maps": 60},    # 2D / 60 张
     "16": {"amount": 2.0, "unit": "C", "per_maps": 1},     # 2C / 张
 }
+ACQUISITION_PACK_SIZE = 60
+HISTORY_PACK_SIZE = 60
+DEFAULT_ACQUISITION_COST: dict[str, Any] = {"amount": 0.0, "unit": "C"}
 
 
 def default_fallback_rules() -> dict[str, dict[str, Any]]:
     return {key: dict(value) for key, value in DEFAULT_FALLBACK_RULES.items()}
+
+
+def default_acquisition_cost() -> dict[str, Any]:
+    return dict(DEFAULT_ACQUISITION_COST)
+
+
+def normalize_acquisition_cost(value: Any) -> dict[str, Any] | None:
+    """Validate the editable purchase cost of one 60-map pack."""
+    if not isinstance(value, Mapping):
+        return None
+    try:
+        amount = float(value.get("amount"))
+    except (TypeError, ValueError):
+        return None
+    unit = str(value.get("unit", "C"))
+    if (not math.isfinite(amount) or amount < 0 or amount > 1_000_000
+            or unit not in ("C", "D")):
+        return None
+    return {"amount": amount, "unit": unit}
+
+
+def acquisition_cost_chaos(crafted: int, config: Mapping[str, Any] | None,
+                           chaos_divine: float | None) -> float | None:
+    """Allocate one pack's purchase cost by the maps actually crafted."""
+    raw = config if config is not None else default_acquisition_cost()
+    clean = normalize_acquisition_cost(raw) or default_acquisition_cost()
+    amount = float(clean["amount"])
+    if amount == 0:
+        return 0.0
+    if clean["unit"] == "D":
+        if chaos_divine is None:
+            return None
+        amount *= chaos_divine
+    try:
+        maps = max(0, int(crafted))
+    except (TypeError, ValueError):
+        maps = 0
+    return amount * maps / ACQUISITION_PACK_SIZE
 
 
 def normalize_fallback_rules(value: Any) -> dict[str, dict[str, Any]] | None:
@@ -142,6 +185,8 @@ class RunSummary:
     unpriced: int
     revenue_chaos: float
     rule_value_chaos: float
+    orb_cost_chaos: float | None
+    acquisition_cost_chaos: float | None
     cost_chaos: float | None
     net_chaos: float | None
     rule_tiers: tuple[tuple[int, int], ...]
@@ -162,10 +207,12 @@ class HistorySummary:
     unpriced: int
     revenue_chaos: float
     rule_value_chaos: float
+    orb_cost_chaos: float | None
+    acquisition_cost_chaos: float | None
     cost_chaos: float | None
     net_chaos: float | None
-    average_per_120_chaos: float | None
-    average_gross_per_120_chaos: float
+    average_per_60_chaos: float | None
+    average_gross_per_60_chaos: float
     rule_tiers: tuple[tuple[int, int], ...]
 
     @property
@@ -189,7 +236,8 @@ def _actions(run: Mapping[str, Any]) -> dict[str, int]:
 def summarize_run(run: Mapping[str, Any],
                   orb_costs: Mapping[str, float] | None,
                   chaos_divine: float | None = None,
-                  rules: Mapping[str, Mapping[str, Any]] | None = None) -> RunSummary:
+                  rules: Mapping[str, Mapping[str, Any]] | None = None,
+                  acquisition: Mapping[str, Any] | None = None) -> RunSummary:
     maps = run.get("maps") if isinstance(run.get("maps"), list) else []
     prices: list[float] = []
     trade2_priced = 0
@@ -228,16 +276,21 @@ def summarize_run(run: Mapping[str, Any],
         crafted = 0
     revenue = float(sum(prices)) + rule_value_chaos
     valued = min(crafted, trade2_priced + rule_valued + rule_zero)
-    cost: float | None = None
+    orb_cost: float | None = None
     if orb_costs is not None:
         try:
-            cost = sum(_actions(run)[orb] * float(orb_costs[orb]) for orb in ORB_RATE_IDS)
+            orb_cost = sum(_actions(run)[orb] * float(orb_costs[orb]) for orb in ORB_RATE_IDS)
         except (KeyError, TypeError, ValueError):
-            cost = None
+            orb_cost = None
+    acquisition_cost = acquisition_cost_chaos(crafted, acquisition, chaos_divine)
+    cost = (orb_cost + acquisition_cost
+            if orb_cost is not None and acquisition_cost is not None else None)
     return RunSummary(
         crafted=crafted, trade2_priced=trade2_priced, rule_valued=rule_valued,
         rule_zero=rule_zero, unpriced=max(0, crafted - valued),
-        revenue_chaos=revenue, rule_value_chaos=rule_value_chaos, cost_chaos=cost,
+        revenue_chaos=revenue, rule_value_chaos=rule_value_chaos,
+        orb_cost_chaos=orb_cost, acquisition_cost_chaos=acquisition_cost,
+        cost_chaos=cost,
         net_chaos=(revenue - cost) if cost is not None else None,
         rule_tiers=tuple(sorted(rule_tiers.items())),
     )
@@ -246,8 +299,9 @@ def summarize_run(run: Mapping[str, Any],
 def summarize_history(runs: Iterable[Mapping[str, Any]],
                       orb_costs: Mapping[str, float] | None,
                       chaos_divine: float | None = None,
-                      rules: Mapping[str, Mapping[str, Any]] | None = None) -> HistorySummary:
-    """Scale all completed packs to a 120-map average.
+                      rules: Mapping[str, Mapping[str, Any]] | None = None,
+                      acquisition: Mapping[str, Any] | None = None) -> HistorySummary:
+    """Scale all completed packs to a 60-map average.
 
     Only outcome=finished runs count.  Stopped/error runs remain visible as
     the current pack when they are latest, but are excluded from the history
@@ -256,9 +310,15 @@ def summarize_history(runs: Iterable[Mapping[str, Any]],
     finished = [run for run in runs
                 if isinstance(run, dict) and run.get("outcome") == "finished"
                 and int(run.get("crafted", 0) or 0) > 0]
-    totals = [summarize_run(run, orb_costs, chaos_divine, rules) for run in finished]
+    totals = [summarize_run(run, orb_costs, chaos_divine, rules, acquisition)
+              for run in finished]
     maps = sum(item.crafted for item in totals)
     revenue = sum(item.revenue_chaos for item in totals)
+    orb_cost = (sum(item.orb_cost_chaos for item in totals)
+                if all(item.orb_cost_chaos is not None for item in totals) else None)
+    acquisition_cost = (sum(item.acquisition_cost_chaos for item in totals)
+                        if all(item.acquisition_cost_chaos is not None for item in totals)
+                        else None)
     cost = sum(item.cost_chaos for item in totals) if all(item.cost_chaos is not None for item in totals) else None
     net = (revenue - cost) if cost is not None else None
     rule_tiers: dict[int, int] = {}
@@ -273,9 +333,10 @@ def summarize_history(runs: Iterable[Mapping[str, Any]],
         unpriced=sum(item.unpriced for item in totals),
         revenue_chaos=revenue,
         rule_value_chaos=sum(item.rule_value_chaos for item in totals),
+        orb_cost_chaos=orb_cost, acquisition_cost_chaos=acquisition_cost,
         cost_chaos=cost, net_chaos=net,
-        average_per_120_chaos=(net * 120.0 / maps) if net is not None and maps else None,
-        average_gross_per_120_chaos=(revenue * 120.0 / maps) if maps else 0.0,
+        average_per_60_chaos=(net * HISTORY_PACK_SIZE / maps) if net is not None and maps else None,
+        average_gross_per_60_chaos=(revenue * HISTORY_PACK_SIZE / maps) if maps else 0.0,
         rule_tiers=tuple(sorted(rule_tiers.items())),
     )
 
@@ -285,6 +346,7 @@ class ProfitLedger:
         self.path = Path(path) if path is not None else profit_path()
         self.runs: list[dict[str, Any]] = []
         self.fallback_rules = default_fallback_rules()
+        self.acquisition_cost = default_acquisition_cost()
 
     def load(self) -> bool:
         try:
@@ -299,6 +361,16 @@ class ProfitLedger:
         self.runs = [r for r in runs if isinstance(r, dict)]
         rules = normalize_fallback_rules(raw.get("fallback_rules"))
         self.fallback_rules = rules if rules is not None else default_fallback_rules()
+        # v2: the default T15 denominator was corrected from 120 to 60 maps.
+        # Migrate the old saved default (120) once; other edited values stay.
+        try:
+            saved_rules_version = int(raw.get("rules_version", 1))
+        except (TypeError, ValueError):
+            saved_rules_version = 1
+        if saved_rules_version < RULES_VERSION and self.fallback_rules["15"]["per_maps"] == 120:
+            self.fallback_rules["15"]["per_maps"] = 60
+        acquisition = normalize_acquisition_cost(raw.get("acquisition_cost"))
+        self.acquisition_cost = acquisition if acquisition is not None else default_acquisition_cost()
         return True
 
     def save(self) -> bool:
@@ -308,7 +380,9 @@ class ProfitLedger:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(json.dumps({"schema": SCHEMA, "runs": completed,
-                                       "fallback_rules": self.fallback_rules},
+                                       "fallback_rules": self.fallback_rules,
+                                       "acquisition_cost": self.acquisition_cost,
+                                       "rules_version": RULES_VERSION},
                                       ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(target)
             return True
@@ -400,7 +474,7 @@ def bootstrap_from_logs(history_records: Iterable[dict[str, Any]],
     Only finished runs with at least one crafted map are imported.  A lookup
     belongs to the latest run started no later than its timestamp and before
     the following run start.  This is how the existing two complete 60-map
-    packs can immediately participate in the 120-map average.
+    packs can immediately participate in the 60-map average.
     """
     history_records = list(history_records)
     starts: list[float] = []

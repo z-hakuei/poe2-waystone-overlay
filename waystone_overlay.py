@@ -1033,7 +1033,7 @@ class WaystoneOverlayApp:
                 anchor="w", pady=(px(3), 0))
         self.craft_panel.refresh_height()
 
-        # ---- Profit statistics: current pack + historical 120-map average ---
+        # ---- Profit statistics: current pack + historical 60-map average ---
         self.profit_panel = wui.RoundedPanel(
             r, width=content_w, scale=s, radius=14, fill=wui.SURFACE,
             border=wui.BORDER, pad_x=16, pad_y=8)
@@ -1082,7 +1082,7 @@ class WaystoneOverlayApp:
         current_card.refresh_height()
 
         self.profit_history_caption_var = tk.StringVar(
-            value="历史平均 · 每 120 张图")
+            value="历史平均 · 每 60 张图")
         self.profit_history_var = tk.StringVar(value="—")
         self.profit_history_meta_var = tk.StringVar(value="暂无已完成的自动制图记录。")
         self.profit_history_breakdown_var = tk.StringVar(value="")
@@ -1108,11 +1108,11 @@ class WaystoneOverlayApp:
         history_card.refresh_height()
         profit_rule_row = tk.Frame(self.profit_content, bg=wui.SURFACE)
         profit_rule_row.pack(fill="x", pady=(px(5), 0))
-        tk.Label(profit_rule_row, text="未通过预筛的 T14 / T15 / T16 补价规则",
+        tk.Label(profit_rule_row, text="T14 / T15 / T16 补价 · 每包图收购成本",
                  bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8),
                  anchor="w").pack(side="left")
         self.profit_rules_btn = wui.RoundedButton(
-            profit_rule_row, "修改补价规则", self._open_profit_rules_dialog,
+            profit_rule_row, "修改收益规则", self._open_profit_rules_dialog,
             scale=s, kind="primary", size="compact")
         self.profit_rules_btn.pack(side="right")
         _prules = getattr(self.profit, "fallback_rules", None)
@@ -1122,6 +1122,9 @@ class WaystoneOverlayApp:
         self.profit_t15_amount_var = tk.StringVar(value=f"{float(_prules['15']['amount']):g}")
         self.profit_t15_per_var = tk.StringVar(value=str(int(_prules["15"]["per_maps"])))
         self.profit_t16_var = tk.StringVar(value=f"{float(_prules['16']['amount']):g}")
+        _acq = getattr(self.profit, "acquisition_cost", None) or wprofit.default_acquisition_cost()
+        self.profit_acq_amount_var = tk.StringVar(value=f"{float(_acq['amount']):g}")
+        self.profit_acq_unit_var = tk.StringVar(value=str(_acq["unit"]))
         self.profit_rule_status_var = tk.StringVar(value="")
         self.profit_rate_var = tk.StringVar(value="成本汇率：等待更新…")
         tk.Label(self.profit_content, textvariable=self.profit_rate_var,
@@ -1130,11 +1133,9 @@ class WaystoneOverlayApp:
                      anchor="w", pady=(px(5), 0))
         tk.Label(
             self.profit_content,
-            text="估价口径：通过本地预筛且有 Trade2 建议价的成品按建议价计；未通过预筛的按规则补价："
-                 "T14 不计价、T15 按 2D/120 张、T16 按 2C/张（D 按 poe.ninja 当前汇率折算）。"
-                 "其他没有价格的（无匹配、查价失败或待查）按 0 计，不猜价。"
-                 "预估成本 = 本轮实际消耗的通货按 poe.ninja 当前汇率折算；预估净收益 = 预估销售额 − 成本。"
-                 "历史平均只统计已完成的整轮，按全部成品张数折算到每 120 张；不含交易税、上架时间和未卖出风险。",
+            text="口径：未过预筛按可编辑阶级规则补价，其余未定价按 0。"
+                 "净收益 = 销售额 − 通货成本 − 收图成本（每包 60 张，按成功张数 ÷ 60 折算）。"
+                 "历史仅计已完成整轮，折算每 60 张；不含交易税、上架时间和未卖出风险。",
             bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8), anchor="w",
             justify="left", wraplength=px(profit_inner - 2)).pack(
                 anchor="w", pady=(px(3), px(2)))
@@ -1486,12 +1487,25 @@ class WaystoneOverlayApp:
             prefix = "+" if value > 0 else ("−" if value < 0 else "")
         return f"{prefix}{abs(value):,.1f} C"
 
+    @classmethod
+    def _dual_money(cls, value: float | None, chaos_divine: float | None,
+                    *, signed: bool = False) -> str:
+        """Show both Chaos and Divine equivalents (Divine from shared rates)."""
+        chaos_text = cls._money(value, signed=signed)
+        if value is None or not chaos_divine or chaos_divine <= 0:
+            return chaos_text
+        prefix = ""
+        if signed:
+            prefix = "+" if value > 0 else ("−" if value < 0 else "")
+        divine = wa.compact_number(abs(value) / chaos_divine)
+        return f"{chaos_text} / {prefix}{divine} D"
+
     @staticmethod
     def _orb_rate_text(value: float) -> str:
         return f"{value:.4f}".rstrip("0").rstrip(".")
 
     def _refresh_profit_view(self, *_args: Any) -> None:
-        """Refresh the current-pack estimate and the 120-map historical average."""
+        """Refresh the current-pack estimate and the 60-map historical average."""
         try:
             raw_rates = self.currency_rates.primary_per_unit
             costs = wprofit.orb_costs_chaos(raw_rates)
@@ -1529,7 +1543,8 @@ class WaystoneOverlayApp:
                 self.profit_current_value.configure(fg=wui.TEXT_SOFT)
             else:
                 summary = wprofit.summarize_run(
-                    latest, costs, divine_chaos, self.profit.fallback_rules)
+                    latest, costs, divine_chaos, self.profit.fallback_rules,
+                    self.profit.acquisition_cost)
                 outcome = str(latest.get("outcome", ""))
                 outcome_text = {"finished": "已完成", "running": "制图中",
                                 "stopped": "已停止", "error": "出错"}.get(outcome, outcome or "未知")
@@ -1540,25 +1555,31 @@ class WaystoneOverlayApp:
                     self.profit_badge.set("待估值", "neutral")
                 else:
                     self.profit_current_caption_var.set("当前包 · 预估净收益")
-                    self.profit_current_var.set(self._money(summary.net_chaos, signed=True))
+                    self.profit_current_var.set(
+                        self._dual_money(summary.net_chaos, divine_chaos, signed=True))
                     self.profit_current_value.configure(
                         fg=wui.GREEN if (summary.net_chaos or 0) > 0 else
                         (wui.RED if (summary.net_chaos or 0) < 0 else wui.TEXT_SOFT))
                     compact = wa.compact_number(abs(summary.net_chaos or 0.0))
+                    compact_d = (wa.compact_number(abs(summary.net_chaos or 0.0) / divine_chaos)
+                                 if divine_chaos else None)
                     self.profit_badge.set(
-                        ("+" if (summary.net_chaos or 0) >= 0 else "−") + compact + " C",
+                        ("+" if (summary.net_chaos or 0) >= 0 else "−") + compact + " C"
+                        + (f" / {'+' if (summary.net_chaos or 0) >= 0 else '−'}{compact_d} D"
+                           if compact_d is not None else ""),
                         "success" if (summary.net_chaos or 0) >= 0 else "danger")
                 self.profit_current_meta_var.set(
-                    f"{outcome_text} · 已制 {summary.crafted} 张 · Trade2 已定价 "
-                    f"{summary.trade2_priced} 张 · 规则补价 {summary.rule_valued + summary.rule_zero} 张"
-                    f" · 未定价 {summary.unpriced} 张")
+                    f"{outcome_text} · 成品 {summary.crafted} 张 · Trade2 {summary.trade2_priced}"
+                    f" · 规则补价 {summary.rule_valued + summary.rule_zero}"
+                    f" · 未定价 {summary.unpriced}")
                 if summary.cost_chaos is None:
                     self.profit_current_breakdown_var.set(
                         f"预估销售额 {self._money(summary.revenue_chaos)} · 成本待汇率更新")
                 else:
                     self.profit_current_breakdown_var.set(
-                        f"预估销售额 {self._money(summary.revenue_chaos)} − 通货成本 "
-                        f"{self._money(summary.cost_chaos)}")
+                        f"收益(销售额) {self._dual_money(summary.revenue_chaos, divine_chaos)}\n"
+                        f"通货成本 {self._dual_money(summary.orb_cost_chaos, divine_chaos)}"
+                        f" · 收图成本 {self._dual_money(summary.acquisition_cost_chaos, divine_chaos)}")
                 acts = wprofit._actions(latest)
                 self.profit_current_cost_var.set(
                     f"消耗：点金石 {acts['alchemy']} · 崇高石 {acts['exalt']} · 瓦尔宝珠 {acts['vaal']}")
@@ -1566,38 +1587,38 @@ class WaystoneOverlayApp:
                     rule_text(summary.rule_tiers, summary.rule_value_chaos))
 
             hist = wprofit.summarize_history(
-                self.profit.runs, costs, divine_chaos, self.profit.fallback_rules)
+                self.profit.runs, costs, divine_chaos, self.profit.fallback_rules,
+                self.profit.acquisition_cost)
             if hist.runs == 0:
-                self.profit_history_caption_var.set("历史平均 · 每 120 张图")
+                self.profit_history_caption_var.set("历史平均 · 每 60 张图")
                 self.profit_history_var.set("—")
                 self.profit_history_meta_var.set("暂无已完成的自动制图记录。")
                 self.profit_history_breakdown_var.set("")
                 self.profit_history_rule_var.set("")
                 self.profit_history_value.configure(fg=wui.TEXT_SOFT)
-            elif hist.average_per_120_chaos is None:
-                self.profit_history_caption_var.set("历史平均 · 每 120 张图（待汇率）")
-                self.profit_history_var.set(self._money(hist.average_gross_per_120_chaos))
+            elif hist.average_per_60_chaos is None:
+                self.profit_history_caption_var.set("历史平均 · 每 60 张图（待汇率）")
+                self.profit_history_var.set(self._money(hist.average_gross_per_60_chaos))
                 self.profit_history_value.configure(fg=wui.TEXT_SOFT)
                 self.profit_history_meta_var.set(
-                    f"已完成 {hist.runs} 轮 · 共 {hist.maps} 张 · Trade2 已定价 "
-                    f"{hist.trade2_priced} 张 · 规则补价 {hist.rule_valued + hist.rule_zero} 张"
-                    f" · 未定价 {hist.unpriced} 张")
+                    f"{hist.runs} 轮 · {hist.maps} 张成品 · Trade2 {hist.trade2_priced}"
+                    f" · 规则补价 {hist.rule_valued + hist.rule_zero} · 未定价 {hist.unpriced}")
                 self.profit_history_breakdown_var.set(
                     f"累计销售额 {self._money(hist.revenue_chaos)} · 成本待汇率更新")
             else:
-                self.profit_history_caption_var.set("历史平均 · 每 120 张图")
-                self.profit_history_var.set(self._money(hist.average_per_120_chaos, signed=True))
+                self.profit_history_caption_var.set("历史平均 · 每 60 张图")
+                self.profit_history_var.set(
+                    self._dual_money(hist.average_per_60_chaos, divine_chaos, signed=True))
                 self.profit_history_value.configure(
-                    fg=wui.GREEN if (hist.average_per_120_chaos or 0) > 0 else
-                    (wui.RED if (hist.average_per_120_chaos or 0) < 0 else wui.TEXT_SOFT))
+                    fg=wui.GREEN if (hist.average_per_60_chaos or 0) > 0 else
+                    (wui.RED if (hist.average_per_60_chaos or 0) < 0 else wui.TEXT_SOFT))
                 self.profit_history_meta_var.set(
-                    f"已完成 {hist.runs} 轮 · 共 {hist.maps} 张 · Trade2 已定价 "
-                    f"{hist.trade2_priced} 张 · 规则补价 {hist.rule_valued + hist.rule_zero} 张"
-                    f" · 未定价 {hist.unpriced} 张")
+                    f"{hist.runs} 轮 · {hist.maps} 张成品 · Trade2 {hist.trade2_priced}"
+                    f" · 规则补价 {hist.rule_valued + hist.rule_zero} · 未定价 {hist.unpriced}")
                 self.profit_history_breakdown_var.set(
-                    f"累计销售额 {self._money(hist.revenue_chaos)} · 累计成本 "
-                    f"{self._money(hist.cost_chaos)} · 累计净收益 "
-                    f"{self._money(hist.net_chaos, signed=True)}")
+                    f"累计收益 {self._dual_money(hist.revenue_chaos, divine_chaos)}\n"
+                    f"累计总成本 {self._dual_money(hist.cost_chaos, divine_chaos)} · 累计净收益 "
+                    f"{self._dual_money(hist.net_chaos, divine_chaos, signed=True)}")
             if hist.runs:
                 self.profit_history_rule_var.set(
                     rule_text(hist.rule_tiers, hist.rule_value_chaos))
@@ -1612,6 +1633,10 @@ class WaystoneOverlayApp:
                     f"{self._orb_rate_text(costs['vaal'])} C"
                     + (f" · 1D={self._orb_rate_text(divine_chaos)} C"
                        if divine_chaos is not None else ""))
+                acq_rule = self.profit.acquisition_cost
+                self.profit_rate_var.set(
+                    self.profit_rate_var.get()
+                    + f" · 图收购 {float(acq_rule['amount']):g}{acq_rule['unit']}/60张")
             if hasattr(self, "profit_panel"):
                 self.profit_panel.refresh_height()
         except (AttributeError, tk.TclError, TypeError, ValueError) as exc:
@@ -1662,13 +1687,18 @@ class WaystoneOverlayApp:
         self.profit_t15_amount_var.set(f"{float(rules['15']['amount']):g}")
         self.profit_t15_per_var.set(str(int(rules["15"]["per_maps"])))
         self.profit_t16_var.set(f"{float(rules['16']['amount']):g}")
-        self.profit_rule_status_var.set("只影响未通过预筛的成品；0 表示不计价。改完点「应用并保存」。")
+        acquisition = wprofit.normalize_acquisition_cost(
+            self.profit.acquisition_cost) or wprofit.default_acquisition_cost()
+        self.profit_acq_amount_var.set(f"{float(acquisition['amount']):g}")
+        self.profit_acq_unit_var.set(str(acquisition["unit"]))
+        self.profit_rule_status_var.set(
+            "只影响未通过预筛的成品；0 表示不计价。改完点「应用并保存」。")
         s = self._ui_scale
         px = lambda v: int(round(v * s))  # noqa: E731
         win_w, inner_w = 470, 430
         win = tk.Toplevel(self.root)
         self._profit_rules_window = win
-        win.title("补价规则 — 换界石悬浮查价")
+        win.title("收益规则 — 换界石悬浮查价")
         win.configure(bg=wui.BG)
         win.resizable(False, False)
         win.transient(self.root)
@@ -1680,11 +1710,11 @@ class WaystoneOverlayApp:
         win.bind("<Escape>", lambda _e: self._close_profit_rules_dialog())
         body = tk.Frame(win, bg=wui.BG)
         body.pack(fill="both", expand=True, padx=px(16), pady=px(12))
-        tk.Label(body, text="未通过预筛的补价规则", bg=wui.BG, fg=wui.TEXT,
+        tk.Label(body, text="收益成本与补价规则", bg=wui.BG, fg=wui.TEXT,
                  font=(wui.FONT_UI, 14, "bold")).pack(anchor="w")
         tk.Label(
-            body, text="这些数值只在自动制图中、成品没有通过本地预筛时计入预估销售额；"
-                       "通过预筛的图仍用 Trade2 建议价。改完点「应用并保存」，下次启动继续生效。",
+            body, text="上面的 T14/T15/T16 只在成品没有通过本地预筛时计入预估销售额；"
+                       "下面的每包收图成本会从净收益中扣除。改完点「应用并保存」，下次启动继续生效。",
             bg=wui.BG, fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 9), anchor="w",
             justify="left", wraplength=px(inner_w - 2)).pack(
                 anchor="w", pady=(px(3), px(8)))
@@ -1721,10 +1751,35 @@ class WaystoneOverlayApp:
                          font=(wui.FONT_UI, 9)).pack(side="left")
 
         add_rule_row("14", "默认 0 = 不计价", self.profit_t14_var, None, "C")
-        add_rule_row("15", "默认 2D / 120 张", self.profit_t15_amount_var,
+        add_rule_row("15", "默认 2D / 60 张", self.profit_t15_amount_var,
                      self.profit_t15_per_var, "D")
         add_rule_row("16", "默认 2C / 张", self.profit_t16_var, None, "C")
         form.refresh_height()
+        acq_panel = wui.RoundedPanel(
+            body, width=inner_w, scale=s, radius=12, fill=wui.SURFACE,
+            border=wui.BORDER, pad_x=14, pad_y=9)
+        acq_panel.pack(fill="x", pady=(px(7), 0))
+        acq_body = acq_panel.body
+        tk.Label(acq_body, text="每包图收购成本（每包 60 张）", bg=wui.SURFACE,
+                 fg=wui.TEXT_SOFT, font=(wui.FONT_UI, 10, "bold")).pack(anchor="w")
+        acq_row = tk.Frame(acq_body, bg=wui.SURFACE)
+        acq_row.pack(fill="x", pady=(px(5), 0))
+        tk.Label(acq_row, text="每包", bg=wui.SURFACE, fg=wui.MUTED,
+                 font=(wui.FONT_UI, 9)).pack(side="left", padx=(0, px(5)))
+        self._profit_acq_amount_entry = tk.Entry(
+            acq_row, textvariable=self.profit_acq_amount_var, width=6, **entry_opts)
+        self._profit_acq_amount_entry.pack(side="left", ipady=px(3))
+        self._profit_acq_unit_btn = wui.RoundedButton(
+            acq_row, f"币种：{self.profit_acq_unit_var.get()}",
+            self._toggle_profit_acq_unit, scale=s, kind="secondary", size="compact")
+        self._profit_acq_unit_btn.pack(side="left", padx=(px(6), px(5)))
+        tk.Label(acq_row, text="/ 60 张", bg=wui.SURFACE, fg=wui.MUTED,
+                 font=(wui.FONT_UI, 9)).pack(side="left")
+        tk.Label(acq_body, text="点币种按钮切换 C / D。按本轮成功制作张数 ÷ 60 折算到本轮成本；默认 0。",
+                 bg=wui.SURFACE, fg=wui.MUTED, font=(wui.FONT_UI, 8),
+                 anchor="w", justify="left", wraplength=px(inner_w - 30)).pack(
+                     anchor="w", pady=(px(4), 0))
+        acq_panel.refresh_height()
         tk.Label(
             body, text="T15 的 2D 会按 poe.ninja 当前 Divine→Chaos 汇率换算；T15 的「每多少张」"
                        "必须是大于 0 的整数。只改数值不会改变已保存的查价结果。",
@@ -1751,6 +1806,15 @@ class WaystoneOverlayApp:
         y = max(8, min(y, max(8, win.winfo_screenheight() - wh - 8)))
         win.geometry(f"+{x}+{y}")
 
+    def _toggle_profit_acq_unit(self) -> None:
+        self.profit_acq_unit_var.set(
+            "D" if self.profit_acq_unit_var.get() == "C" else "C")
+        try:
+            self._profit_acq_unit_btn.set_text(
+                f"币种：{self.profit_acq_unit_var.get()}")
+        except (AttributeError, tk.TclError):
+            pass
+
     def _apply_profit_rules_from_dialog(self) -> bool:
         try:
             t14 = float(self.profit_t14_var.get().strip())
@@ -1760,6 +1824,8 @@ class WaystoneOverlayApp:
                 raise ValueError("T15 的每多少张必须是正整数")
             per15 = int(per_text)
             t16 = float(self.profit_t16_var.get().strip())
+            acq_amount = float(self.profit_acq_amount_var.get().strip())
+            acq_unit = self.profit_acq_unit_var.get().strip()
             raw = {
                 "14": {"amount": t14, "unit": "C", "per_maps": 1},
                 "15": {"amount": amount15, "unit": "D", "per_maps": per15},
@@ -1768,16 +1834,21 @@ class WaystoneOverlayApp:
             rules = wprofit.normalize_fallback_rules(raw)
             if rules is None:
                 raise ValueError("数值需为 0–1000000 的非负数，张数为正整数")
+            acquisition = wprofit.normalize_acquisition_cost(
+                {"amount": acq_amount, "unit": acq_unit})
+            if acquisition is None:
+                raise ValueError("每包图收购成本需为 0–1000000 的非负数，币种为 C 或 D")
         except (TypeError, ValueError) as exc:
             self.profit_rule_status_var.set(f"未保存：{exc}")
             return False
         self.profit.fallback_rules = rules
+        self.profit.acquisition_cost = acquisition
         if not self.profit.save():
             self.profit_rule_status_var.set("未保存：无法写入 profit.json，请检查用户目录权限。")
             return False
         self._refresh_profit_view()
         self._close_profit_rules_dialog()
-        self.status_var.set("未通过预筛的补价规则已保存并应用。")
+        self.status_var.set("收益成本与补价规则已保存并应用。")
         return True
 
     def _install_window_fit_traces(self) -> None:
@@ -2549,7 +2620,7 @@ class WaystoneOverlayApp:
                 "accent": False,
                 "blocks": [
                     ("lead", "主窗口的「自动制图并标价」「收益统计」「换界石属性」「背包批量扫描」都是可折叠栏：点表头右侧的「展开/收起」。一次只展开一项，窗口会自动调整高度；启动时默认展开「背包批量扫描」。"),
-                    ("p", "收益统计：新增「收益统计」折叠栏，表头徽标显示最近一包的预估净收益。展开后，当前包统计最近一轮的 Trade2 已定价、规则补价、未定价张数、预估销售额、消耗的通货数量和按 poe.ninja 汇率折算的通货成本；历史平均只统计已完成的整轮，按累计净收益 ÷ 成品张数 × 120 显示。未通过预筛的成品按阶级规则补价：默认 T14 不计价、T15 按 2D/120 张、T16 按 2C/张；点「修改补价规则」可以填 T14/T15/T16 的数值，保存后立即重算并跨启动保留。其他没有价格的情况按 0 计，不猜价。"),
+                    ("p", "收益统计：新增「收益统计」折叠栏，表头徽标显示最近一包的预估净收益，卡片同时显示 Chaos 与 Divine 两种等价（按 poe.ninja 当前 1D→C 汇率折算）。当前包统计最近一轮的收益（预估销售额）、净收益、Trade2 已定价、规则补价、未定价张数、消耗的通货数量、每包图收购成本，以及按 poe.ninja 汇率折算的通货成本；历史平均只统计已完成的整轮，按累计净收益 ÷ 成品张数 × 60 显示。未通过预筛的成品按阶级规则补价：默认 T14 不计价、T15 按 2D/60 张、T16 按 2C/张；点「修改收益规则」可以填 T14/T15/T16 的数值和每包 60 张的收图成本（C 或 D，按本轮成功张数÷60折算），保存后立即重算并跨启动保留。其他没有价格的情况按 0 计，不猜价。"),
                     ("p", f"范围：按 {hk['start']} / {hk['first_end']} / {hk['last_end']} 标定后，「当前选取范围」会实时描述实际格数；只有完整 5 行 × 12 列 = 60 格时才显示“整个背包”。第一次得到完整范围会自动记住“完整背包”预设，之后即使改选局部，也能点「选择完整背包」一次恢复。"),
                     ("p", "保存：当前范围、间距、完整背包预设和三种通货位置保存在本机，下次启动自动恢复；三种通货位置只需第一次标定。显示器分辨率或 Windows 显示缩放改变时旧坐标会失效并提示重标。只移动游戏窗口或改游戏内 UI 缩放无法自动识别，请先点「预览格子」确认。"),
                     ("p", f"热键：默认 {hk['orb_alchemy']}/{hk['orb_exalt']}/{hk['orb_vaal']} 记录三种通货；{hk['craft']} 自动制图开始/停止；{hk['start']}/{hk['first_end']}/{hk['last_end']} 标范围；{hk['pitch']} 标间距；{hk['scan']} 批量扫描开始/停止；{hk['query']} 重查；{hk['clear']} 停止/清除。全部可在「设置」修改，按钮上的键位提示会同步更新。"),

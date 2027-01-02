@@ -1223,7 +1223,7 @@ class RedesignedUiTests(unittest.TestCase):
                     "高风险", "点金石", "崇高石", "瓦尔宝珠", "开始制图并标价",
                     "Ctrl+Alt+C", "Ctrl+C", "F1", "F2", "F3", "F4", "F5", "F6",
                     "F7", "F9", "F11", "当前选取范围", "选择完整背包", "常见问题",
-                    "收益统计", "× 120"):
+                    "收益统计", "×60"):
                 self.assertIn(needle, text)
 
             canvas = app._help_canvas
@@ -1257,6 +1257,7 @@ class RedesignedUiTests(unittest.TestCase):
         root, app = self.root, self.app
         saved_runs = app.profit.runs
         saved_rules = {k: dict(v) for k, v in app.profit.fallback_rules.items()}
+        saved_acquisition = dict(app.profit.acquisition_cost)
         saved_rates = dict(app.currency_rates.primary_per_unit)
         saved_rates_available = app._profit_rates_available
         saved_expanded = app._expanded_section
@@ -1274,6 +1275,7 @@ class RedesignedUiTests(unittest.TestCase):
 
         try:
             app.profit.fallback_rules = wprofit.default_fallback_rules()
+            app.profit.acquisition_cost = wprofit.default_acquisition_cost()
             app.profit.runs = [
                 {"run_id": "run-1", "outcome": "finished", "crafted": 4,
                  "actions": {"alchemy": 1, "exalt": 1, "vaal": 1},
@@ -1295,30 +1297,35 @@ class RedesignedUiTests(unittest.TestCase):
                 "chaos": 1.0, "divine": 12.0, "alch": 0.1, "exalted": 0.2, "vaal": 0.3}
             app._refresh_profit_view()
             root.update()
-            # Current pack: T16 1x2C + T15 1x(2D/120 = 0.2C) + Trade2 5C = 7.2C.
-            self.assertEqual(app.profit_current_var.get(), "+6.8 C")
-            self.assertIn("已制 3 张", app.profit_current_meta_var.get())
-            self.assertIn("Trade2 已定价 1 张 · 规则补价 2 张 · 未定价 0 张",
+            # Current pack: T16 1x2C + T15 1x(2D/60 = 0.4C) + Trade2 5C = 7.4C.
+            self.assertEqual(app.profit_current_var.get(), "+7.0 C / +0.583 D")
+            self.assertIn("成品 3 张", app.profit_current_meta_var.get())
+            self.assertIn("Trade2 1 · 规则补价 2 · 未定价 0",
                           app.profit_current_meta_var.get())
-            self.assertIn("预估销售额 7.2 C − 通货成本 0.4 C",
+            self.assertIn("收益(销售额) 7.4 C / 0.617 D\n通货成本 0.4 C / 0.033 D · 收图成本 0.0 C / 0 D",
                           app.profit_current_breakdown_var.get())
             self.assertEqual(app.profit_current_cost_var.get(),
                              "消耗：点金石 1 · 崇高石 0 · 瓦尔宝珠 1")
             self.assertIn("T16×1（按2C/张）",
                           app.profit_current_rule_var.get())
-            self.assertIn("T15×1（按2D/120张）",
+            self.assertIn("T15×1（按2D/60张）",
                           app.profit_current_rule_var.get())
-            self.assertIn("+2.2 C", app.profit_current_rule_var.get())
-            self.assertEqual(app.profit_badge._text, "+6.8 C")
+            self.assertIn("+2.4 C", app.profit_current_rule_var.get())
+            self.assertEqual(app.profit_badge._text, "+7 C / +0.583 D")
             self.assertEqual(app.profit_badge._kind, "success")
-            # Finished maps scale to 120: 36.4 / 7 * 120 = 624.0 C.
-            self.assertEqual(app.profit_history_var.get(), "+624.0 C")
-            self.assertIn("已完成 2 轮 · 共 7 张", app.profit_history_meta_var.get())
+            # Finished maps scale to 60: 36.8 / 7 * 60 = 315.4 C.
+            self.assertIn("每 60 张图", app.profit_history_caption_var.get())
+            self.assertEqual(app.profit_history_var.get(), "+315.4 C / +26.3 D")
+            self.assertIn("2 轮 · 7 张成品", app.profit_history_meta_var.get())
             self.assertIn("T14×1（不计价）", app.profit_history_rule_var.get())
-            self.assertIn("+2.4 C", app.profit_history_rule_var.get())
-            self.assertIn("累计净收益 +36.4 C", app.profit_history_breakdown_var.get())
+            self.assertIn("+2.8 C", app.profit_history_rule_var.get())
+            self.assertIn("累计净收益 +36.8 C / +3.07 D",
+                          app.profit_history_breakdown_var.get())
+            self.assertIn("累计收益 37.8 C / 3.15 D", app.profit_history_breakdown_var.get())
             self.assertIn("点金石 0.1 C", app.profit_rate_var.get())
             self.assertIn("1D=12 C", app.profit_rate_var.get())
+            self.assertIn("图收购 0C/60张", app.profit_rate_var.get())
+            self.assertEqual(app.profit_rules_btn._text, "修改收益规则")
 
             self.click(app.profit_toggle_btn)
             root.update()
@@ -1329,7 +1336,7 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertFalse(clipped(root))
 
             # The tier rules are editable and persisted.  First prove invalid
-            # input is refused, then apply 1C/T14, 3D per 60/T15 and 4C/T16.
+            # input is refused, then apply 1C/T14, 2D per 30/T15 and 4C/T16.
             self.click(app.profit_rules_btn)
             root.update()
             rules_win = app._profit_rules_window
@@ -1337,8 +1344,10 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertTrue(rules_win.winfo_exists())
             self.assertEqual(app.profit_t14_var.get(), "0")
             self.assertEqual(app.profit_t15_amount_var.get(), "2")
-            self.assertEqual(app.profit_t15_per_var.get(), "120")
+            self.assertEqual(app.profit_t15_per_var.get(), "60")
             self.assertEqual(app.profit_t16_var.get(), "2")
+            self.assertEqual(app.profit_acq_amount_var.get(), "0")
+            self.assertEqual(app.profit_acq_unit_var.get(), "C")
             app.profit_t15_per_var.set("0")
             self.click(app._profit_rules_apply_btn)
             root.update()
@@ -1346,24 +1355,39 @@ class RedesignedUiTests(unittest.TestCase):
             self.assertIn("未保存", app.profit_rule_status_var.get())
             self.assertEqual(app.profit.fallback_rules, wprofit.default_fallback_rules())
             app.profit_t14_var.set("1")
-            app.profit_t15_amount_var.set("3")
-            app.profit_t15_per_var.set("60")
+            app.profit_t15_amount_var.set("2")
+            app.profit_t15_per_var.set("30")
             app.profit_t16_var.set("4")
+            # Also charge 5D per 60-map pack.  4 and 3 crafted maps allocate
+            # 4C and 3C at the synthetic 1D=12C rate (60C per full pack).
+            self.click(app._profit_acq_unit_btn)
+            self.assertEqual(app.profit_acq_unit_var.get(), "D")
+            self.assertEqual(app._profit_acq_unit_btn._text, "币种：D")
+            app.profit_acq_amount_var.set("5")
             self.click(app._profit_rules_apply_btn)
             root.update()
             self.assertIsNone(app._profit_rules_window)
             self.assertEqual(app.profit.fallback_rules["15"],
-                             {"amount": 3.0, "unit": "D", "per_maps": 60})
+                             {"amount": 2.0, "unit": "D", "per_maps": 30})
             self.assertEqual(app.profit.fallback_rules["16"],
                              {"amount": 4.0, "unit": "C", "per_maps": 1})
+            self.assertEqual(app.profit.acquisition_cost,
+                             {"amount": 5.0, "unit": "D"})
             reloaded = wprofit.ProfitLedger(app.profit.path)
             self.assertTrue(reloaded.load())
             self.assertEqual(reloaded.fallback_rules, app.profit.fallback_rules)
-            self.assertEqual(app.profit_current_var.get(), "+9.2 C")
-            self.assertEqual(app.profit_history_var.get(), "+689.1 C")
-            self.assertIn("按3D/60张", app.profit_current_rule_var.get())
+            self.assertEqual(reloaded.acquisition_cost,
+                             {"amount": 5.0, "unit": "D"})
+            self.assertEqual(app.profit_current_var.get(), "+6.4 C / +0.533 D")
+            self.assertEqual(app.profit_current_breakdown_var.get(),
+                             "收益(销售额) 9.8 C / 0.817 D\n通货成本 0.4 C / 0.033 D"
+                             " · 收图成本 3.0 C / 0.25 D")
+            self.assertEqual(app.profit_history_var.get(), "+288.0 C / +24 D")
+            self.assertEqual(app.profit_badge._text, "+6.4 C / +0.533 D")
+            self.assertIn("按2D/30张", app.profit_current_rule_var.get())
             self.assertIn("按4C/张", app.profit_current_rule_var.get())
             self.assertIn("按1C/张", app.profit_history_rule_var.get())
+            self.assertIn("图收购 5D/60张", app.profit_rate_var.get())
 
             self.assertEqual(clipped(root), [])
         finally:
@@ -1371,6 +1395,7 @@ class RedesignedUiTests(unittest.TestCase):
                 app._close_profit_rules_dialog()
             app.profit.runs = saved_runs
             app.profit.fallback_rules = saved_rules
+            app.profit.acquisition_cost = saved_acquisition
             app.currency_rates.primary_per_unit = saved_rates
             app._profit_rates_available = saved_rates_available
             app._refresh_profit_view()
