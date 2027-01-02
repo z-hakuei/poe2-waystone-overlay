@@ -642,6 +642,41 @@ class AlertSoundTests(unittest.TestCase):
             self.assertTrue(args[1] & winsound.SND_NODEFAULT)
 
 
+class AppIconAssetTests(unittest.TestCase):
+    def test_bundled_icon_assets_are_rgba_png_and_multi_resolution_ico(self) -> None:
+        import struct
+        import waystone_overlay as wo
+
+        for getter, dimension in ((wo.app_icon_png_path, 512),
+                                  (wo.app_icon_ui_path, 408)):
+            path = getter()
+            self.assertTrue(path.is_file(), path)
+            raw = path.read_bytes()
+            self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
+            width, height, depth, color_type = struct.unpack(">IIBB", raw[16:26])
+            self.assertEqual((width, height, depth, color_type),
+                             (dimension, dimension, 8, 6), path.name)  # 8-bit RGBA
+
+        ico = wo.app_icon_ico_path()
+        self.assertTrue(ico.is_file(), ico)
+        raw = ico.read_bytes()
+        reserved, icon_type, count = struct.unpack_from("<HHH", raw, 0)
+        self.assertEqual((reserved, icon_type), (0, 1))
+        self.assertEqual(count, 9)
+        sizes = set()
+        for index in range(count):
+            width, height, colours, pad, planes, bits, size, offset = struct.unpack_from(
+                "<BBBBHHII", raw, 6 + index * 16)
+            width = width or 256
+            height = height or 256
+            self.assertEqual(width, height)
+            self.assertEqual(bits, 32)
+            self.assertGreaterEqual(size, 8)
+            self.assertLessEqual(offset + size, len(raw))
+            sizes.add(width)
+        self.assertEqual(sizes, {16, 20, 24, 32, 40, 48, 64, 128, 256})
+
+
 class ProgressFeedbackTests(unittest.TestCase):
     def test_limiter_reports_the_blocking_window_and_wait(self) -> None:
         limiter = wa.RateLimiter(windows=((2, 5.0),), latency_compensation=0.0)

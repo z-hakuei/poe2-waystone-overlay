@@ -27,6 +27,7 @@ try {
 
     & $python -m PyInstaller --noconfirm --clean --onedir --windowed `
         --name WaystoneOverlay `
+        --icon (Join-Path $appDir "assets\waystone-app-icon.ico") `
         --distpath (Join-Path $appDir "dist") `
         --workpath (Join-Path $appDir "build") `
         --specpath (Join-Path $appDir "build") `

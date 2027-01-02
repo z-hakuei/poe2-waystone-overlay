@@ -125,6 +125,27 @@ def alert_sound_path() -> Path:
     return Path(__file__).resolve().parent / "assets" / "waystone-chime.wav"
 
 
+def app_icon_png_path() -> Path:
+    """512px transparent master used for docs and the window icon."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "waystone-app-icon.png"
+    return Path(__file__).resolve().parent / "assets" / "waystone-app-icon.png"
+
+
+def app_icon_ui_path() -> Path:
+    """408px transparent art sized for integer Tk subsampling in the header."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "waystone-app-icon-ui.png"
+    return Path(__file__).resolve().parent / "assets" / "waystone-app-icon-ui.png"
+
+
+def app_icon_ico_path() -> Path:
+    """Multi-resolution Windows icon for the exe, title bar and taskbar."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "waystone-app-icon.ico"
+    return Path(__file__).resolve().parent / "assets" / "waystone-app-icon.ico"
+
+
 def play_soft_chime() -> bool:
     """Play the chosen light kalimba chime asynchronously instead of Tk's bell."""
     path = alert_sound_path()
@@ -878,6 +899,28 @@ class WaystoneOverlayApp:
             pass
 
     # ---- UI ----------------------------------------------------------------
+    def _apply_window_icon(self) -> None:
+        """Use the multi-size cutout ICO for the title bar/taskbar and dialogs."""
+        self._window_icon_photo: tk.PhotoImage | None = None
+        self._window_icon_path: str | None = None
+        ico = app_icon_ico_path()
+        try:
+            if ico.is_file():
+                self.root.iconbitmap(default=str(ico))
+                self._window_icon_path = str(ico)
+                return
+        except tk.TclError as exc:
+            _log(f"window icon bitmap failed: {exc}")
+        png = app_icon_png_path()
+        if not png.is_file():
+            _log(f"app icon missing: {ico}")
+            return
+        try:
+            self._window_icon_photo = tk.PhotoImage(master=self.root, file=str(png))
+            self.root.iconphoto(True, self._window_icon_photo)
+        except tk.TclError as exc:
+            _log(f"window icon photo failed: {exc}")
+
     def _build_ui(self) -> None:
         """Build the calm, Fluent-inspired control surface.
 
@@ -898,6 +941,7 @@ class WaystoneOverlayApp:
             return int(round(value * s))
 
         r.title(APP_TITLE)
+        self._apply_window_icon()
         r.configure(bg=wui.BG)
         r.resizable(False, False)
         r.geometry("+40+40")
@@ -906,7 +950,9 @@ class WaystoneOverlayApp:
         # ---- Header: waystone mark, title, live-listener switch -------------
         header = tk.Frame(r, bg=wui.BG)
         header.pack(fill="x", padx=px(outer), pady=(px(8), 0))
-        wui.WaystoneMark(header, scale=s, size=34).pack(side="left")
+        self.header_icon = wui.AppIcon(
+            header, path=app_icon_ui_path(), scale=s, size=34)
+        self.header_icon.pack(side="left")
         title_block = tk.Frame(header, bg=wui.BG)
         title_block.pack(side="left", padx=(px(12), 0))
         title_row = tk.Frame(title_block, bg=wui.BG)

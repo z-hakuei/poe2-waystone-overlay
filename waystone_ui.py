@@ -636,3 +636,22 @@ class WaystoneMark(tk.Canvas):
         # small facet highlight, drawn as a crisp line on the upper-left face
         self.create_line(cx - 3.8 * s, cy - 2.2 * s, cx, cy - 4.2 * s, fill="#FFF2C8",
                          width=max(1, int(round(1.1 * s))), capstyle="round")
+
+
+class AppIcon(tk.Label):
+    """Transparent cutout of the waystone art, used as the product mark.
+
+    The bundled 408px PNG is an integer multiple of the 34px logical header
+    size.  Tk's stdlib-only PhotoImage subsample therefore keeps the mark crisp
+    at common 100%, 150%, 200% and 300% Windows display scales.
+    """
+
+    def __init__(self, parent: tk.Misc, *, path: Any, scale: float,
+                 size: float = 34) -> None:
+        raw = tk.PhotoImage(master=parent, file=str(path))
+        target = max(1, int(round(size * scale)))
+        factor = max(1, int(round(raw.width() / target)))
+        self._source = raw
+        self._photo = raw.subsample(factor, factor) if factor > 1 else raw
+        super().__init__(parent, image=self._photo, bg=_parent_bg(parent),
+                         bd=0, padx=0, pady=0, highlightthickness=0)

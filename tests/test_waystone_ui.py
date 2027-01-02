@@ -144,6 +144,21 @@ class RedesignedUiTests(unittest.TestCase):
         # process the queued Tk events without relying on a private method
         tk._default_root.update()
 
+    def test_waystone_art_is_app_icon_and_main_header_mark(self) -> None:
+        root, app = self.root, self.app
+        # The native ICO path is set as Tk's default so later dialogs inherit it.
+        self.assertEqual(app._window_icon_path, str(wo.app_icon_ico_path()))
+        self.assertIsNone(app._window_icon_photo)
+        self.assertIsInstance(app.header_icon, wui.AppIcon)
+        self.assertEqual((app.header_icon._photo.width(),
+                          app.header_icon._photo.height()), (34, 34))
+        self.assertEqual(app.header_icon.cget("bg"), wui.BG)
+        self.assertEqual(app.header_icon.winfo_reqwidth(), 34)
+        self.assertEqual(app.header_icon.winfo_reqheight(), 34)
+        self.assertEqual(app.header_icon.winfo_manager(), "pack")
+        self.assertFalse(any(isinstance(child, wui.WaystoneMark)
+                             for child in app.header_icon.master.winfo_children()))
+
     def test_auto_craft_dialog_capture_and_guardrails(self) -> None:
         root, app = self.root, self.app
         saved_orbs = dict(app.craft_orbs)
